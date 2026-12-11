@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   AppTab, 
@@ -9,7 +9,8 @@ import {
   KelurahanCiputat, 
   AppThemeSettings,
   UserFeedback,
-  ReportNotification
+  ReportNotification,
+  StaffUser
 } from './types';
 import { INITIAL_REPORTS, INITIAL_NOTIFICATIONS, INITIAL_WEATHER_INFO } from './data/cigapConstants';
 import { Navbar } from './components/Navbar';
@@ -26,10 +27,13 @@ import { CustomerServiceWidget } from './components/CustomerServiceWidget';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { CigapLogo } from './components/CigapLogo';
 import { CrudToast, ToastMessage } from './components/CrudToast';
+import { StaffPoskoShell } from './components/staff/StaffPoskoShell';
 import { getThemeColors } from './utils/themeColors';
 import {
   CreateReportPayload,
+  CreateReportResponse,
   fetchAllReportsAndNotifications,
+  fetchStaffReportsAndNotifications,
   fetchAdminSession,
   logoutAdminOnServer,
   clearAdminCsrfToken,
@@ -58,6 +62,10 @@ function upsertReportById(list: ReportItem[], incoming: ReportItem): ReportItem[
 export default function App() {
   // Admin Session State (Diverifikasi melalui HttpOnly Cookie di server, bukan sessionStorage)
   const [isAdmin, setIsAdmin] = useState<boolean>(false);
+  const [staffUser, setStaffUser] = useState<StaffUser | null>(null);
+  const [appMode, setAppMode] = useState<'citizen' | 'staff'>('citizen');
+  const [staffReports, setStaffReports] = useState<ReportItem[]>([]);
+  const [staffRefreshKey, setStaffRefreshKey] = useState<number>(0);
   const [citizenReadNotifIds, setCitizenReadNotifIds] = useState<string[]>(() => {
     try {
       const saved = localStorage.getItem(CITIZEN_READ_NOTIFS_KEY);
@@ -78,7 +86,9 @@ export default function App() {
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed)) {
-          return parsed.filter((r: ReportItem) => Boolean(r?.id) && !r.id.startsWith('TMP-'));
+          return parsed
+            .filter((r: ReportItem) => Boolean(r?.id) && !r.id.startsWith('TMP-'))
+            .map(({ hasSupported: _hs, ...rest }: ReportItem) => rest);
         }
       }
     } catch {
@@ -104,6 +114,7 @@ export default function App() {
 
   const [selectedReportIdForTracking, setSelectedReportIdForTracking] = useState<string | null>(null);
   const [crudToast, setCrudToast] = useState<ToastMessage | null>(null);
+  const [pendingUpvoteIds, setPendingUpvoteIds] = useState<Record<string, boolean>>({});
 
   // Theme & Accessibility Settings
   const [themeSettings, setThemeSettings] = useState<AppThemeSettings>(() => {
@@ -127,13 +138,27 @@ export default function App() {
   const [initialSubtypeForReport, setInitialSubtypeForReport] = useState<string | undefined>(undefined);
   const [isTutorialOpen, setIsTutorialOpen] = useState(false);
   const [isCSOpen, setIsCSOpen] = useState(false);
+  const [mobileSpotlightReplayTrigger, setMobileSpotlightReplayTrigger] = useState(0);
 
-  // Check if first-time visitor to offer tutorial
+  const handleReplayMobileMenuSpotlight = () => {
+    setIsTutorialOpen(false);
+    setMobileSpotlightReplayTrigger((prev) => prev + 1);
+  };
+
+  // First-time QuickTutorialModal: auto-open on desktop only; on mobile prioritize the automatic
+  // menu spotlight ("Temukan Menu Lainnya!") and open Tutorial strictly when requested by the user.
   useEffect(() => {
-    const hasSeenTutorial = localStorage.getItem('cigap_tutorial_seen');
-    if (!hasSeenTutorial) {
-      setIsTutorialOpen(true);
-      localStorage.setItem('cigap_tutorial_seen', 'true');
+    try {
+      const isMobile = window.matchMedia('(max-width: 1023px)').matches;
+      if (isMobile) return;
+
+      const hasSeenTutorial = localStorage.getItem('cigap_tutorial_seen');
+      if (!hasSeenTutorial) {
+        setIsTutorialOpen(true);
+        localStorage.setItem('cigap_tutorial_seen', 'true');
+      }
+    } catch {
+      // ignore storage access restrictions
     }
   }, []);
 
@@ -146,6 +171,21 @@ export default function App() {
     }
     localStorage.setItem('cigap_theme', JSON.stringify(themeSettings));
   }, [themeSettings]);
+
+  const refreshStaffData = useCallback(async () => {
+    try {
+      const data = await fetchStaffReportsAndNotifications();
+      if (Array.isArray(data.reports)) {
+        setStaffReports(data.reports);
+      }
+      if (Array.isArray(data.notifications)) {
+        setNotifications(data.notifications);
+      }
+      setStaffRefreshKey((prev) => prev + 1);
+    } catch {
+      // ignore transient error
+    }
+  }, []);
 
   // Sync initial admin session & data from backend server + subscribe to SSE live events
   useEffect(() => {
@@ -163,10 +203,23 @@ export default function App() {
       try {
         const session = await fetchAdminSession();
         if (!active) return;
-        setIsAdmin(Boolean(session.authenticated));
+        const authed = Boolean(session.authenticated);
+        setIsAdmin(authed);
+        setStaffUser(authed && session.user ? session.user : null);
+        if (authed) {
+          try {
+            const staffData = await fetchStaffReportsAndNotifications();
+            if (active && Array.isArray(staffData.reports)) {
+              setStaffReports(staffData.reports);
+            }
+          } catch {
+            // ignore
+          }
+        }
       } catch {
         if (!active) return;
         setIsAdmin(false);
+        setStaffUser(null);
       }
 
       try {
@@ -209,11 +262,26 @@ export default function App() {
           const payload = JSON.parse(ev.data);
           if (payload.report) {
             setReports((prev) =>
-              prev.map((r) => (r.id === payload.report.id ? payload.report : r))
+              prev.map((r) =>
+                r.id === payload.report.id
+                  ? {
+                      ...payload.report,
+                      hasSupported:
+                        typeof payload.report.hasSupported === 'boolean'
+                          ? payload.report.hasSupported
+                          : r.hasSupported,
+                    }
+                  : r
+              )
             );
           }
-          if (Array.isArray(payload.notifications)) {
-            setNotifications(payload.notifications);
+          if (Array.isArray(payload.notifications) && payload.notifications.length > 0) {
+            setNotifications((prev) => {
+              const incoming = payload.notifications as ReportNotification[];
+              const existingIds = new Set(prev.map((n) => n.id));
+              const fresh = incoming.filter((n) => !existingIds.has(n.id));
+              return fresh.length > 0 ? [...fresh, ...prev] : prev;
+            });
           }
         } catch {
           // ignore malformed SSE
@@ -269,9 +337,9 @@ export default function App() {
   // Persist reports & notifications locally as offline cache (never save temporary IDs)
   useEffect(() => {
     try {
-      const officialReports = reports.filter(
-        (r) => Boolean(r?.id) && !r.id.startsWith('TMP-')
-      );
+      const officialReports = reports
+        .filter((r) => Boolean(r?.id) && !r.id.startsWith('TMP-'))
+        .map(({ hasSupported: _hs, ...rest }) => rest);
       localStorage.setItem('cigap_reports', JSON.stringify(officialReports));
     } catch {
       // ignore storage quota errors
@@ -305,6 +373,9 @@ export default function App() {
   const handleAdminAuthFailure = (reason?: string) => {
     clearAdminCsrfToken();
     setIsAdmin(false);
+    setStaffUser(null);
+    setAppMode('citizen');
+    setStaffReports([]);
     setIsPasscodeModalOpen(true);
     fetchAllReportsAndNotifications()
       .then((data) => {
@@ -320,7 +391,7 @@ export default function App() {
       title: 'Autentikasi Petugas Diperlukan',
       message:
         reason ||
-        'Sesi petugas tidak valid atau telah berakhir. Silakan masukkan PIN petugas kembali.',
+        'Sesi petugas tidak valid atau telah berakhir. Silakan login kembali.',
     });
   };
 
@@ -333,19 +404,20 @@ export default function App() {
 
   const handleSubmitNewReport = async (
     newReportPayload: CreateReportPayload
-  ): Promise<ReportItem> => {
+  ): Promise<CreateReportResponse> => {
     const saved = await createReportOnServer(newReportPayload);
 
     setReports((prev) => upsertReportById(prev, saved.report));
     if (saved.notification) {
       setNotifications((prev) => {
-        const exists = prev.some((n) => n.id === saved.notification.id);
-        return exists ? prev : [saved.notification, ...prev];
+        const exists = prev.some((n) => n.id === saved.notification!.id);
+        return exists ? prev : [saved.notification!, ...prev];
       });
     }
+    if (isAdmin) {
+      void refreshStaffData();
+    }
 
-    setSelectedReportIdForTracking(saved.report.id);
-    setActiveTab('riwayat');
     setCrudToast({
       id: 'toast-' + Date.now(),
       type: 'create',
@@ -354,13 +426,15 @@ export default function App() {
       reportId: saved.report.id,
     });
 
-    return saved.report;
+    return saved;
   };
 
   const handleUpdateReport = async (updatedReport: ReportItem) => {
     try {
       const saved = await updateReportOnServer(updatedReport);
       setReports((prev) => prev.map((r) => (r.id === saved.report.id ? saved.report : r)));
+      setStaffReports((prev) => prev.map((r) => (r.id === saved.report.id ? saved.report : r)));
+      setStaffRefreshKey((prev) => prev + 1);
       setCrudToast({
         id: 'toast-' + Date.now(),
         type: 'update',
@@ -390,7 +464,9 @@ export default function App() {
     try {
       await deleteReportOnServer(reportId);
       setReports((prev) => prev.filter((r) => r.id !== reportId));
+      setStaffReports((prev) => prev.filter((r) => r.id !== reportId));
       setNotifications((prev) => prev.filter((n) => n.reportId !== reportId));
+      setStaffRefreshKey((prev) => prev + 1);
       if (selectedReportIdForTracking === reportId) {
         setSelectedReportIdForTracking(null);
       }
@@ -424,6 +500,7 @@ export default function App() {
       const data = await resetReportsOnServer();
       setReports(data.reports);
       setNotifications(data.notifications);
+      await refreshStaffData();
       setCrudToast({
         id: 'toast-' + Date.now(),
         type: 'reset',
@@ -458,13 +535,55 @@ export default function App() {
   };
 
   const handleUpvoteReport = async (reportId: string) => {
-    setReports((prev) =>
-      prev.map((r) => (r.id === reportId ? { ...r, upvotes: r.upvotes + 1 } : r))
-    );
+    if (pendingUpvoteIds[reportId]) return;
+
+    setPendingUpvoteIds((prev) => ({ ...prev, [reportId]: true }));
     try {
-      await upvoteReportOnServer(reportId);
+      const res = await upvoteReportOnServer(reportId);
+      setReports((prev) =>
+        prev.map((r) =>
+          r.id === reportId
+            ? {
+                ...r,
+                ...res.report,
+                upvotes: typeof res.upvotes === 'number' ? res.upvotes : res.report.upvotes,
+                hasSupported: true,
+              }
+            : r
+        )
+      );
+
+      if (res.alreadySupported) {
+        setCrudToast({
+          id: 'toast-support-info-' + Date.now(),
+          type: 'info',
+          title: 'Dukungan Sudah Tercatat',
+          message: 'Anda sudah memberikan dukungan pada laporan ini.',
+          reportId,
+        });
+      } else {
+        setCrudToast({
+          id: 'toast-support-ok-' + Date.now(),
+          type: 'support',
+          title: 'Terima kasih atas dukungan Anda!',
+          message: `Laporan ${reportId} berhasil mendapatkan dukungan dari Anda.`,
+          reportId,
+        });
+      }
     } catch {
-      // ignore
+      setCrudToast({
+        id: 'toast-support-err-' + Date.now(),
+        type: 'error',
+        title: 'Dukungan Belum Berhasil',
+        message: 'Dukungan belum berhasil diberikan. Silakan coba kembali.',
+        reportId,
+      });
+    } finally {
+      setPendingUpvoteIds((prev) => {
+        const next = { ...prev };
+        delete next[reportId];
+        return next;
+      });
     }
   };
 
@@ -520,7 +639,9 @@ export default function App() {
       const res = await updateReportStatusOnServer(reportId, {
         status: newStatus,
         adminNote,
+        internalNote: extras?.internalNote,
         assignedDepartment: assignedDept,
+        assignedStaffId: extras?.assignedStaffId,
         officerName: extras?.officerName,
         resolvedPhotoUrl,
         estimatedCompletionDate: extras?.estimatedCompletionDate,
@@ -531,9 +652,11 @@ export default function App() {
         priorityReason: extras?.priorityReason,
       });
       setReports((prev) => prev.map((r) => (r.id === res.report.id ? res.report : r)));
+      setStaffReports((prev) => prev.map((r) => (r.id === res.report.id ? res.report : r)));
       if (Array.isArray(res.notifications)) {
         setNotifications(res.notifications);
       }
+      setStaffRefreshKey((prev) => prev + 1);
       setCrudToast({
         id: 'toast-' + Date.now(),
         type: 'update',
@@ -559,31 +682,39 @@ export default function App() {
     }
   };
 
-  // Handler Keamanan Akses Petugas (Passcode Gate)
+  // Handler Keamanan Akses Petugas (Passcode / Akun Petugas Gate)
   const handleRequestAdmin = () => {
-    if (isAdmin) {
-      setActiveTab('admin');
+    if (isAdmin && staffUser) {
+      setAppMode('staff');
+      void refreshStaffData();
     } else {
       setIsPasscodeModalOpen(true);
     }
   };
 
-  const handlePasscodeSuccess = () => {
+  const handlePasscodeSuccess = (loggedInUser?: StaffUser) => {
     setIsAdmin(true);
-    setActiveTab('admin');
-    fetchAllReportsAndNotifications()
-      .then((data) => {
-        if (Array.isArray(data.reports)) setReports(data.reports);
-        if (Array.isArray(data.notifications)) setNotifications(data.notifications);
+    if (loggedInUser) {
+      setStaffUser(loggedInUser);
+    }
+    setAppMode('staff');
+    void refreshStaffData();
+    fetchAdminSession()
+      .then((session) => {
+        if (session.authenticated && session.user) {
+          setStaffUser(session.user);
+        }
       })
       .catch(() => {
-        // ignore transient refresh failure
+        // ignore
       });
     setCrudToast({
       id: 'toast-' + Date.now(),
       type: 'update',
-      title: 'Akses Petugas Diberikan',
-      message: 'Sesi terverifikasi. Selamat datang di Dasbor Verifikasi Satgas Posko CIGAP.',
+      title: 'Akses CiGap Posko Diberikan',
+      message: loggedInUser
+        ? `Selamat datang, ${loggedInUser.fullName}. Anda masuk ke Panel Operasional CiGap Posko.`
+        : 'Sesi terverifikasi. Selamat datang di Panel Operasional CiGap Posko.',
     });
   };
 
@@ -595,6 +726,9 @@ export default function App() {
     }
     clearAdminCsrfToken();
     setIsAdmin(false);
+    setStaffUser(null);
+    setAppMode('citizen');
+    setStaffReports([]);
     if (activeTab === 'admin') {
       setActiveTab('dashboard');
     }
@@ -609,14 +743,19 @@ export default function App() {
     setCrudToast({
       id: 'toast-' + Date.now(),
       type: 'reset',
-      title: 'Sesi Petugas Dikunci',
-      message: 'Sesi petugas telah diakhiri dan sistem dikembalikan ke Mode Warga umum.',
+      title: 'Sesi Petugas Diakhiri',
+      message: 'Anda telah keluar dari CiGap Posko dan kembali ke Mode Warga.',
     });
   };
 
   const handleTabChange = (tab: AppTab) => {
-    if (tab === 'admin' && !isAdmin) {
-      setIsPasscodeModalOpen(true);
+    if (tab === 'admin') {
+      if (isAdmin && staffUser) {
+        setAppMode('staff');
+        void refreshStaffData();
+      } else {
+        setIsPasscodeModalOpen(true);
+      }
       return;
     }
     if (tab === 'lapor') {
@@ -624,6 +763,49 @@ export default function App() {
     }
     setActiveTab(tab);
   };
+
+  // Dedicated Staff Workspace ("CiGap Posko") — completely separated from Citizen Navbar, Footer, Bottom Nav & CS Widget
+  if (isAdmin && staffUser && appMode === 'staff') {
+    return (
+      <div
+        className={`min-h-screen transition-colors duration-300 ${
+          themeSettings.darkMode ? 'bg-slate-950 text-slate-100' : 'bg-slate-50 text-slate-900'
+        }`}
+      >
+        <StaffPoskoShell
+          currentStaff={staffUser}
+          reports={staffReports.length > 0 || staffUser.role === 'PETUGAS_LAPANGAN' ? staffReports : reports}
+          notifications={notifications}
+          refreshKey={staffRefreshKey}
+          isDarkMode={themeSettings.darkMode}
+          onToggleDarkMode={() =>
+            setThemeSettings((prev) => ({
+              ...prev,
+              darkMode: !prev.darkMode,
+            }))
+          }
+          onExitToCitizenMode={() => {
+            setAppMode('citizen');
+            if (activeTab === 'admin') setActiveTab('dashboard');
+          }}
+          onLogout={handleLockAdmin}
+          onRefreshStaffData={() => {
+            void refreshStaffData();
+          }}
+          onUpdateStatus={handleAdminUpdateStatus}
+          onUpdateReport={handleUpdateReport}
+          onDeleteReport={handleDeleteReport}
+          onResetReports={handleResetReports}
+          onMarkNotificationRead={handleMarkNotificationRead}
+          onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
+          onAuthError={handleAdminAuthFailure}
+          accent={themeSettings.accent}
+          elderlyMode={themeSettings.elderlyFriendlyMode}
+        />
+        <CrudToast toast={crudToast} onClose={() => setCrudToast(null)} />
+      </div>
+    );
+  }
 
   return (
     <div className={`min-h-screen transition-colors duration-300 ${
@@ -655,6 +837,8 @@ export default function App() {
         onMarkNotificationRead={handleMarkNotificationRead}
         onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
         onSelectReportById={handleSelectReportById}
+        suppressMobileSpotlight={isTutorialOpen || isCreateModalOpen || isPasscodeModalOpen}
+        spotlightReplayTrigger={mobileSpotlightReplayTrigger}
       />
 
       {/* Main App Container */}
@@ -715,6 +899,7 @@ export default function App() {
                 reports={reports}
                 notifications={effectiveNotifications}
                 onUpvoteReport={handleUpvoteReport}
+                pendingUpvoteIds={pendingUpvoteIds}
                 onSubmitFeedback={handleSubmitFeedback}
                 onOpenCreateReport={() => handleOpenCreateReport()}
                 selectedReportId={selectedReportIdForTracking}
@@ -820,6 +1005,7 @@ export default function App() {
             >
               <FaqView
                 onOpenCS={() => setIsCSOpen(true)}
+                onReplayMenuSpotlight={handleReplayMobileMenuSpotlight}
                 elderlyMode={themeSettings.elderlyFriendlyMode}
                 accent={themeSettings.accent}
               />
@@ -857,16 +1043,20 @@ export default function App() {
           setInitialSubtypeForReport(undefined);
         }}
         onSubmitReport={handleSubmitNewReport}
+        onTrackSubmittedReport={(reportId) => {
+          setSelectedReportIdForTracking(reportId);
+          setActiveTab('riwayat');
+        }}
         initialCategory={initialCategoryForReport}
         initialSubtype={initialSubtypeForReport}
         elderlyMode={themeSettings.elderlyFriendlyMode}
-        existingReports={reports}
         accent={themeSettings.accent}
       />
 
       <QuickTutorialModal
         isOpen={isTutorialOpen}
         onClose={() => setIsTutorialOpen(false)}
+        onReplayMenuSpotlight={handleReplayMobileMenuSpotlight}
         elderlyMode={themeSettings.elderlyFriendlyMode}
       />
 

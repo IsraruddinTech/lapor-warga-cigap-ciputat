@@ -6,18 +6,25 @@ import {
   ChevronDown, 
   MessageSquare, 
   PhoneCall, 
-  ShieldCheck 
+  ShieldCheck,
+  Menu
 } from 'lucide-react';
 import { ThemeAccent } from '../types';
 import { getThemeColors } from '../utils/themeColors';
 
 interface FaqProps {
   onOpenCS: () => void;
+  onReplayMenuSpotlight?: () => void;
   elderlyMode?: boolean;
   accent?: ThemeAccent;
 }
 
-export const FaqView: React.FC<FaqProps> = ({ onOpenCS, elderlyMode, accent = 'blue' }) => {
+export const FaqView: React.FC<FaqProps> = ({
+  onOpenCS,
+  onReplayMenuSpotlight,
+  elderlyMode,
+  accent = 'blue',
+}) => {
   const themeColors = getThemeColors(accent);
   const [searchTerm, setSearchTerm] = useState('');
   const [openIndex, setOpenIndex] = useState<number | null>(0);
@@ -149,6 +156,33 @@ export const FaqView: React.FC<FaqProps> = ({ onOpenCS, elderlyMode, accent = 'b
           })
         )}
       </div>
+
+      {/* Mobile Menu Spotlight Replay Helper (< lg only) */}
+      {onReplayMenuSpotlight && (
+        <div className="lg:hidden p-4 rounded-2xl bg-sky-50/90 dark:bg-sky-950/40 border border-sky-200/80 dark:border-sky-800/70 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="p-2.5 rounded-xl bg-gradient-to-br from-[#0F4C81] to-sky-600 text-white shrink-0 shadow-xs">
+              <Menu size={18} />
+            </div>
+            <div>
+              <h4 className="text-sm font-bold text-[#0F4C81] dark:text-sky-200">
+                Petunjuk Menu Navigasi Mobile
+              </h4>
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                Ingin melihat kembali letak menu Statistik, Bantuan, Tutorial, dan Mode Lansia di navbar?
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            id="btn-faq-replay-menu-spotlight"
+            onClick={onReplayMenuSpotlight}
+            className="w-full sm:w-auto px-4 py-2 rounded-xl text-xs font-bold text-white bg-gradient-to-r from-[#0F4C81] to-sky-600 hover:from-[#0B3B66] hover:to-sky-700 shadow-xs transition-colors shrink-0 cursor-pointer"
+          >
+            Tampilkan Petunjuk Menu
+          </button>
+        </div>
+      )}
 
       {/* Still need help callout */}
       <div className={`p-6 rounded-3xl ${themeColors.subtleBg} border ${themeColors.borderAccent} flex flex-col sm:flex-row items-center justify-between gap-4`}>

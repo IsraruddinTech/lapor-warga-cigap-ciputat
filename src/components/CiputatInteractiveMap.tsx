@@ -30,6 +30,7 @@ import {
 import { ReportItem, ReportNotification, ReportStatus } from '../types';
 import { CATEGORY_LABELS, STATUS_LABELS } from '../data/cigapConstants';
 import { useUserLiveLocation } from '../hooks/useUserLiveLocation';
+import { CIPUTAT_DISTRICT_BBOX } from '../utils/ciputatGeo';
 import { fetchReportDetailById } from '../utils/cigapApi';
 import { getNotificationsForReport } from '../utils/reportHelpers';
 import { ReportPhotoGallery } from './ReportPhotoGallery';
@@ -137,11 +138,11 @@ export const CiputatInteractiveMap: React.FC<CiputatMapProps> = ({
       )
     : [];
 
-  // Landmark reference points mapped onto a 600x400 SVG coordinate system for Ciputat
-  const minLat = -6.335;
-  const maxLat = -6.285;
-  const minLng = 106.705;
-  const maxLng = 106.765;
+  // Authoritative Kecamatan Ciputat bounding box shared with report location picker & backend
+  const minLat = CIPUTAT_DISTRICT_BBOX.minLat;
+  const maxLat = CIPUTAT_DISTRICT_BBOX.maxLat;
+  const minLng = CIPUTAT_DISTRICT_BBOX.minLng;
+  const maxLng = CIPUTAT_DISTRICT_BBOX.maxLng;
 
   const toMapCoords = (lat: number, lng: number) => {
     const x = 50 + ((lng - minLng) / (maxLng - minLng)) * 500;

@@ -24,7 +24,9 @@ import {
   PlusCircle,
   Printer,
   PhoneCall,
-  Bell
+  Bell,
+  Loader2,
+  KeyRound
 } from 'lucide-react';
 import { ReportItem, ReportStatus, KelurahanCiputat, UserFeedback, ThemeAccent, ReportNotification } from '../types';
 import { STATUS_LABELS, CATEGORY_LABELS, CIPUTAT_KELURAHAN_LIST } from '../data/cigapConstants';
@@ -37,11 +39,13 @@ import { ReportEstimationCard } from './ReportEstimationCard';
 import { getReportPhotos, getNotificationsForReport } from '../utils/reportHelpers';
 import { generateCitizenShareWhatsAppUrl } from '../utils/whatsappNotification';
 import { getThemeColors } from '../utils/themeColors';
+import { lookupReportByTrackingToken } from '../utils/cigapApi';
 
 interface ReportTrackingProps {
   reports: ReportItem[];
   notifications?: ReportNotification[];
   onUpvoteReport: (reportId: string) => void;
+  pendingUpvoteIds?: Record<string, boolean>;
   onSubmitFeedback: (reportId: string, feedback: UserFeedback) => void;
   onOpenCreateReport: () => void;
   selectedReportId?: string | null;
@@ -53,6 +57,7 @@ export const ReportTrackingView: React.FC<ReportTrackingProps> = ({
   reports,
   notifications = [],
   onUpvoteReport,
+  pendingUpvoteIds = {},
   onSubmitFeedback,
   onOpenCreateReport,
   selectedReportId,
@@ -67,6 +72,37 @@ export const ReportTrackingView: React.FC<ReportTrackingProps> = ({
   const [mobileTab, setMobileTab] = useState<'list' | 'detail'>('list');
   const [isAntiFraudModalOpen, setIsAntiFraudModalOpen] = useState(false);
   const [isDispositionModalOpen, setIsDispositionModalOpen] = useState(false);
+
+  // Secret tracking token lookup state
+  const [showTokenLookup, setShowTokenLookup] = useState(false);
+  const [tokenTicketInput, setTokenTicketInput] = useState('');
+  const [tokenSecretInput, setTokenSecretInput] = useState('');
+  const [tokenLookupLoading, setTokenLookupLoading] = useState(false);
+  const [tokenLookupError, setTokenLookupError] = useState<string | null>(null);
+  const [verifiedTokenReport, setVerifiedTokenReport] = useState<ReportItem | null>(null);
+
+  const handleTokenLookupSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!tokenTicketInput.trim() || !tokenSecretInput.trim()) {
+      setTokenLookupError('Masukkan nomor tiket dan token rahasia Anda.');
+      return;
+    }
+    setTokenLookupLoading(true);
+    setTokenLookupError(null);
+    try {
+      const res = await lookupReportByTrackingToken(tokenTicketInput, tokenSecretInput);
+      setVerifiedTokenReport(res.report);
+      setActiveReportId(res.report.id);
+      setMobileTab('detail');
+    } catch (err) {
+      setVerifiedTokenReport(null);
+      setTokenLookupError(
+        err instanceof Error ? err.message : 'Kombinasi nomor tiket dan token pelacakan tidak cocok.'
+      );
+    } finally {
+      setTokenLookupLoading(false);
+    }
+  };
 
   // Sync active report whenever parent navigates to a specific report ID
   useEffect(() => {
@@ -95,7 +131,11 @@ export const ReportTrackingView: React.FC<ReportTrackingProps> = ({
     return matchesSearch && matchesStatus && matchesKelurahan;
   });
 
-  const activeReport = reports.find((r) => r.id === activeReportId) || filteredReports[0] || reports[0];
+  const activeReport =
+    (verifiedTokenReport && verifiedTokenReport.id === activeReportId ? verifiedTokenReport : null) ||
+    reports.find((r) => r.id === activeReportId) ||
+    filteredReports[0] ||
+    reports[0];
 
   const handleSendFeedback = (e: React.FormEvent) => {
     e.preventDefault();
@@ -130,8 +170,8 @@ export const ReportTrackingView: React.FC<ReportTrackingProps> = ({
             Pantau setiap tahapan pekerjaan perbaikan secara real-time. Dari mulai laporan diterima, verifikasi lapangan, tindak lanjut armada, hingga tuntas pengerjaan.
           </p>
 
-          {/* Search bar within banner */}
-          <div className="pt-2 flex flex-col sm:flex-row gap-2 max-w-xl">
+          {/* Search bar within banner + Secret Token Lookup toggle */}
+          <div className="pt-2 flex flex-col sm:flex-row gap-2 max-w-2xl">
             <div className="relative flex-1">
               <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" size={18} />
               <input
@@ -142,7 +182,64 @@ export const ReportTrackingView: React.FC<ReportTrackingProps> = ({
                 className="w-full pl-10 pr-4 py-3 rounded-2xl bg-white/10 backdrop-blur-md border border-white/20 text-white placeholder-slate-400 text-sm focus:outline-none focus:ring-2 focus:ring-sky-400"
               />
             </div>
+            <button
+              type="button"
+              onClick={() => setShowTokenLookup((prev) => !prev)}
+              className="px-4 py-3 rounded-2xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors shrink-0 cursor-pointer"
+            >
+              <KeyRound size={16} />
+              <span>Verifikasi Token Rahasia</span>
+            </button>
           </div>
+
+          {showTokenLookup && (
+            <form
+              onSubmit={handleTokenLookupSubmit}
+              className="mt-3 p-4 rounded-2xl bg-slate-950/60 border border-white/20 backdrop-blur-md space-y-3 max-w-2xl"
+            >
+              <div className="text-xs text-sky-200 font-semibold">
+                Masukkan Nomor Tiket dan Token Pelacakan Rahasia yang Anda terima saat mengirim laporan.
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <input
+                  type="text"
+                  value={tokenTicketInput}
+                  onChange={(e) => setTokenTicketInput(e.target.value)}
+                  placeholder="Nomor Tiket (cth: CPT-2026-008)"
+                  className="px-3.5 py-2.5 rounded-xl bg-white/10 border border-white/20 text-white placeholder-slate-400 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-sky-400"
+                />
+                <input
+                  type="text"
+                  value={tokenSecretInput}
+                  onChange={(e) => setTokenSecretInput(e.target.value)}
+                  placeholder="Token Rahasia (cth: CGP-XXXXXX-...)"
+                  className="px-3.5 py-2.5 rounded-xl bg-white/10 border border-white/20 text-white placeholder-slate-400 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-sky-400"
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {tokenLookupError ? (
+                  <span className="text-xs font-semibold text-rose-300">{tokenLookupError}</span>
+                ) : verifiedTokenReport ? (
+                  <span className="text-xs font-semibold text-emerald-300 flex items-center gap-1">
+                    <CheckCircle2 size={14} />
+                    <span>Tiket #{verifiedTokenReport.id} berhasil diverifikasi dengan token rahasia.</span>
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-slate-300">
+                    Hasil pelacakan hanya menampilkan status publik, progres, dan foto penanganan.
+                  </span>
+                )}
+                <button
+                  type="submit"
+                  disabled={tokenLookupLoading}
+                  className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-60 text-white text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {tokenLookupLoading ? <Loader2 size={14} className="animate-spin" /> : <KeyRound size={14} />}
+                  <span>Cek Laporan</span>
+                </button>
+              </div>
+            </form>
+          )}
         </div>
       </div>
 
@@ -313,17 +410,44 @@ export const ReportTrackingView: React.FC<ReportTrackingProps> = ({
                     <span className="text-slate-500 font-medium">
                       Pelapor: {item.reporterName}
                     </span>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onUpvoteReport(item.id);
-                      }}
-                      className={`flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 ${themeColors.hoverSubtleBg} text-slate-600 dark:text-slate-300 ${themeColors.hoverText} text-xs font-semibold`}
-                    >
-                      <ThumbsUp size={12} />
-                      <span>{item.upvotes} Dukungan</span>
-                    </button>
+                    {(() => {
+                      const isSupported = Boolean(item.hasSupported);
+                      const isUpvoting = Boolean(pendingUpvoteIds[item.id]);
+                      return (
+                        <button
+                          type="button"
+                          disabled={isUpvoting}
+                          aria-pressed={isSupported}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onUpvoteReport(item.id);
+                          }}
+                          title={
+                            isSupported
+                              ? 'Anda sudah memberikan dukungan pada laporan ini'
+                              : 'Dukung keluhan warga ini'
+                          }
+                          className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
+                            isSupported
+                              ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100/80 dark:hover:bg-emerald-950'
+                              : `bg-slate-100 dark:bg-slate-800 ${themeColors.hoverSubtleBg} text-slate-600 dark:text-slate-300 ${themeColors.hoverText}`
+                          }`}
+                        >
+                          {isUpvoting ? (
+                            <Loader2 size={12} className="animate-spin" />
+                          ) : isSupported ? (
+                            <CheckCircle2 size={12} />
+                          ) : (
+                            <ThumbsUp size={12} />
+                          )}
+                          <span>
+                            {isSupported
+                              ? `Sudah Mendukung (${item.upvotes})`
+                              : `Dukung (${item.upvotes})`}
+                          </span>
+                        </button>
+                      );
+                    })()}
                   </div>
                 </motion.div>
               );
@@ -421,15 +545,41 @@ export const ReportTrackingView: React.FC<ReportTrackingProps> = ({
                     <span className="hidden sm:inline">Cetak Disposisi</span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => onUpvoteReport(activeReport.id)}
-                    className={`px-3.5 py-2 rounded-xl ${themeColors.badge} hover:opacity-90 font-bold text-xs flex items-center gap-1.5`}
-                    title="Dukung keluhan warga ini"
-                  >
-                    <ThumbsUp size={14} />
-                    <span>Dukung ({activeReport.upvotes})</span>
-                  </button>
+                  {(() => {
+                    const isActiveSupported = Boolean(activeReport.hasSupported);
+                    const isActiveUpvoting = Boolean(pendingUpvoteIds[activeReport.id]);
+                    return (
+                      <button
+                        type="button"
+                        disabled={isActiveUpvoting}
+                        aria-pressed={isActiveSupported}
+                        onClick={() => onUpvoteReport(activeReport.id)}
+                        className={`px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60 ${
+                          isActiveSupported
+                            ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800 hover:bg-emerald-100/80 dark:hover:bg-emerald-950'
+                            : `${themeColors.badge} hover:opacity-90`
+                        }`}
+                        title={
+                          isActiveSupported
+                            ? 'Anda sudah memberikan dukungan pada laporan ini'
+                            : 'Dukung keluhan warga ini'
+                        }
+                      >
+                        {isActiveUpvoting ? (
+                          <Loader2 size={14} className="animate-spin" />
+                        ) : isActiveSupported ? (
+                          <CheckCircle2 size={14} />
+                        ) : (
+                          <ThumbsUp size={14} />
+                        )}
+                        <span>
+                          {isActiveSupported
+                            ? `Sudah Mendukung (${activeReport.upvotes})`
+                            : `Dukung (${activeReport.upvotes})`}
+                        </span>
+                      </button>
+                    );
+                  })()}
                 </div>
               </div>
 

@@ -1,14 +1,13 @@
-import { ReportCategory, KelurahanCiputat, ReportItem, FakeReportVerification } from '../types';
+import type { ReportCategory, KelurahanCiputat, ReportItem, FakeReportVerification } from '../types.ts';
+import {
+  CIPUTAT_DISTRICT_BBOX,
+  validateCiputatCoordinate,
+} from './ciputatGeo.ts';
 
 /**
- * Batas Koordinat Geografis Wilayah Kecamatan Ciputat, Tangerang Selatan
+ * Batas Koordinat Geografis Wilayah Kecamatan Ciputat (berasal dari poligon OpenStreetMap ODbL)
  */
-export const CIPUTAT_BOUNDS = {
-  minLat: -6.345,
-  maxLat: -6.285,
-  minLng: 106.705,
-  maxLng: 106.775,
-};
+export const CIPUTAT_BOUNDS = CIPUTAT_DISTRICT_BBOX;
 
 /**
  * Kata Kunci Fasilitas Publik Ciputat (Memastikan isi laporan bukan spam/teks acak)
@@ -73,16 +72,31 @@ export function verifyReportAuthenticity(input: VerificationInput): FakeReportVe
   const reasons: string[] = [];
   let trustScore = 100;
 
-  // 1. Verifikasi Geolocation (GPS Radius Boundary)
-  const isGpsInsideCiputat =
-    input.coordinates.lat >= CIPUTAT_BOUNDS.minLat &&
-    input.coordinates.lat <= CIPUTAT_BOUNDS.maxLat &&
-    input.coordinates.lng >= CIPUTAT_BOUNDS.minLng &&
-    input.coordinates.lng <= CIPUTAT_BOUNDS.maxLng;
+  // 1. Verifikasi Wilayah Layanan Berbasis Poligon Administratif Kecamatan Ciputat
+  // Catatan: Validasi luar cakupan wilayah ditangani sebagai batasan area layanan (bukan penentu laporan hoaks).
+  const hasValidCoords =
+    Boolean(input.coordinates) &&
+    typeof input.coordinates.lat === 'number' &&
+    Number.isFinite(input.coordinates.lat) &&
+    typeof input.coordinates.lng === 'number' &&
+    Number.isFinite(input.coordinates.lng);
 
-  if (!isGpsInsideCiputat) {
-    trustScore -= 35;
-    reasons.push('Koordinat GPS terdeteksi di luar batas administratif Kecamatan Ciputat.');
+  const boundaryCheck = hasValidCoords
+    ? validateCiputatCoordinate(input.coordinates.lat, input.coordinates.lng)
+    : null;
+
+  const isGpsInsideCiputat = Boolean(boundaryCheck?.isInsideServiceArea);
+
+  if (!hasValidCoords) {
+    reasons.push('Koordinat titik kejadian belum valid.');
+  } else if (boundaryCheck?.status === 'boundary_needs_confirmation') {
+    reasons.push(
+      `Titik kejadian berada sangat dekat dengan batas administratif Kecamatan Ciputat (±${boundaryCheck.distanceToBoundaryMeters} m dari Kel. ${boundaryCheck.nearestKelurahan}) — perlu konfirmasi petugas.`
+    );
+  } else if (!isGpsInsideCiputat) {
+    reasons.push(
+      'Titik koordinat berada di luar batas wilayah layanan Kecamatan Ciputat (bukan indikator hoaks, perlu koreksi cakupan layanan).'
+    );
   }
 
   // 2. Verifikasi Foto Bukti
@@ -137,9 +151,18 @@ export function verifyReportAuthenticity(input: VerificationInput): FakeReportVe
   let duplicateRisk: 'rendah' | 'sedang' | 'tinggi' = 'rendah';
   let duplicateReportId: string | undefined;
 
-  if (input.existingReports && input.existingReports.length > 0) {
+  if (hasValidCoords && input.existingReports && input.existingReports.length > 0) {
     const nearbyReports = input.existingReports.filter((rep) => {
       if (rep.category !== input.category) return false;
+      if (
+        !rep.coordinates ||
+        typeof rep.coordinates.lat !== 'number' ||
+        !Number.isFinite(rep.coordinates.lat) ||
+        typeof rep.coordinates.lng !== 'number' ||
+        !Number.isFinite(rep.coordinates.lng)
+      ) {
+        return false;
+      }
       const distance = calculateDistanceMeters(
         input.coordinates.lat,
         input.coordinates.lng,

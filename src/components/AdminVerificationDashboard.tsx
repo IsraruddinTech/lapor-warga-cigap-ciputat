@@ -1,40 +1,49 @@
-import React, { useState } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
-import { 
-  ShieldCheck, 
-  CheckCircle2, 
-  XCircle, 
-  Clock, 
-  AlertTriangle, 
-  Truck, 
-  Hammer, 
-  MapPin, 
-  User, 
-  Building, 
-  Upload, 
-  FileText, 
-  Filter, 
+import React, { useEffect, useState } from 'react';
+import { motion } from 'motion/react';
+import {
+  ShieldCheck,
+  CheckCircle2,
+  XCircle,
+  Clock,
+  Hammer,
+  MapPin,
+  User,
+  UserCheck,
+  Building,
+  Upload,
+  FileText,
   Send,
   Eye,
-  Check,
+  EyeOff,
   ChevronRight,
   ShieldAlert,
-  Info,
   PhoneCall,
   HelpCircle,
   Edit3,
   Trash2,
   RotateCcw,
   Lock,
-  LogOut,
   Printer,
   Flag,
-  History
+  History,
+  Loader2,
 } from 'lucide-react';
-import { ReportItem, ReportStatus, ThemeAccent, UrgencyLevel } from '../types';
-import { STATUS_LABELS, CATEGORY_LABELS } from '../data/cigapConstants';
+import {
+  ReportItem,
+  ReportStatus,
+  StaffSection,
+  StaffUser,
+  ThemeAccent,
+  UrgencyLevel,
+} from '../types';
+import { STATUS_LABELS } from '../data/cigapConstants';
 import { handleImageFallback } from '../utils/imageFallback';
-import { uploadAdminPhoto, isAdminAuthError } from '../utils/cigapApi';
+import {
+  uploadAdminPhoto,
+  isAdminAuthError,
+  revealReportContactOnServer,
+} from '../utils/cigapApi';
+import { hasStaffPermission, STAFF_ROLE_DEFINITIONS } from '../utils/rbac';
 import { AntiFraudInfoModal } from './AntiFraudInfoModal';
 import { EditReportModal } from './EditReportModal';
 import { DeleteReportModal } from './DeleteReportModal';
@@ -48,6 +57,8 @@ import { getThemeColors } from '../utils/themeColors';
 
 export interface AdminStatusUpdateExtras {
   officerName?: string;
+  assignedStaffId?: string | null;
+  internalNote?: string;
   estimatedCompletionDate?: string;
   isDelayed?: boolean;
   delayReason?: string;
@@ -58,6 +69,11 @@ export interface AdminStatusUpdateExtras {
 
 interface AdminDashboardProps {
   reports: ReportItem[];
+  currentStaff?: StaffUser;
+  externalSectionFilter?: StaffSection;
+  initialSelectedReportId?: string | null;
+  assignableStaff?: StaffUser[];
+  embeddedInPosko?: boolean;
   onUpdateStatus: (
     reportId: string,
     newStatus: ReportStatus,
@@ -75,8 +91,36 @@ interface AdminDashboardProps {
   accent?: ThemeAccent;
 }
 
+function mapSectionToFilter(section?: StaffSection): string {
+  switch (section) {
+    case 'pengaduan_baru':
+      return 'diterima';
+    case 'pengaduan_verifikasi':
+      return 'verifikasi_queue';
+    case 'pengaduan_karantina':
+      return 'hoaks';
+    case 'penanganan_disposisi':
+      return 'diteruskan_ke_dinas';
+    case 'penanganan_proses':
+      return 'tindak_lanjut';
+    case 'penanganan_menunggu':
+      return 'menunggu_tindak_lanjut';
+    case 'penanganan_terlambat':
+      return 'terlambat';
+    case 'penanganan_selesai':
+      return 'selesai';
+    default:
+      return 'all';
+  }
+}
+
 export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
   reports,
+  currentStaff,
+  externalSectionFilter,
+  initialSelectedReportId,
+  assignableStaff = [],
+  embeddedInPosko = false,
   onUpdateStatus,
   onUpdateReport,
   onDeleteReport,
@@ -87,10 +131,43 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
   accent = 'blue',
 }) => {
   const themeColors = getThemeColors(accent);
-  const [selectedReportId, setSelectedReportId] = useState<string | null>(reports[0]?.id ?? null);
-  const [targetStatus, setTargetStatus] = useState<ReportStatus>('diverifikasi');
+  const effectiveRole = currentStaff?.role ?? 'SUPER_ADMIN';
+  const canVerify = hasStaffPermission(effectiveRole, 'canVerify');
+  const canQuarantine = hasStaffPermission(effectiveRole, 'canQuarantine');
+  const canSetPriority = hasStaffPermission(effectiveRole, 'canSetPriority');
+  const canAssignDept = hasStaffPermission(effectiveRole, 'canAssignDept');
+  const canUploadFieldPhoto = hasStaffPermission(effectiveRole, 'canUploadFieldPhoto');
+  const canEditReport = hasStaffPermission(effectiveRole, 'canEditReport');
+  const canDeleteReport = hasStaffPermission(effectiveRole, 'canDeleteReport');
+  const canResetData = hasStaffPermission(effectiveRole, 'canResetData');
+  const canRevealPhone = hasStaffPermission(effectiveRole, 'canRevealPhone');
+
+  const allowedTargetStatuses: ReportStatus[] =
+    effectiveRole === 'VERIFIKATOR'
+      ? ['diverifikasi', 'dalam_peninjauan', 'ditolak']
+      : effectiveRole === 'PETUGAS_LAPANGAN'
+      ? ['tindak_lanjut', 'menunggu_tindak_lanjut', 'selesai']
+      : [
+          'diterima',
+          'diverifikasi',
+          'dalam_peninjauan',
+          'diteruskan_ke_dinas',
+          'tindak_lanjut',
+          'menunggu_tindak_lanjut',
+          'selesai',
+          'ditolak',
+        ];
+
+  const [selectedReportId, setSelectedReportId] = useState<string | null>(
+    initialSelectedReportId ?? reports[0]?.id ?? null
+  );
+  const [targetStatus, setTargetStatus] = useState<ReportStatus>(allowedTargetStatuses[0]);
   const [adminNote, setAdminNote] = useState('');
-  const [assignedDept, setAssignedDept] = useState('Dinas SDA, Bina Marga & Bina Konstruksi (DSDABMBK) Tangsel');
+  const [internalNote, setInternalNote] = useState('');
+  const [assignedDept, setAssignedDept] = useState(
+    'Dinas SDA, Bina Marga & Bina Konstruksi (DSDABMBK) Tangsel'
+  );
+  const [assignedStaffId, setAssignedStaffId] = useState<string>('');
   const [officerName, setOfficerName] = useState('');
   const [estimatedCompletionDate, setEstimatedCompletionDate] = useState('');
   const [isDelayed, setIsDelayed] = useState(false);
@@ -100,21 +177,18 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
   const [priorityReason, setPriorityReason] = useState('');
   const [resolvedPhotoUrl, setResolvedPhotoUrl] = useState('');
   const [resolvedUploadError, setResolvedUploadError] = useState('');
-  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<string>(
+    mapSectionToFilter(externalSectionFilter)
+  );
   const [successToast, setSuccessToast] = useState('');
   const [isAntiFraudModalOpen, setIsAntiFraudModalOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState<'queue' | 'action'>('queue');
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [isDispositionModalOpen, setIsDispositionModalOpen] = useState(false);
-
-  const filteredReports = reports.filter((r) => {
-    if (statusFilter === 'all') return true;
-    if (statusFilter === 'hoaks') return r.verification?.isSuspectedFake || r.status === 'ditolak';
-    return r.status === statusFilter;
-  });
-
-  const activeReport = reports.find((r) => r.id === selectedReportId) || filteredReports[0];
+  const [revealedPhoneMap, setRevealedPhoneMap] = useState<Record<string, string | null>>({});
+  const [revealingPhone, setRevealingPhone] = useState(false);
+  const [revealError, setRevealError] = useState('');
 
   const syncFormWithReport = (r: ReportItem) => {
     const nextStatusMap: Record<ReportStatus, ReportStatus> = {
@@ -127,10 +201,16 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
       selesai: 'selesai',
       ditolak: 'ditolak',
     };
-    setTargetStatus(nextStatusMap[r.status] || 'diverifikasi');
+    const preferredNext = nextStatusMap[r.status] || 'diverifikasi';
+    setTargetStatus(
+      allowedTargetStatuses.includes(preferredNext)
+        ? preferredNext
+        : allowedTargetStatuses[0]
+    );
     setAssignedDept(
       r.assignedDepartment || 'Dinas SDA, Bina Marga & Bina Konstruksi (DSDABMBK) Tangsel'
     );
+    setAssignedStaffId(r.assignedStaffId || '');
     setOfficerName(r.officerName || '');
     setEstimatedCompletionDate(r.estimatedCompletionDate || '');
     setIsDelayed(Boolean(r.isDelayed));
@@ -140,7 +220,64 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
     setPriorityReason('');
     setResolvedPhotoUrl(r.resolvedPhotoUrl || '');
     setAdminNote('');
+    setInternalNote('');
+    setRevealError('');
   };
+
+  useEffect(() => {
+    if (externalSectionFilter) {
+      setStatusFilter(mapSectionToFilter(externalSectionFilter));
+    }
+  }, [externalSectionFilter]);
+
+  useEffect(() => {
+    if (initialSelectedReportId) {
+      setSelectedReportId(initialSelectedReportId);
+      const found = reports.find((item) => item.id === initialSelectedReportId);
+      if (found) {
+        syncFormWithReport(found);
+        setMobileTab('action');
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialSelectedReportId]);
+
+  const filteredReports = reports.filter((r) => {
+    if (statusFilter === 'all') return true;
+    if (statusFilter === 'hoaks') return r.verification?.isSuspectedFake || r.status === 'ditolak';
+    if (statusFilter === 'verifikasi_queue') {
+      return (
+        r.status === 'diterima' ||
+        r.status === 'diverifikasi' ||
+        r.status === 'dalam_peninjauan'
+      );
+    }
+    if (statusFilter === 'terlambat') {
+      if (r.status === 'selesai' || r.status === 'ditolak') return false;
+      if (r.isDelayed) return true;
+      if (!r.estimatedCompletionDate) return false;
+      const parsed = Date.parse(`${r.estimatedCompletionDate}T23:59:59+07:00`);
+      return !Number.isNaN(parsed) && parsed < Date.now();
+    }
+    return r.status === statusFilter;
+  });
+
+  // Always keep activeReport strictly synchronized with the visible filtered queue
+  const activeReport =
+    filteredReports.find((r) => r.id === selectedReportId) || filteredReports[0] || null;
+  const revealedPhone = activeReport ? revealedPhoneMap[activeReport.id] : undefined;
+
+  useEffect(() => {
+    if (!activeReport) {
+      if (selectedReportId !== null) setSelectedReportId(null);
+      return;
+    }
+    if (selectedReportId !== activeReport.id) {
+      setSelectedReportId(activeReport.id);
+      syncFormWithReport(activeReport);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeReport?.id, statusFilter]);
 
   const activeVerification = activeReport?.verification || (activeReport ? verifyReportAuthenticity({
     title: activeReport.title,
@@ -153,6 +290,30 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
     isAnonymous: activeReport.isAnonymous,
     existingReports: reports.filter(item => item.id !== activeReport.id),
   }) : null);
+
+  const handleRevealContact = async () => {
+    if (!activeReport || !canRevealPhone) return;
+    setRevealingPhone(true);
+    setRevealError('');
+    try {
+      const res = await revealReportContactOnServer(
+        activeReport.id,
+        `Klarifikasi operasional laporan #${activeReport.id}`
+      );
+      setRevealedPhoneMap((prev) => ({
+        ...prev,
+        [activeReport.id]: res.reporterPhone,
+      }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal membuka nomor kontak pelapor.';
+      setRevealError(msg);
+      if (isAdminAuthError(err)) {
+        onAuthError?.(msg);
+      }
+    } finally {
+      setRevealingPhone(false);
+    }
+  };
 
   const handleApplyUpdate = (e: React.FormEvent) => {
     e.preventDefault();
@@ -167,16 +328,24 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
       activeReport.id,
       targetStatus,
       adminNote.trim() || `Status diperbarui menjadi ${STATUS_LABELS[targetStatus]?.label || targetStatus} oleh Petugas Posko CIGAP.`,
-      assignedDept,
-      resolvedPhotoUrl || undefined,
+      canAssignDept ? assignedDept : undefined,
+      canUploadFieldPhoto ? (resolvedPhotoUrl || undefined) : undefined,
       {
-        officerName: officerName.trim() || undefined,
-        estimatedCompletionDate: estimatedCompletionDate || undefined,
-        isDelayed,
-        delayReason: delayReason.trim() || undefined,
+        officerName: canAssignDept ? (officerName.trim() || undefined) : undefined,
+        assignedStaffId: canAssignDept ? (assignedStaffId || null) : undefined,
+        internalNote: internalNote.trim() || undefined,
+        estimatedCompletionDate:
+          canAssignDept || effectiveRole === 'PETUGAS_LAPANGAN'
+            ? (estimatedCompletionDate || undefined)
+            : undefined,
+        isDelayed: canAssignDept || effectiveRole === 'PETUGAS_LAPANGAN' ? isDelayed : undefined,
+        delayReason:
+          canAssignDept || effectiveRole === 'PETUGAS_LAPANGAN'
+            ? (delayReason.trim() || undefined)
+            : undefined,
         rejectionReason: targetStatus === 'ditolak' ? (rejectionReason.trim() || adminNote.trim()) : undefined,
-        urgency: targetPriority === '' ? null : targetPriority,
-        priorityReason: priorityReason.trim() || undefined,
+        urgency: canSetPriority ? (targetPriority === '' ? null : targetPriority) : undefined,
+        priorityReason: canSetPriority ? (priorityReason.trim() || undefined) : undefined,
       }
     );
 
@@ -184,6 +353,7 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
       `Laporan #${activeReport.id} diperbarui ke "${STATUS_LABELS[targetStatus]?.label || targetStatus}" & notifikasi in-app terkirim.`
     );
     setAdminNote('');
+    setInternalNote('');
     setPriorityReason('');
     setTimeout(() => setSuccessToast(''), 4000);
   };
@@ -199,64 +369,62 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Admin Mode Alert Header */}
-      <div className="bg-gradient-to-r from-purple-900 via-indigo-900 to-slate-900 text-white rounded-3xl p-6 sm:p-7 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4 border border-purple-800/60">
-        <div className="space-y-1.5 max-w-2xl">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="px-3 py-1 rounded-full text-xs font-black uppercase tracking-wider bg-yellow-400 text-slate-950 flex items-center gap-1 shadow-sm">
-              <ShieldCheck size={14} /> Portal Operasional Dinas & Kecamatan
-            </span>
-            <span className="text-xs text-purple-200">
-              Posko Siaga CIGAP Ciputat
-            </span>
-            <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-semibold">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" /> Sesi Terverifikasi (PIN Aktif)
-            </span>
-          </div>
-          <h1 className={`${elderlyMode ? 'text-2xl sm:text-3xl' : 'text-xl sm:text-2xl'} font-black text-white`}>
-            Verifikasi & Penugasan Satgas Lapangan
-          </h1>
-          <p className="text-xs sm:text-sm text-purple-200">
-            Dinas berwenang dapat memvalidasi laporan warga, menugaskan unit armada lapangan, dan mengunggah foto bukti penanganan selesai.
-          </p>
-        </div>
-
-        {/* Quick stat chips & Lock action */}
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
-          <div className="flex items-center justify-between sm:justify-start gap-2">
-            <div className="bg-white/10 backdrop-blur-md px-3.5 py-2 rounded-2xl border border-white/20 text-center flex-1 sm:flex-initial">
-              <div className="text-lg font-black text-yellow-300">
-                {reports.filter((r) => r.status === 'diterima').length}
-              </div>
-              <div className="text-[10px] text-purple-200 uppercase font-semibold">Perlu Verifikasi</div>
+      {/* Admin Mode Alert Header (hidden when embedded in dedicated CiGap Posko shell) */}
+      {!embeddedInPosko && (
+        <div className="bg-gradient-to-r from-purple-900 via-indigo-900 to-slate-900 text-white rounded-3xl p-6 sm:p-7 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4 border border-purple-800/60">
+          <div className="space-y-1.5 max-w-2xl">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="px-3 py-1 rounded-full text-xs font-black uppercase tracking-wider bg-yellow-400 text-slate-950 flex items-center gap-1 shadow-sm">
+                <ShieldCheck size={14} /> Portal Operasional Dinas &amp; Kecamatan
+              </span>
+              <span className="text-xs text-purple-200">
+                Posko Siaga CIGAP Ciputat
+              </span>
             </div>
-            <div className="bg-white/10 backdrop-blur-md px-3.5 py-2 rounded-2xl border border-white/20 text-center flex-1 sm:flex-initial">
-              <div className="text-lg font-black text-cyan-300">
-                {reports.filter((r) => r.status === 'tindak_lanjut').length}
-              </div>
-              <div className="text-[10px] text-purple-200 uppercase font-semibold">Sedang Dikerjakan</div>
-            </div>
-            <div className="bg-white/10 backdrop-blur-md px-3.5 py-2 rounded-2xl border border-white/20 text-center flex-1 sm:flex-initial">
-              <div className="text-lg font-black text-sky-300">
-                {reports.filter((r) => r.status === 'selesai').length}
-              </div>
-              <div className="text-[10px] text-purple-200 uppercase font-semibold">Telah Tuntas</div>
-            </div>
+            <h1 className={`${elderlyMode ? 'text-2xl sm:text-3xl' : 'text-xl sm:text-2xl'} font-black text-white`}>
+              Verifikasi &amp; Penugasan Satgas Lapangan
+            </h1>
+            <p className="text-xs sm:text-sm text-purple-200">
+              Dinas berwenang dapat memvalidasi laporan warga, menugaskan unit armada lapangan, dan mengunggah foto bukti penanganan selesai.
+            </p>
           </div>
 
-          {onLockAdmin && (
-            <button
-              type="button"
-              onClick={onLockAdmin}
-              className="px-3.5 py-2 rounded-2xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 hover:text-white border border-rose-500/40 text-xs font-bold flex items-center justify-center gap-1.5 transition-all shadow-sm"
-              title="Kunci Dasbor & Keluar ke Mode Warga"
-            >
-              <Lock size={13} />
-              <span>Kunci / Keluar Admin</span>
-            </button>
-          )}
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
+            <div className="flex items-center justify-between sm:justify-start gap-2">
+              <div className="bg-white/10 backdrop-blur-md px-3.5 py-2 rounded-2xl border border-white/20 text-center flex-1 sm:flex-initial">
+                <div className="text-lg font-black text-yellow-300">
+                  {reports.filter((r) => r.status === 'diterima').length}
+                </div>
+                <div className="text-[10px] text-purple-200 uppercase font-semibold">Perlu Verifikasi</div>
+              </div>
+              <div className="bg-white/10 backdrop-blur-md px-3.5 py-2 rounded-2xl border border-white/20 text-center flex-1 sm:flex-initial">
+                <div className="text-lg font-black text-cyan-300">
+                  {reports.filter((r) => r.status === 'tindak_lanjut').length}
+                </div>
+                <div className="text-[10px] text-purple-200 uppercase font-semibold">Sedang Dikerjakan</div>
+              </div>
+              <div className="bg-white/10 backdrop-blur-md px-3.5 py-2 rounded-2xl border border-white/20 text-center flex-1 sm:flex-initial">
+                <div className="text-lg font-black text-sky-300">
+                  {reports.filter((r) => r.status === 'selesai').length}
+                </div>
+                <div className="text-[10px] text-purple-200 uppercase font-semibold">Telah Tuntas</div>
+              </div>
+            </div>
+
+            {onLockAdmin && (
+              <button
+                type="button"
+                onClick={onLockAdmin}
+                className="px-3.5 py-2 rounded-2xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 hover:text-white border border-rose-500/40 text-xs font-bold flex items-center justify-center gap-1.5 transition-all shadow-sm"
+                title="Kunci Dasbor & Keluar ke Mode Warga"
+              >
+                <Lock size={13} />
+                <span>Kunci / Keluar Admin</span>
+              </button>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Success Notification */}
       {successToast && (
@@ -315,32 +483,19 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                 className="text-xs font-bold px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
               >
                 <option value="all">Semua Status</option>
-                <option value="diterima">Laporan Diterima</option>
+                <option value="diterima">Laporan Diterima (Baru)</option>
+                <option value="verifikasi_queue">Antrean Verifikasi &amp; Peninjauan</option>
                 <option value="diverifikasi">Sedang Diverifikasi</option>
                 <option value="dalam_peninjauan">Dalam Peninjauan</option>
-                <option value="diteruskan_ke_dinas">Diteruskan ke Dinas</option>
+                <option value="diteruskan_ke_dinas">Disposisi Dinas</option>
                 <option value="tindak_lanjut">Dalam Penanganan</option>
                 <option value="menunggu_tindak_lanjut">Menunggu Tindak Lanjut</option>
+                <option value="terlambat">Terlambat / Perpanjangan</option>
                 <option value="selesai">Selesai</option>
-                <option value="hoaks">🚨 Karantina / Ditolak</option>
+                <option value="hoaks">Karantina / Ditolak</option>
               </select>
             </div>
             <div className="flex items-center gap-2">
-              {onResetReports && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (window.confirm('Muat ulang seluruh data pengaduan ke sampel standar awal Ciputat?')) {
-                      onResetReports();
-                    }
-                  }}
-                  className="px-2.5 py-1 rounded-lg text-xs font-bold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 flex items-center gap-1 transition-colors"
-                  title="Reset data ke sampel standar sistem"
-                >
-                  <RotateCcw size={12} />
-                  <span>Reset Sampel</span>
-                </button>
-              )}
               <span className="text-xs text-slate-400 font-semibold">
                 Total: {filteredReports.length}
               </span>
@@ -463,9 +618,37 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                         ? `Prioritas Penanganan: ${activeReport.urgency.toUpperCase()}`
                         : 'Prioritas: Belum Ditentukan Petugas'}
                     </span>
-                    <span className="text-xs font-bold text-slate-500">
-                      Pelapor: {activeReport.reporterName} ({activeReport.isAnonymous ? 'Anonim' : 'Terverifikasi'})
+                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700">
+                      Status Laporan: {STATUS_LABELS[activeReport.status]?.label || activeReport.status}
                     </span>
+                    <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                      Pelapor:{' '}
+                      {activeReport.identityMode === 'fully_anonymous'
+                        ? 'Warga Anonim (Tanpa Identitas)'
+                        : activeReport.identityMode === 'anonymous_public' || activeReport.isAnonymous
+                        ? 'Warga Anonim (Identitas Dirahasiakan dari Publik)'
+                        : `${activeReport.reporterName} (Lapor dengan Identitas)`}
+                    </span>
+                    <span
+                      className={`text-[11px] font-bold px-2 py-0.5 rounded-lg border ${
+                        activeReport.contactVerificationStatus === 'whatsapp_otp_verified'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                          : activeReport.hasReporterPhone
+                          ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                          : 'bg-slate-50 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      {activeReport.contactVerificationStatus === 'whatsapp_otp_verified'
+                        ? 'WhatsApp Terverifikasi OTP (Bukan Verifikasi KTP)'
+                        : activeReport.hasReporterPhone
+                        ? 'Kontak Belum Diverifikasi OTP'
+                        : 'Tanpa Kontak WhatsApp'}
+                    </span>
+                    {activeReport.whatsappUpdatesConsent && (
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+                        Setuju Update WA
+                      </span>
+                    )}
                   </div>
                   <h2 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white mt-1.5">
                     {activeReport.title}
@@ -475,18 +658,23 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                   </p>
                 </div>
 
-                {/* Admin Action Buttons (CRUD, WhatsApp, Disposisi) */}
+                {/* Admin Action Buttons (Role-Gated CRUD, WhatsApp, Disposisi) */}
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <a
-                    href={generateAdminWhatsAppUrl(activeReport)}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs transition-colors"
-                    title="Kirim notifikasi status resmi langsung ke nomor WhatsApp pelapor"
-                  >
-                    <PhoneCall size={13} />
-                    <span>Update WA Pelapor</span>
-                  </a>
+                  {revealedPhone && (
+                    <a
+                      href={generateAdminWhatsAppUrl({
+                        ...activeReport,
+                        reporterPhone: revealedPhone,
+                      })}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs transition-colors"
+                      title="Buka WhatsApp Web untuk mengabari pelapor"
+                    >
+                      <PhoneCall size={13} />
+                      <span>Hubungi WA Pelapor</span>
+                    </a>
+                  )}
 
                   <button
                     type="button"
@@ -498,7 +686,7 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                     <span>Cetak Disposisi</span>
                   </button>
 
-                  {onUpdateReport && (
+                  {onUpdateReport && canEditReport && (
                     <button
                       type="button"
                       onClick={() => setIsEditModalOpen(true)}
@@ -510,7 +698,7 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                     </button>
                   )}
 
-                  {onDeleteReport && (
+                  {onDeleteReport && canDeleteReport && (
                     <button
                       type="button"
                       onClick={() => setIsDeleteModalOpen(true)}
@@ -629,11 +817,54 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                       </span>
                     </div>
 
-                    <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-0.5 col-span-2 sm:col-span-2">
-                      <span className="text-[10px] text-slate-400 font-bold uppercase block">5. Kontak & Akuntabilitas</span>
-                      <span className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1">
-                        {activeReport.isAnonymous ? '🔒 Anonim (Dilindungi Sistem)' : `👤 ${activeReport.reporterName} ${activeReport.reporterPhone ? `(${activeReport.reporterPhone})` : ''}`}
+                    <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1 col-span-2 sm:col-span-2">
+                      <span className="text-[10px] text-slate-400 font-bold uppercase block">
+                        5. Kontak &amp; Akuntabilitas Pelapor
                       </span>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-slate-700 dark:text-slate-300">
+                          {activeReport.isAnonymous
+                            ? 'Anonim (Identitas publik disembunyikan)'
+                            : activeReport.reporterName}
+                          {activeReport.hasReporterPhone && (
+                            <span className="ml-1.5 font-mono text-[11px] text-slate-500">
+                              • {revealedPhone ? revealedPhone : (activeReport.reporterPhoneMasked || 'Tersamar')}
+                            </span>
+                          )}
+                        </span>
+                        {activeReport.hasReporterPhone && canRevealPhone && (
+                          revealedPhone ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setRevealedPhoneMap((prev) => {
+                                  const next = { ...prev };
+                                  delete next[activeReport.id];
+                                  return next;
+                                })
+                              }
+                              className="px-2 py-0.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[10px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1"
+                            >
+                              <EyeOff size={11} />
+                              Sembunyikan
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={handleRevealContact}
+                              disabled={revealingPhone}
+                              className="px-2 py-0.5 rounded-lg bg-amber-100 hover:bg-amber-200 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800 text-[10px] font-bold inline-flex items-center gap-1"
+                              title="Buka nomor telepon pelapor (tercatat di log audit)"
+                            >
+                              {revealingPhone ? <Loader2 size={11} className="animate-spin" /> : <Eye size={11} />}
+                              Buka Kontak (Teraudit)
+                            </button>
+                          )
+                        )}
+                      </div>
+                      {revealError && (
+                        <div className="text-[10px] text-rose-600 font-semibold">{revealError}</div>
+                      )}
                     </div>
                   </div>
 
@@ -649,68 +880,68 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
                   )}
 
-                  {/* Quick Audit Action Buttons */}
-                  <div className="pt-1 flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTargetStatus('diverifikasi');
-                        setAdminNote('Laporan lolos audit integritas lapangan oleh Satgas CIGAP. Dinyatakan valid untuk ditindaklanjuti.');
-                      }}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-bold ${themeColors.primaryBtn} text-white flex items-center gap-1.5 transition-colors shadow-sm`}
-                    >
-                      <CheckCircle2 size={14} />
-                      Loloskan & Nyatakan Valid
-                    </button>
+                  {/* Quick Audit Action Buttons (Role-Gated) */}
+                  {(canVerify || canQuarantine || revealedPhone) && (
+                    <div className="pt-1 flex flex-wrap items-center gap-2">
+                      {canVerify && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTargetStatus('diverifikasi');
+                            setAdminNote('Laporan lolos audit integritas lapangan oleh Satgas CIGAP. Dinyatakan valid untuk ditindaklanjuti.');
+                          }}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-bold ${themeColors.primaryBtn} text-white flex items-center gap-1.5 transition-colors shadow-sm`}
+                        >
+                          <CheckCircle2 size={14} />
+                          Loloskan &amp; Nyatakan Valid
+                        </button>
+                      )}
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTargetStatus('ditolak');
-                        setAdminNote('Ditolak: Terindikasi laporan palsu / tidak valid berdasarkan verifikasi koordinat lapangan dan SOP anti-hoaks Pemkot Tangsel.');
-                      }}
-                      className="px-3 py-1.5 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white flex items-center gap-1.5 transition-colors shadow-sm"
-                    >
-                      <XCircle size={14} />
-                      Tolak (Karantina Laporan Palsu)
-                    </button>
+                      {canQuarantine && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTargetStatus('ditolak');
+                            setAdminNote('Ditolak: Terindikasi laporan palsu / tidak valid berdasarkan verifikasi koordinat lapangan dan SOP anti-hoaks Pemkot Tangsel.');
+                          }}
+                          className="px-3 py-1.5 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white flex items-center gap-1.5 transition-colors shadow-sm"
+                        >
+                          <XCircle size={14} />
+                          Tolak (Karantina Laporan Palsu)
+                        </button>
+                      )}
 
-                    {activeReport.reporterPhone && (
-                      <a
-                        href={`https://wa.me/${activeReport.reporterPhone.replace(/[^0-9]/g, '')}?text=${encodeURIComponent(`Halo ${activeReport.reporterName}, kami dari Posko Siaga CIGAP Ciputat ingin konfirmasi laporan #${activeReport.id} terkait ${activeReport.title}.`)}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-1.5 transition-colors shadow-sm"
-                      >
-                        <PhoneCall size={14} />
-                        Klarifikasi via WhatsApp
-                      </a>
-                    )}
-                  </div>
+                      {revealedPhone && (
+                        <a
+                          href={`https://wa.me/${revealedPhone.replace(/[^0-9]/g, '')}?text=${encodeURIComponent(`Halo ${activeReport.reporterName}, kami dari Posko Siaga CIGAP Ciputat ingin konfirmasi laporan #${activeReport.id} terkait ${activeReport.title}.`)}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-1.5 transition-colors shadow-sm"
+                        >
+                          <PhoneCall size={14} />
+                          Klarifikasi via WhatsApp
+                        </a>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
               {/* Action Form */}
               <form onSubmit={handleApplyUpdate} className="space-y-4 pt-2">
-                {/* 1. Pilih Status Baru (8 Tahapan Lengkap) */}
+                {/* 1. Pilih Status Baru (Disaring sesuai Hak Akses Role) */}
                 <div className="space-y-2">
-                  <label className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
-                    <ShieldCheck size={14} className={themeColors.textAccent} />
-                    Pembaruan Status Penanganan (8 Tahap):
-                  </label>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                      <ShieldCheck size={14} className={themeColors.textAccent} />
+                      Pembaruan Status Penanganan:
+                    </label>
+                    <span className="text-[10px] text-slate-500">
+                      Role aktif: <strong>{STAFF_ROLE_DEFINITIONS[effectiveRole].label}</strong>
+                    </span>
+                  </div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                    {(
-                      [
-                        'diterima',
-                        'diverifikasi',
-                        'dalam_peninjauan',
-                        'diteruskan_ke_dinas',
-                        'tindak_lanjut',
-                        'menunggu_tindak_lanjut',
-                        'selesai',
-                        'ditolak',
-                      ] as ReportStatus[]
-                    ).map((st) => (
+                    {allowedTargetStatuses.map((st) => (
                       <button
                         key={st}
                         type="button"
@@ -747,168 +978,202 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
                 )}
 
-                {/* 1b. Penetapan Prioritas Penanganan (Wewenang Petugas) */}
-                <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2.5">
-                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
-                    <label className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
-                      <Flag size={14} className={themeColors.textAccent} />
-                      <span>Penetapan Prioritas Penanganan (Wewenang Petugas):</span>
-                    </label>
-                    <span className="text-[10px] text-slate-500 dark:text-slate-400">
-                      Berdasarkan kategori, isi laporan, lokasi &amp; hasil verifikasi
-                    </span>
-                  </div>
+                {/* 1b. Penetapan Prioritas Penanganan (Admin Posko / Super Admin) */}
+                {canSetPriority && (
+                  <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                      <label className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                        <Flag size={14} className={themeColors.textAccent} />
+                        <span>Penetapan Prioritas Penanganan (Wewenang Petugas):</span>
+                      </label>
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                        Berdasarkan kategori, isi laporan, lokasi &amp; hasil verifikasi
+                      </span>
+                    </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-                    {(
-                      [
-                        { value: '', label: 'Belum Ditentukan' },
-                        { value: 'rendah', label: 'Rendah' },
-                        { value: 'sedang', label: 'Sedang' },
-                        { value: 'tinggi', label: 'Tinggi' },
-                        { value: 'darurat', label: 'Darurat' },
-                      ] as { value: UrgencyLevel | ''; label: string }[]
-                    ).map((opt) => {
-                      const isSelected = targetPriority === opt.value;
-                      return (
-                        <button
-                          key={opt.value || 'none'}
-                          type="button"
-                          onClick={() => setTargetPriority(opt.value)}
-                          className={`py-2 px-2 rounded-xl text-[11px] font-bold border transition-all text-center cursor-pointer ${
-                            isSelected
-                              ? opt.value === 'darurat'
-                                ? 'bg-rose-600 text-white border-rose-600 shadow-sm'
-                                : opt.value === 'tinggi'
-                                ? 'bg-amber-600 text-white border-amber-600 shadow-sm'
-                                : opt.value === ''
-                                ? 'bg-slate-700 text-white border-slate-700 shadow-sm'
-                                : `${themeColors.solidBg} text-white border-transparent shadow-sm`
-                              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {targetPriority !== (activeReport.urgency || '') && (
-                    <input
-                      type="text"
-                      value={priorityReason}
-                      onChange={(e) => setPriorityReason(e.target.value)}
-                      placeholder="Dasar / alasan penetapan prioritas (opsional, misal: dekat sekolah & rawan kecelakaan)..."
-                      className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-                    />
-                  )}
-
-                  {activeReport.priorityHistory && activeReport.priorityHistory.length > 0 && (
-                    <div className="pt-2 border-t border-slate-200 dark:border-slate-700 space-y-1.5">
-                      <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
-                        <History size={12} className={themeColors.textAccent} />
-                        <span>Riwayat Perubahan Prioritas ({activeReport.priorityHistory.length})</span>
-                      </div>
-                      <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
-                        {[...activeReport.priorityHistory].reverse().map((entry) => (
-                          <div
-                            key={entry.id}
-                            className="text-[11px] px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col gap-0.5"
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                      {(
+                        [
+                          { value: '', label: 'Belum Ditentukan' },
+                          { value: 'rendah', label: 'Rendah' },
+                          { value: 'sedang', label: 'Sedang' },
+                          { value: 'tinggi', label: 'Tinggi' },
+                          { value: 'darurat', label: 'Darurat' },
+                        ] as { value: UrgencyLevel | ''; label: string }[]
+                      ).map((opt) => {
+                        const isSelected = targetPriority === opt.value;
+                        return (
+                          <button
+                            key={opt.value || 'none'}
+                            type="button"
+                            onClick={() => setTargetPriority(opt.value)}
+                            className={`py-2 px-2 rounded-xl text-[11px] font-bold border transition-all text-center cursor-pointer ${
+                              isSelected
+                                ? opt.value === 'darurat'
+                                  ? 'bg-rose-600 text-white border-rose-600 shadow-sm'
+                                  : opt.value === 'tinggi'
+                                  ? 'bg-amber-600 text-white border-amber-600 shadow-sm'
+                                  : opt.value === ''
+                                  ? 'bg-slate-700 text-white border-slate-700 shadow-sm'
+                                  : `${themeColors.solidBg} text-white border-transparent shadow-sm`
+                                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                            }`}
                           >
-                            <div className="flex flex-wrap items-center justify-between gap-1">
-                              <span className="font-bold text-slate-800 dark:text-slate-200">
-                                {(entry.previousPriority ? entry.previousPriority.toUpperCase() : 'BELUM DITENTUKAN')} → {(entry.newPriority ? entry.newPriority.toUpperCase() : 'BELUM DITENTUKAN')}
-                              </span>
-                              <span className="text-[10px] text-slate-400">{entry.timestamp}</span>
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {targetPriority !== (activeReport.urgency || '') && (
+                      <input
+                        type="text"
+                        value={priorityReason}
+                        onChange={(e) => setPriorityReason(e.target.value)}
+                        placeholder="Dasar / alasan penetapan prioritas (opsional, misal: dekat sekolah & rawan kecelakaan)..."
+                        className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                      />
+                    )}
+
+                    {activeReport.priorityHistory && activeReport.priorityHistory.length > 0 && (
+                      <div className="pt-2 border-t border-slate-200 dark:border-slate-700 space-y-1.5">
+                        <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                          <History size={12} className={themeColors.textAccent} />
+                          <span>Riwayat Perubahan Prioritas ({activeReport.priorityHistory.length})</span>
+                        </div>
+                        <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
+                          {[...activeReport.priorityHistory].reverse().map((entry) => (
+                            <div
+                              key={entry.id}
+                              className="text-[11px] px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col gap-0.5"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1">
+                                <span className="font-bold text-slate-800 dark:text-slate-200">
+                                  {(entry.previousPriority ? entry.previousPriority.toUpperCase() : 'BELUM DITENTUKAN')} → {(entry.newPriority ? entry.newPriority.toUpperCase() : 'BELUM DITENTUKAN')}
+                                </span>
+                                <span className="text-[10px] text-slate-400">{entry.timestamp}</span>
+                              </div>
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                                Oleh: {entry.actor}{entry.reason ? ` • Alasan: ${entry.reason}` : ''}
+                              </div>
                             </div>
-                            <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                              Oleh: {entry.actor}{entry.reason ? ` • Alasan: ${entry.reason}` : ''}
-                            </div>
-                          </div>
-                        ))}
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* 2. Disposisi Internal Dinas & Penugasan Petugas Lapangan */}
+                {canAssignDept && (
+                  <div className="space-y-3 p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                          <Building size={14} className={themeColors.textAccent} />
+                          Disposisi Internal Dinas / Satgas:
+                        </label>
+                        <select
+                          value={assignedDept}
+                          onChange={(e) => setAssignedDept(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs sm:text-sm font-semibold"
+                        >
+                          {departmentsList.map((dept, i) => (
+                            <option key={i} value={dept}>
+                              {dept}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                          <UserCheck size={14} className={themeColors.textAccent} />
+                          Tugaskan Akun Petugas Lapangan:
+                        </label>
+                        <select
+                          value={assignedStaffId}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setAssignedStaffId(val);
+                            const matched = assignableStaff.find((st) => st.id === val);
+                            if (matched) {
+                              setOfficerName(matched.fullName);
+                            }
+                          }}
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs sm:text-sm font-semibold"
+                        >
+                          <option value="">— Belum ditugaskan ke akun spesifik —</option>
+                          {assignableStaff.map((st) => (
+                            <option key={st.id} value={st.id}>
+                              {st.fullName} (@{st.username} • {STAFF_ROLE_DEFINITIONS[st.role].shortLabel})
+                            </option>
+                          ))}
+                        </select>
                       </div>
                     </div>
-                  )}
-                </div>
 
-                {/* 2. Tugaskan Dinas & Nama Petugas */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
-                      <Building size={14} className={themeColors.textAccent} />
-                      Dinas / Satgas Pelaksana:
-                    </label>
-                    <select
-                      value={assignedDept}
-                      onChange={(e) => setAssignedDept(e.target.value)}
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs sm:text-sm font-semibold"
-                    >
-                      {departmentsList.map((dept, i) => (
-                        <option key={i} value={dept}>
-                          {dept}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
-                      <User size={14} className={themeColors.textAccent} />
-                      Nama Petugas Lapangan (Opsional):
-                    </label>
-                    <input
-                      type="text"
-                      value={officerName}
-                      onChange={(e) => setOfficerName(e.target.value)}
-                      placeholder="Contoh: Budi Santoso (Koordinator Regu 2)"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs sm:text-sm"
-                    />
-                  </div>
-                </div>
-
-                {/* 2b. Penetapan / Pembaruan Estimasi Penyelesaian */}
-                <div className="p-3.5 rounded-2xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/80 space-y-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
-                    <div className="space-y-1">
-                      <label className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-                        <Clock size={14} className="text-sky-600" />
-                        <span>Estimasi Tanggal Penyelesaian:</span>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                        <User size={14} className={themeColors.textAccent} />
+                        Nama Koordinator / Regu Lapangan (Opsional):
                       </label>
                       <input
-                        type="date"
-                        value={estimatedCompletionDate}
-                        onChange={(e) => setEstimatedCompletionDate(e.target.value)}
-                        className="w-full px-3 py-2 rounded-xl border border-sky-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-xs font-semibold"
+                        type="text"
+                        value={officerName}
+                        onChange={(e) => setOfficerName(e.target.value)}
+                        placeholder="Contoh: Budi Santoso (Koordinator Regu 2)"
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs sm:text-sm"
                       />
                     </div>
-
-                    <label className="flex items-center gap-2 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800 cursor-pointer text-xs font-bold text-amber-800 dark:text-amber-300">
-                      <input
-                        type="checkbox"
-                        checked={isDelayed}
-                        onChange={(e) => setIsDelayed(e.target.checked)}
-                        className="w-4 h-4 rounded text-amber-600"
-                      />
-                      <span>Butuh Waktu Tambahan (Perpanjangan Estimasi)</span>
-                    </label>
                   </div>
+                )}
 
-                  {isDelayed && (
-                    <input
-                      type="text"
-                      value={delayReason}
-                      onChange={(e) => setDelayReason(e.target.value)}
-                      placeholder="Alasan penyesuaian estimasi (misal: menunggu material aspal / cuaca hujan deras)..."
-                      className="w-full px-3 py-2 rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs"
-                    />
-                  )}
-                </div>
+                {/* 2b. Penetapan / Pembaruan Estimasi Penyelesaian */}
+                {(canAssignDept || effectiveRole === 'PETUGAS_LAPANGAN') && (
+                  <div className="p-3.5 rounded-2xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/80 space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                      <div className="space-y-1">
+                        <label className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                          <Clock size={14} className="text-sky-600" />
+                          <span>Estimasi Tanggal Penyelesaian:</span>
+                        </label>
+                        <input
+                          type="date"
+                          value={estimatedCompletionDate}
+                          onChange={(e) => setEstimatedCompletionDate(e.target.value)}
+                          className="w-full px-3 py-2 rounded-xl border border-sky-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-xs font-semibold"
+                        />
+                      </div>
 
-                {/* 3. Catatan Dinas / Tanggapan Resmi */}
+                      <label className="flex items-center gap-2 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800 cursor-pointer text-xs font-bold text-amber-800 dark:text-amber-300">
+                        <input
+                          type="checkbox"
+                          checked={isDelayed}
+                          onChange={(e) => setIsDelayed(e.target.checked)}
+                          className="w-4 h-4 rounded text-amber-600"
+                        />
+                        <span>Butuh Waktu Tambahan (Perpanjangan Estimasi)</span>
+                      </label>
+                    </div>
+
+                    {isDelayed && (
+                      <input
+                        type="text"
+                        value={delayReason}
+                        onChange={(e) => setDelayReason(e.target.value)}
+                        placeholder="Alasan penyesuaian estimasi (misal: menunggu material aspal / cuaca hujan deras)..."
+                        className="w-full px-3 py-2 rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs"
+                      />
+                    )}
+                  </div>
+                )}
+
+                {/* 3. Catatan Publik (Tampil di Pelacakan Warga) */}
                 <div className="space-y-1.5">
                   <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
                     <FileText size={14} className={themeColors.textAccent} />
-                    Catatan Verifikasi / Keterangan Progres Pengerjaan:
+                    Catatan Publik (Tampil di Halaman Pelacakan Warga):
                   </label>
                   <textarea
                     rows={2}
@@ -919,8 +1184,29 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                   />
                 </div>
 
-                {/* 4. Foto Hasil Perbaikan (Jika Selesai) */}
-                {targetStatus === 'selesai' && (
+                {/* 3b. Catatan Internal Petugas (Privat — Tidak Pernah Tampil di Publik) */}
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
+                    <Lock size={13} />
+                    Catatan Internal Posko (Hanya Petugas — Tidak Tampil ke Warga):
+                  </label>
+                  {activeReport.internalNotes && (
+                    <div className="p-2.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 text-[11px] text-amber-900 dark:text-amber-200 whitespace-pre-line">
+                      <span className="font-bold block mb-0.5">Riwayat Catatan Internal:</span>
+                      {activeReport.internalNotes}
+                    </div>
+                  )}
+                  <textarea
+                    rows={2}
+                    value={internalNote}
+                    onChange={(e) => setInternalNote(e.target.value)}
+                    placeholder="Opsional: koordinasi regu, kebutuhan alat berat, atau catatan verifikasi internal..."
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/30 dark:bg-slate-800 text-xs sm:text-sm"
+                  />
+                </div>
+
+                {/* 4. Foto Hasil Perbaikan (Jika Selesai & Diizinkan Role) */}
+                {targetStatus === 'selesai' && canUploadFieldPhoto && (
                   <div className="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 space-y-3">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2 text-xs font-bold text-emerald-800 dark:text-emerald-300">

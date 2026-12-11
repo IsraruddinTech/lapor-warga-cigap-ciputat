@@ -5,28 +5,157 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
-import { INITIAL_NOTIFICATIONS, INITIAL_REPORTS, STATUS_LABELS } from './src/data/mockReports.ts';
+import { INITIAL_NOTIFICATIONS, INITIAL_REPORTS, STATUS_LABELS, CATEGORY_LABELS } from './src/data/mockReports.ts';
+import { verifyReportAuthenticity } from './src/utils/fakeReportVerifier.ts';
+import {
+  isWithinBufferedMapBounds,
+  SERVICE_AREA_OUTSIDE_MESSAGE,
+  validateCiputatCoordinate,
+} from './src/utils/ciputatGeo.ts';
+import {
+  hasStaffPermission,
+  maskPhoneNumber,
+  STAFF_ROLE_LIST,
+  type StaffPermission,
+} from './src/utils/rbac.ts';
+import {
+  clearDevSimulationPreview,
+  computeOtpHmac,
+  computeWebhookEventKey,
+  createSignedVerificationGrant,
+  decryptContactPhone,
+  encryptContactPhone,
+  generateSecureSixDigitOtp,
+  getDevSimulationPreview,
+  getOtpConfigValues,
+  getWhatsAppOtpRuntimeStatus,
+  hashNormalizedPhone,
+  isProductionRuntime,
+  maskE164Phone,
+  normalizePhoneToE164,
+  resolveActiveOtpProvider,
+  timingSafeHexEquals,
+  verifyMetaWebhookSignature,
+  verifySignedVerificationGrant,
+  type OtpPurpose,
+  type StoredOtpChallenge,
+} from './server/whatsappOtp.ts';
+import {
+  allocateUniqueReporterIdTx,
+  allocateUniqueTicketIdTx,
+  checkAndConsumePgRateLimit,
+  deleteStaffSessionInPg,
+  getActivePgTxClient,
+  getMediaObjectFromPg,
+  getStaffSessionFromPg,
+  isPostgresDriverEnabled,
+  loadSnapshotFromPostgres,
+  recordWebhookEventIfNewPg,
+  syncSnapshotToPostgresTx,
+  upsertMediaObjectInPg,
+  upsertStaffSessionInPg,
+  withPgLockedMutationTransaction,
+  withPgTransaction,
+  type PgDatabaseSnapshot,
+  type PgMediaObjectRecord,
+} from './server/postgresRepo.ts';
+import {
+  decodeAndValidateDataUrl,
+  extractMediaIdFromUrl,
+  getMediaStorageStatus,
+  readPrivateMediaObject,
+  storePrivateMediaBuffer,
+} from './server/mediaStorage.ts';
+import { runProductionPreflightCheck } from './server/preflightChecker.ts';
 import type {
+  AuditLogEntry,
+  CitizenReporterDetail,
+  CitizenReporterSummary,
+  ContactVerificationStatus,
+  IdentityMode,
+  KelurahanCiputat,
   PriorityHistoryEntry,
+  ReportCategory,
   ReportItem,
   ReportNotification,
   ReportPhoto,
   ReportStatus,
   ReportTimelineStep,
+  StaffDashboardSummary,
+  StaffRole,
+  StaffUser,
+  StorageStatusInfo,
+  SystemSettings,
   UrgencyLevel,
   UserFeedback,
 } from './src/types.ts';
 
+interface ReportSupportRecord {
+  reportId: string;
+  supporterHash: string;
+  createdAt: string;
+}
+
+interface StoredReportItem extends ReportItem {
+  trackingTokenHash?: string;
+}
+
+interface StoredCitizenReporter {
+  id_pelapor: string;
+  nama_pelapor: string;
+  no_telepon?: string;
+  encrypted_phone?: string;
+  normalizedPhoneHash?: string;
+  phone_verified_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface StoredStaffUser {
+  id: string;
+  username: string;
+  fullName: string;
+  role: StaffRole;
+  department?: string;
+  passwordHash: string;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt?: string;
+}
+
+interface IdempotencyRecord {
+  key: string;
+  reportId: string;
+  createdAtMs: number;
+}
+
 interface CigapDatabase {
-  reports: ReportItem[];
+  reports: StoredReportItem[];
   notifications: ReportNotification[];
+  supports?: ReportSupportRecord[];
+  reporters?: StoredCitizenReporter[];
+  staffUsers?: StoredStaffUser[];
+  auditLogs?: AuditLogEntry[];
+  systemSettings?: SystemSettings;
+  idempotencyRecords?: IdempotencyRecord[];
+  otpChallenges?: StoredOtpChallenge[];
+  mediaObjects?: PgMediaObjectRecord[];
+  webhookEventKeys?: string[];
   lastSequenceByYear?: Record<string, number>;
+  lastReporterSeqByYear?: Record<string, number>;
   updatedAt: string;
 }
 
 interface StoredAdminSession {
   sessionIdHash: string;
   csrfTokenHash: string;
+  staffId: string;
+  username: string;
+  fullName: string;
+  role: StaffRole;
+  department?: string;
+  isPinSession?: boolean;
   createdAtMs: number;
   expiresAtMs: number;
 }
@@ -37,20 +166,111 @@ interface LoginAttemptRecord {
   lockedUntilMs: number;
 }
 
+interface UpvoteRateRecord {
+  count: number;
+  windowStartMs: number;
+}
+
 const IS_VERCEL = Boolean(process.env.VERCEL);
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT_DIR = process.cwd();
-const DATA_DIR =
-  process.env.CIGAP_DATA_DIR ||
-  (IS_VERCEL ? path.join('/tmp', 'cigap-data') : path.join(ROOT_DIR, 'data'));
-const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
-const DB_FILE = path.join(DATA_DIR, 'cigap-db.json');
-const SESSIONS_FILE = path.join(DATA_DIR, 'cigap-sessions.json');
+
+function getDataDir(): string {
+  const configured = process.env.CIGAP_DATA_DIR?.trim();
+  if (configured) return configured;
+  return IS_VERCEL ? path.join('/tmp', 'cigap-data') : path.join(ROOT_DIR, 'data');
+}
+
+function getUploadsDir(): string {
+  return path.join(getDataDir(), 'uploads');
+}
+
+function getDbFile(): string {
+  return path.join(getDataDir(), 'cigap-db.json');
+}
+
+function getSessionsFile(): string {
+  return path.join(getDataDir(), 'cigap-sessions.json');
+}
+
+function getStorageStatusInfo(): StorageStatusInfo {
+  const customDir = Boolean(process.env.CIGAP_DATA_DIR?.trim());
+  const pgEnabled = isPostgresDriverEnabled();
+  const mediaStatus = getMediaStorageStatus();
+
+  const databaseEngine: StorageStatusInfo['databaseEngine'] = pgEnabled
+    ? 'postgres'
+    : IS_VERCEL
+    ? 'vercel_ephemeral_tmp'
+    : 'local_json';
+
+  const photoStorage: StorageStatusInfo['photoStorage'] =
+    mediaStatus.driver === 'vercel_blob'
+      ? 'vercel_blob_private'
+      : mediaStatus.driver === 's3'
+      ? 's3_private'
+      : IS_VERCEL
+      ? 'vercel_ephemeral_tmp'
+      : 'local_disk';
+
+  const isPersistentOnVercel = pgEnabled && mediaStatus.isPersistentOnVercel;
+
+  if (pgEnabled) {
+    return {
+      databaseEngine,
+      photoStorage,
+      isPersistentOnVercel,
+      dataDirLabel: mediaStatus.isPersistentOnVercel
+        ? `PostgreSQL (Pooled) + ${mediaStatus.driver === 'vercel_blob' ? 'Vercel Blob Private' : 'S3 Private'}`
+        : 'PostgreSQL (Pooled) — Media Storage belum permanen',
+      note: isPersistentOnVercel
+        ? 'Basis data PostgreSQL persisten dan penyimpanan foto privat telah aktif lintas instance serverless Vercel.'
+        : 'PostgreSQL aktif, namun penyimpanan foto masih belum menggunakan Private Blob/S3 permanen. Lengkapi konfigurasi media sebelum Production cutover.',
+    };
+  }
+
+  if (IS_VERCEL) {
+    return {
+      databaseEngine,
+      photoStorage,
+      isPersistentOnVercel: false,
+      dataDirLabel: '/tmp/cigap-data (Sementara)',
+      note:
+        'Lingkungan Vercel serverless masih menggunakan penyimpanan sementara (/tmp). Konfigurasikan DATABASE_URL + CIGAP_STORAGE_DRIVER=postgres dan Vercel Blob Private / S3 (lihat Pemeriksaan Kesiapan Production di bawah).',
+    };
+  }
+  return {
+    databaseEngine,
+    photoStorage,
+    isPersistentOnVercel: false,
+    dataDirLabel: customDir ? 'Direktori Terisolasi (CIGAP_DATA_DIR)' : 'data/cigap-db.json (Disk Lokal)',
+    note:
+      'Data saat ini tersimpan pada file JSON lokal dan direktori /uploads pada server ini. Untuk deployment produksi Vercel yang permanen, gunakan PostgreSQL dan Private Object Storage (lihat docs/MIGRATION_POSTGRES_VERCEL.md).',
+  };
+}
+
 const ADMIN_SESSION_COOKIE = 'cigap_admin_session';
+const SUPPORTER_COOKIE = 'cigap_supporter_id';
+const SUPPORTER_COOKIE_MAX_AGE_SECONDS = 365 * 24 * 60 * 60; // 1 tahun
 const SESSION_TTL_MS = 4 * 60 * 60 * 1000; // 4 jam
 const LOGIN_MAX_FAILURES = 5;
 const LOGIN_WINDOW_MS = 5 * 60 * 1000; // 5 menit
 const LOGIN_LOCKOUT_MS = 5 * 60 * 1000; // 5 menit
+const UPVOTE_RATE_LIMIT_MAX = 30;
+const UPVOTE_RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 menit
+const TRACKING_RATE_LIMIT_MAX = 30;
+const TRACKING_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000; // 5 menit
+const IDEMPOTENCY_TTL_MS = 10 * 60 * 1000; // 10 menit
+const MAX_AUDIT_LOGS = 2000;
+
+const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
+  serviceAreaName: 'Kecamatan Ciputat, Kota Tangerang Selatan',
+  autoQuarantineThreshold: 40,
+  defaultSlaDays: 3,
+  allowAnonymousContact: true,
+  updatedAt: new Date().toISOString(),
+  updatedBy: 'Sistem CiGap',
+};
 
 const BULAN_SHORT_ID = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
 
@@ -79,11 +299,13 @@ function formatWibNow(date: Date = new Date()): string {
 }
 
 function ensureDirectories(): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  const dataDir = getDataDir();
+  const uploadsDir = getUploadsDir();
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
   }
-  if (!fs.existsSync(UPLOADS_DIR)) {
-    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  if (!fs.existsSync(uploadsDir)) {
+    fs.mkdirSync(uploadsDir, { recursive: true });
   }
 }
 
@@ -95,8 +317,9 @@ function normalizeReport(r: ReportItem): ReportItem {
       ? [{ id: `ph-${r.id}`, url: r.photoUrl, uploadedAt: r.createdAt }]
       : [];
 
+  const { hasSupported: _transientHasSupported, ...rest } = r;
   return {
-    ...r,
+    ...rest,
     photos,
     photoUrl: photos[0]?.url || r.photoUrl || '',
     updatedAt: r.updatedAt || r.createdAt,
@@ -158,11 +381,41 @@ function generateUniqueReportId(database: CigapDatabase, now: Date = new Date())
   return candidate;
 }
 
-// Single-process write queue / mutex to serialize all critical DB read-modify-write operations
+async function generateUniqueReportIdUnified(
+  database: CigapDatabase,
+  now: Date = new Date()
+): Promise<string> {
+  if (!isPostgresDriverEnabled()) {
+    return generateUniqueReportId(database, now);
+  }
+  const year = getWibYear(now);
+  const yearNum = Number(year);
+  const seqMap = computeMaxSequenceByYear(database.reports, database.lastSequenceByYear);
+  const existingIds = new Set(database.reports.map((r) => r.id));
+  const activeClient = getActivePgTxClient();
+  const allocated = activeClient
+    ? await allocateUniqueTicketIdTx(activeClient, yearNum, existingIds, seqMap[year] || 0)
+    : await withPgTransaction((client) =>
+        allocateUniqueTicketIdTx(client, yearNum, existingIds, seqMap[year] || 0)
+      );
+
+  database.lastSequenceByYear = {
+    ...seqMap,
+    [year]: Math.max(seqMap[year] || 0, allocated.seq),
+  };
+  return allocated.id;
+}
+
+// Single-process write queue serialized with cross-instance PostgreSQL advisory lock
+// (pg_advisory_xact_lock inside a single ACID transaction) when CIGAP_STORAGE_DRIVER=postgres.
 let dbWriteQueue: Promise<void> = Promise.resolve();
 
 function withDatabaseWriteLock<T>(task: () => Promise<T> | T): Promise<T> {
-  const run = dbWriteQueue.then(() => task());
+  const run = dbWriteQueue.then(() =>
+    isPostgresDriverEnabled()
+      ? withPgLockedMutationTransaction(async () => task())
+      : task()
+  );
   dbWriteQueue = run.then(
     () => undefined,
     () => undefined
@@ -172,6 +425,344 @@ function withDatabaseWriteLock<T>(task: () => Promise<T> | T): Promise<T> {
 
 function hashSecretToken(raw: string): string {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+function hashStaffPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyStaffPassword(password: string, storedHash: string): boolean {
+  if (!storedHash || typeof storedHash !== 'string') return false;
+  const parts = storedHash.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derivedBuf = crypto.scryptSync(password, salt, 64);
+    const expectedBuf = Buffer.from(expectedHex, 'hex');
+    if (derivedBuf.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(derivedBuf, expectedBuf);
+  } catch {
+    return false;
+  }
+}
+
+function generateSecretTrackingToken(): string {
+  // 9 random bytes = 72 bits of entropy formatted as CGP-XXXXXX-XXXXXX-XXXXXX
+  const hex = crypto.randomBytes(9).toString('hex').toUpperCase();
+  return `CGP-${hex.slice(0, 6)}-${hex.slice(6, 12)}-${hex.slice(12, 18)}`;
+}
+
+function normalizePhoneDigits(raw?: string): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  let cleaned = raw.replace(/[^\d+]/g, '').trim();
+  if (!cleaned) return null;
+  if (cleaned.startsWith('+62')) cleaned = `0${cleaned.slice(3)}`;
+  else if (cleaned.startsWith('62') && cleaned.length >= 10) cleaned = `0${cleaned.slice(2)}`;
+  if (cleaned.length < 8) return null;
+  return cleaned;
+}
+
+function isRealReporterName(raw?: string): boolean {
+  if (!raw || typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (trimmed.length < 2) return false;
+  const lower = trimmed.toLowerCase();
+  const genericNames = [
+    'warga anonim',
+    'warga ciputat',
+    'anonim',
+    'tanpa nama',
+    'anonymous',
+    'warga',
+  ];
+  return !genericNames.includes(lower);
+}
+
+function computeMaxReporterSeqByYear(
+  reporters: StoredCitizenReporter[],
+  existingMap?: Record<string, number>
+): Record<string, number> {
+  const result: Record<string, number> = { ...(existingMap || {}) };
+  for (const rep of reporters) {
+    const match = rep?.id_pelapor?.match(/^PLP-(\d{4})-(\d+)$/);
+    if (match) {
+      const yr = match[1];
+      const seq = Number(match[2]);
+      if (Number.isFinite(seq) && seq > (result[yr] || 0)) {
+        result[yr] = seq;
+      }
+    }
+  }
+  return result;
+}
+
+function generateUniqueReporterId(database: CigapDatabase, now: Date = new Date()): string {
+  const year = getWibYear(now);
+  const reporters = Array.isArray(database.reporters) ? database.reporters : [];
+  const seqMap = computeMaxReporterSeqByYear(reporters, database.lastReporterSeqByYear);
+  let nextSeq = (seqMap[year] || 0) + 1;
+  const existingIds = new Set(reporters.map((r) => r.id_pelapor));
+  let candidate = `PLP-${year}-${String(nextSeq).padStart(3, '0')}`;
+  while (existingIds.has(candidate)) {
+    nextSeq += 1;
+    candidate = `PLP-${year}-${String(nextSeq).padStart(3, '0')}`;
+  }
+  database.lastReporterSeqByYear = {
+    ...seqMap,
+    [year]: nextSeq,
+  };
+  return candidate;
+}
+
+/**
+ * Links a citizen report to an existing or newly created warga_pelapor row ONLY when real identity
+ * (real name or phone number) is provided and mode is NOT fully_anonymous.
+ *
+ * STRICT DEDUPLICATION RULES:
+ * 1. fully_anonymous -> NEVER creates/links a profile (returns null).
+ * 2. Never auto-merge two citizens solely by matching name.
+ * 3. Never auto-merge unverified phone numbers! Profile matching via normalizedPhoneHash
+ *    ONLY happens when BOTH the incoming report phone is WhatsApp OTP verified AND
+ *    an existing warga_pelapor profile holds the same verified normalizedPhoneHash.
+ * 4. Contact phones are normalized to E.164 and encrypted at rest (AES-256-GCM).
+ */
+function resolveOrCreateCitizenReporter(
+  database: CigapDatabase,
+  options: {
+    rawName?: string;
+    rawPhone?: string;
+    isAnonymous: boolean;
+    identityMode?: IdentityMode;
+    contactVerificationStatus?: ContactVerificationStatus;
+    phoneVerifiedAt?: string;
+    nowIso: string;
+    nowDate?: Date;
+  }
+): string | null {
+  const effectiveMode: IdentityMode =
+    options.identityMode ||
+    (options.isAnonymous
+      ? normalizePhoneToE164(options.rawPhone)
+        ? 'anonymous_public'
+        : 'fully_anonymous'
+      : 'identified');
+
+  // Fully anonymous reports MUST keep id_pelapor = NULL and never create fake profiles
+  if (effectiveMode === 'fully_anonymous') {
+    return null;
+  }
+
+  const normalizedE164 = normalizePhoneToE164(options.rawPhone);
+  const hasRealName = isRealReporterName(options.rawName);
+  const trimmedName = hasRealName ? options.rawName!.trim() : '';
+
+  // Never create fake profiles if neither real name nor contact was provided
+  if (!normalizedE164 && !hasRealName) {
+    return null;
+  }
+
+  if (!Array.isArray(database.reporters)) {
+    database.reporters = [];
+  }
+
+  const isPhoneOtpVerified =
+    Boolean(normalizedE164) && options.contactVerificationStatus === 'whatsapp_otp_verified';
+  const verifiedPhoneHash =
+    isPhoneOtpVerified && normalizedE164 ? hashNormalizedPhone(normalizedE164) : undefined;
+
+  // Match/reuse existing profile ONLY for verified phone numbers
+  if (verifiedPhoneHash) {
+    const byVerifiedPhone = database.reporters.find(
+      (r) => Boolean(r.phone_verified_at) && r.normalizedPhoneHash === verifiedPhoneHash
+    );
+    if (byVerifiedPhone) {
+      if (
+        hasRealName &&
+        (!isRealReporterName(byVerifiedPhone.nama_pelapor) ||
+          byVerifiedPhone.nama_pelapor === 'Warga Anonim')
+      ) {
+        byVerifiedPhone.nama_pelapor = trimmedName;
+      }
+      if (!byVerifiedPhone.encrypted_phone && normalizedE164) {
+        byVerifiedPhone.encrypted_phone = encryptContactPhone(normalizedE164);
+        byVerifiedPhone.no_telepon = undefined;
+      }
+      byVerifiedPhone.phone_verified_at =
+        options.phoneVerifiedAt || byVerifiedPhone.phone_verified_at || options.nowIso;
+      byVerifiedPhone.updated_at = options.nowIso;
+      return byVerifiedPhone.id_pelapor;
+    }
+  }
+
+  // Never merge by name alone and never merge unverified phone numbers into existing profiles.
+  const newId = generateUniqueReporterId(database, options.nowDate || new Date());
+  const newReporter: StoredCitizenReporter = {
+    id_pelapor: newId,
+    nama_pelapor: hasRealName ? trimmedName : 'Warga Anonim',
+    encrypted_phone: normalizedE164 ? encryptContactPhone(normalizedE164) : undefined,
+    normalizedPhoneHash: verifiedPhoneHash,
+    phone_verified_at: isPhoneOtpVerified ? options.phoneVerifiedAt || options.nowIso : undefined,
+    created_at: options.nowIso,
+    updated_at: options.nowIso,
+  };
+  database.reporters.push(newReporter);
+  return newId;
+}
+
+async function generateUniqueReporterIdUnified(
+  database: CigapDatabase,
+  now: Date = new Date()
+): Promise<string> {
+  if (!isPostgresDriverEnabled()) {
+    return generateUniqueReporterId(database, now);
+  }
+  const year = getWibYear(now);
+  const yearNum = Number(year);
+  const reporters = Array.isArray(database.reporters) ? database.reporters : [];
+  const seqMap = computeMaxReporterSeqByYear(reporters, database.lastReporterSeqByYear);
+  const existingIds = new Set(reporters.map((r) => r.id_pelapor));
+  const activeClient = getActivePgTxClient();
+  const allocated = activeClient
+    ? await allocateUniqueReporterIdTx(activeClient, yearNum, existingIds, seqMap[year] || 0)
+    : await withPgTransaction((client) =>
+        allocateUniqueReporterIdTx(client, yearNum, existingIds, seqMap[year] || 0)
+      );
+
+  database.lastReporterSeqByYear = {
+    ...seqMap,
+    [year]: Math.max(seqMap[year] || 0, allocated.seq),
+  };
+  return allocated.id;
+}
+
+async function resolveOrCreateCitizenReporterUnified(
+  database: CigapDatabase,
+  options: {
+    rawName?: string;
+    rawPhone?: string;
+    isAnonymous: boolean;
+    identityMode?: IdentityMode;
+    contactVerificationStatus?: ContactVerificationStatus;
+    phoneVerifiedAt?: string;
+    nowIso: string;
+    nowDate?: Date;
+  }
+): Promise<string | null> {
+  if (!isPostgresDriverEnabled()) {
+    return resolveOrCreateCitizenReporter(database, options);
+  }
+
+  const effectiveMode: IdentityMode =
+    options.identityMode ||
+    (options.isAnonymous
+      ? normalizePhoneToE164(options.rawPhone)
+        ? 'anonymous_public'
+        : 'fully_anonymous'
+      : 'identified');
+
+  if (effectiveMode === 'fully_anonymous') {
+    return null;
+  }
+
+  const normalizedE164 = normalizePhoneToE164(options.rawPhone);
+  const hasRealName = isRealReporterName(options.rawName);
+  const trimmedName = hasRealName ? options.rawName!.trim() : '';
+
+  if (!normalizedE164 && !hasRealName) {
+    return null;
+  }
+
+  if (!Array.isArray(database.reporters)) {
+    database.reporters = [];
+  }
+
+  const isPhoneOtpVerified =
+    Boolean(normalizedE164) && options.contactVerificationStatus === 'whatsapp_otp_verified';
+  const verifiedPhoneHash =
+    isPhoneOtpVerified && normalizedE164 ? hashNormalizedPhone(normalizedE164) : undefined;
+
+  if (verifiedPhoneHash) {
+    const byVerifiedPhone = database.reporters.find(
+      (r) => Boolean(r.phone_verified_at) && r.normalizedPhoneHash === verifiedPhoneHash
+    );
+    if (byVerifiedPhone) {
+      if (
+        hasRealName &&
+        (!isRealReporterName(byVerifiedPhone.nama_pelapor) ||
+          byVerifiedPhone.nama_pelapor === 'Warga Anonim')
+      ) {
+        byVerifiedPhone.nama_pelapor = trimmedName;
+      }
+      if (!byVerifiedPhone.encrypted_phone && normalizedE164) {
+        byVerifiedPhone.encrypted_phone = encryptContactPhone(normalizedE164);
+        byVerifiedPhone.no_telepon = undefined;
+      }
+      byVerifiedPhone.phone_verified_at =
+        options.phoneVerifiedAt || byVerifiedPhone.phone_verified_at || options.nowIso;
+      byVerifiedPhone.updated_at = options.nowIso;
+      return byVerifiedPhone.id_pelapor;
+    }
+  }
+
+  const newId = await generateUniqueReporterIdUnified(database, options.nowDate || new Date());
+  const newReporter: StoredCitizenReporter = {
+    id_pelapor: newId,
+    nama_pelapor: hasRealName ? trimmedName : 'Warga Anonim',
+    encrypted_phone: normalizedE164 ? encryptContactPhone(normalizedE164) : undefined,
+    normalizedPhoneHash: verifiedPhoneHash,
+    phone_verified_at: isPhoneOtpVerified ? options.phoneVerifiedAt || options.nowIso : undefined,
+    created_at: options.nowIso,
+    updated_at: options.nowIso,
+  };
+  database.reporters.push(newReporter);
+  return newId;
+}
+
+function toPublicStaffUser(u: StoredStaffUser): StaffUser {
+  return {
+    id: u.id,
+    username: u.username,
+    fullName: u.fullName,
+    role: u.role,
+    department: u.department,
+    isActive: u.isActive,
+    createdAt: u.createdAt,
+    updatedAt: u.updatedAt,
+    lastLoginAt: u.lastLoginAt,
+  };
+}
+
+function sessionToStaffUser(s: StoredAdminSession): StaffUser {
+  return {
+    id: s.staffId,
+    username: s.username,
+    fullName: s.fullName,
+    role: s.role,
+    department: s.department,
+    isActive: true,
+    isPinSession: Boolean(s.isPinSession),
+    createdAt: new Date(s.createdAtMs).toISOString(),
+    updatedAt: new Date(s.createdAtMs).toISOString(),
+  };
+}
+
+function appendAuditLog(
+  database: CigapDatabase,
+  entry: Omit<AuditLogEntry, 'id' | 'timestamp' | 'createdAtIso'>
+): AuditLogEntry {
+  const now = new Date();
+  const record: AuditLogEntry = {
+    id: `aud-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
+    timestamp: formatWibNow(now),
+    createdAtIso: now.toISOString(),
+    ...entry,
+  };
+  const existing = Array.isArray(database.auditLogs) ? database.auditLogs : [];
+  database.auditLogs = [record, ...existing].slice(0, MAX_AUDIT_LOGS);
+  return record;
 }
 
 function timingSafeMatchString(candidate: string, expected: string): boolean {
@@ -209,13 +800,14 @@ function loadSessionsFromDisk(): Map<string, StoredAdminSession> {
   ensureDirectories();
   const now = Date.now();
   const map = new Map<string, StoredAdminSession>();
-  if (!fs.existsSync(SESSIONS_FILE)) {
+  const sessionsFile = getSessionsFile();
+  if (!fs.existsSync(sessionsFile)) {
     return map;
   }
 
   try {
-    const raw = fs.readFileSync(SESSIONS_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as { sessions?: StoredAdminSession[] };
+    const raw = fs.readFileSync(sessionsFile, 'utf-8');
+    const parsed = JSON.parse(raw) as { sessions?: Partial<StoredAdminSession>[] };
     if (Array.isArray(parsed.sessions)) {
       for (const s of parsed.sessions) {
         if (
@@ -225,7 +817,24 @@ function loadSessionsFromDisk(): Map<string, StoredAdminSession> {
           typeof s.expiresAtMs === 'number' &&
           s.expiresAtMs > now
         ) {
-          map.set(s.sessionIdHash, s);
+          const role: StaffRole = STAFF_ROLE_LIST.includes(s.role as StaffRole)
+            ? (s.role as StaffRole)
+            : 'SUPER_ADMIN';
+          map.set(s.sessionIdHash, {
+            sessionIdHash: s.sessionIdHash,
+            csrfTokenHash: s.csrfTokenHash,
+            staffId: typeof s.staffId === 'string' && s.staffId ? s.staffId : 'pin-super-admin',
+            username: typeof s.username === 'string' && s.username ? s.username : 'posko-pin',
+            fullName:
+              typeof s.fullName === 'string' && s.fullName
+                ? s.fullName
+                : 'Koordinator Posko (PIN)',
+            role,
+            department: typeof s.department === 'string' ? s.department : undefined,
+            isPinSession: s.isPinSession !== undefined ? Boolean(s.isPinSession) : true,
+            createdAtMs: typeof s.createdAtMs === 'number' ? s.createdAtMs : now,
+            expiresAtMs: s.expiresAtMs,
+          });
         }
       }
     }
@@ -249,7 +858,7 @@ function saveSessionsAtomic(sessionsMap: Map<string, StoredAdminSession>): void 
 
   const serialized = JSON.stringify({ sessions: activeSessions }, null, 2);
   const tmpFile = path.join(
-    DATA_DIR,
+    getDataDir(),
     `cigap-sessions.json.tmp-${process.pid}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`
   );
 
@@ -260,7 +869,7 @@ function saveSessionsAtomic(sessionsMap: Map<string, StoredAdminSession>): void 
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = null;
-    fs.renameSync(tmpFile, SESSIONS_FILE);
+    fs.renameSync(tmpFile, getSessionsFile());
   } catch (err) {
     if (fd !== null) {
       try {
@@ -328,6 +937,52 @@ function buildAdminSessionCookieHeader(
   }
   const encodedVal = clear ? '' : encodeURIComponent(rawSessionId);
   return `${ADMIN_SESSION_COOKIE}=${encodedVal}; ${attrs.join('; ')}`;
+}
+
+function buildSupporterCookieHeader(rawSupporterToken: string, isHttps: boolean): string {
+  const attrs = ['HttpOnly', 'Path=/', `Max-Age=${SUPPORTER_COOKIE_MAX_AGE_SECONDS}`];
+  if (isHttps) {
+    if (IS_VERCEL) {
+      attrs.push('Secure', 'SameSite=Lax');
+    } else {
+      attrs.push('Secure', 'SameSite=None', 'Partitioned');
+    }
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  return `${SUPPORTER_COOKIE}=${encodeURIComponent(rawSupporterToken)}; ${attrs.join('; ')}`;
+}
+
+function getOrCreateSupporterHash(req: Request, res: Response): string {
+  const cookies = parseCookies(req);
+  const existingToken = cookies[SUPPORTER_COOKIE];
+  if (typeof existingToken === 'string' && /^[a-f0-9]{64}$/i.test(existingToken)) {
+    return hashSecretToken(existingToken);
+  }
+  const freshToken = crypto.randomBytes(32).toString('hex');
+  res.append('Set-Cookie', buildSupporterCookieHeader(freshToken, isHttpsRequest(req)));
+  return hashSecretToken(freshToken);
+}
+
+function getSupportedReportIdSet(
+  supports: ReportSupportRecord[] | undefined,
+  supporterHash: string
+): Set<string> {
+  const set = new Set<string>();
+  if (!Array.isArray(supports)) return set;
+  for (const entry of supports) {
+    if (entry && entry.supporterHash === supporterHash && typeof entry.reportId === 'string') {
+      set.add(entry.reportId);
+    }
+  }
+  return set;
+}
+
+function attachSupportFlag(report: ReportItem, supportedIds: Set<string>): ReportItem {
+  return {
+    ...report,
+    hasSupported: supportedIds.has(report.id),
+  };
 }
 
 function getAllowedOrigins(req: Request): Set<string> {
@@ -442,59 +1097,235 @@ function sanitizePublicAdminNotes(note: string | undefined, status: ReportStatus
   return trimmed;
 }
 
-function sanitizePublicReport(r: ReportItem): ReportItem {
+function resolveEffectiveIdentityMode(r: StoredReportItem): IdentityMode {
+  if (
+    r.identityMode === 'identified' ||
+    r.identityMode === 'anonymous_public' ||
+    r.identityMode === 'fully_anonymous'
+  ) {
+    return r.identityMode;
+  }
+  if (r.isAnonymous) {
+    return r.reporterPhone || r.reporterId ? 'anonymous_public' : 'fully_anonymous';
+  }
+  return 'identified';
+}
+
+function sanitizePublicReport(r: StoredReportItem): ReportItem {
+  const { trackingTokenHash: _tth, ...rest } = r;
+  const effectiveMode = resolveEffectiveIdentityMode(r);
+  const hideNameFromPublic =
+    effectiveMode === 'anonymous_public' ||
+    effectiveMode === 'fully_anonymous' ||
+    Boolean(r.isAnonymous);
+
+  // Public display shows the citizen's approved name ONLY when identityMode === 'identified'
+  // (historical reports without explicit identityMode retain privacy masking).
+  const publicReporterName = hideNameFromPublic
+    ? 'Warga Anonim'
+    : r.identityMode === 'identified'
+    ? isRealReporterName(r.reporterName)
+      ? r.reporterName
+      : 'Warga Ciputat'
+    : maskPublicReporterName(r.reporterName, r.isAnonymous);
+
   return {
-    ...r,
-    reporterName: maskPublicReporterName(r.reporterName, r.isAnonymous),
+    ...rest,
+    reporterName: publicReporterName,
     reporterPhone: undefined,
+    reporterPhoneMasked: undefined,
+    hasReporterPhone: undefined,
+    reporterId: undefined,
+    identityMode: effectiveMode,
+    contactVerificationStatus: undefined,
+    contactVerifiedAt: undefined,
+    whatsappUpdatesConsent: undefined,
+    whatsappUpdatesConsentAt: undefined,
+    submissionSource: undefined,
+    assignedStaffId: undefined,
     adminNotes: sanitizePublicAdminNotes(r.adminNotes, r.status),
     internalNotes: undefined,
     priorityUpdatedAt: undefined,
     priorityAssignedBy: undefined,
     priorityHistory: undefined,
     verification: undefined,
+    hasTrackingToken: Boolean(_tth || r.hasTrackingToken),
   };
+}
+
+function sanitizeStaffReport(r: StoredReportItem): ReportItem {
+  const { trackingTokenHash: _tth, reporterPhone, ...rest } = r;
+  const decryptedPhone = decryptContactPhone(reporterPhone);
+  const maskedPhone = decryptedPhone
+    ? maskE164Phone(decryptedPhone) || maskPhoneNumber(decryptedPhone)
+    : null;
+  const effectiveMode = resolveEffectiveIdentityMode(r);
+  const contactStatus: ContactVerificationStatus =
+    r.contactVerificationStatus ||
+    (decryptedPhone ? 'unverified' : 'none');
+
+  return {
+    ...rest,
+    identityMode: effectiveMode,
+    contactVerificationStatus: contactStatus,
+    reporterPhone: undefined, // Never return raw phone in list/detail GET; requires audited reveal-contact
+    reporterPhoneMasked: maskedPhone || undefined,
+    hasReporterPhone: Boolean(decryptedPhone && decryptedPhone.trim().length > 0),
+    hasTrackingToken: Boolean(_tth || r.hasTrackingToken),
+  };
+}
+
+function sanitizeTrackingReport(r: StoredReportItem): ReportItem {
+  // Citizen-safe private token view: includes status, timeline, photos, estimation, public adminNotes,
+  // and masks/excludes sensitive phone & internal officer notes.
+  return sanitizePublicReport(r);
+}
+
+function migrateRelationalReporters(database: CigapDatabase): boolean {
+  let changed = false;
+  if (!Array.isArray(database.reporters)) {
+    database.reporters = [];
+    changed = true;
+  }
+  for (let i = 0; i < database.reports.length; i += 1) {
+    const rep = database.reports[i];
+    if (rep.reporterId !== undefined) continue;
+    const nowIso = rep.createdAtIso || new Date().toISOString();
+    const linkedId = resolveOrCreateCitizenReporter(database, {
+      rawName: rep.reporterName,
+      rawPhone: rep.reporterPhone,
+      isAnonymous: Boolean(rep.isAnonymous),
+      nowIso,
+    });
+    database.reports[i] = {
+      ...rep,
+      reporterId: linkedId,
+      submissionSource: rep.submissionSource || 'portal_warga_web',
+    };
+    changed = true;
+  }
+  return changed;
 }
 
 function loadDatabase(): CigapDatabase {
   ensureDirectories();
-  if (!fs.existsSync(DB_FILE)) {
-    const initialReports = INITIAL_REPORTS.map(normalizeReport);
+  const dbFile = getDbFile();
+  if (!fs.existsSync(dbFile)) {
+    const initialReports: StoredReportItem[] = INITIAL_REPORTS.map((r) => normalizeReport(r));
     const initial: CigapDatabase = {
       reports: initialReports,
       notifications: INITIAL_NOTIFICATIONS,
+      supports: [],
+      reporters: [],
+      staffUsers: [],
+      auditLogs: [],
+      systemSettings: { ...DEFAULT_SYSTEM_SETTINGS },
+      idempotencyRecords: [],
       lastSequenceByYear: computeMaxSequenceByYear(initialReports),
+      lastReporterSeqByYear: {},
       updatedAt: new Date().toISOString(),
     };
+    migrateRelationalReporters(initial);
     saveDatabase(initial);
     return initial;
   }
 
   try {
-    const raw = fs.readFileSync(DB_FILE, 'utf-8');
+    const raw = fs.readFileSync(dbFile, 'utf-8');
     const parsed = JSON.parse(raw) as Partial<CigapDatabase>;
-    const reports = Array.isArray(parsed.reports)
-      ? parsed.reports.map(normalizeReport)
-      : INITIAL_REPORTS.map(normalizeReport);
+    const reports: StoredReportItem[] = Array.isArray(parsed.reports)
+      ? parsed.reports.map((r) => normalizeReport(r) as StoredReportItem)
+      : INITIAL_REPORTS.map((r) => normalizeReport(r));
     const notifications = Array.isArray(parsed.notifications)
       ? parsed.notifications
       : INITIAL_NOTIFICATIONS;
+    const supports = Array.isArray(parsed.supports)
+      ? parsed.supports.filter(
+          (s): s is ReportSupportRecord =>
+            Boolean(s) &&
+            typeof s.reportId === 'string' &&
+            typeof s.supporterHash === 'string' &&
+            typeof s.createdAt === 'string'
+        )
+      : [];
+    const reporters = Array.isArray(parsed.reporters) ? parsed.reporters : undefined;
+    const staffUsers = Array.isArray(parsed.staffUsers) ? parsed.staffUsers : [];
+    const auditLogs = Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [];
+    const systemSettings: SystemSettings = {
+      ...DEFAULT_SYSTEM_SETTINGS,
+      ...(parsed.systemSettings || {}),
+    };
+    const nowMs = Date.now();
+    const idempotencyRecords = Array.isArray(parsed.idempotencyRecords)
+      ? parsed.idempotencyRecords.filter(
+          (rec) =>
+            rec &&
+            typeof rec.key === 'string' &&
+            typeof rec.reportId === 'string' &&
+            typeof rec.createdAtMs === 'number' &&
+            nowMs - rec.createdAtMs <= IDEMPOTENCY_TTL_MS
+        )
+      : [];
+    const otpChallenges = Array.isArray(parsed.otpChallenges)
+      ? parsed.otpChallenges.filter(
+          (ch) =>
+            ch &&
+            typeof ch.challengeId === 'string' &&
+            typeof ch.phoneHash === 'string' &&
+            nowMs - ch.sentAtMs <= 24 * 60 * 60 * 1000
+        )
+      : [];
+    const mediaObjects = Array.isArray(parsed.mediaObjects) ? parsed.mediaObjects : [];
+    const webhookEventKeys = Array.isArray(parsed.webhookEventKeys)
+      ? parsed.webhookEventKeys.filter((k): k is string => typeof k === 'string').slice(-2000)
+      : [];
     const lastSequenceByYear = computeMaxSequenceByYear(reports, parsed.lastSequenceByYear);
-    return {
+    const loaded: CigapDatabase = {
       reports,
       notifications,
+      supports,
+      reporters,
+      staffUsers,
+      auditLogs,
+      systemSettings,
+      idempotencyRecords,
+      otpChallenges,
+      mediaObjects,
+      webhookEventKeys,
       lastSequenceByYear,
+      lastReporterSeqByYear: parsed.lastReporterSeqByYear || {},
       updatedAt: parsed.updatedAt || new Date().toISOString(),
     };
+    const migrated = migrateRelationalReporters(loaded);
+    if (migrated) {
+      loaded.lastReporterSeqByYear = computeMaxReporterSeqByYear(
+        loaded.reporters || [],
+        loaded.lastReporterSeqByYear
+      );
+      try {
+        saveDatabase(loaded);
+      } catch {
+        // ignore migration save warning if filesystem read-only
+      }
+    }
+    return loaded;
   } catch (err) {
     console.error('Failed to parse cigap-db.json, preserving recovery fallback:', err);
-    const fallbackReports = INITIAL_REPORTS.map(normalizeReport);
+    const fallbackReports: StoredReportItem[] = INITIAL_REPORTS.map((r) => normalizeReport(r));
     const fallback: CigapDatabase = {
       reports: fallbackReports,
       notifications: INITIAL_NOTIFICATIONS,
+      supports: [],
+      reporters: [],
+      staffUsers: [],
+      auditLogs: [],
+      systemSettings: { ...DEFAULT_SYSTEM_SETTINGS },
+      idempotencyRecords: [],
       lastSequenceByYear: computeMaxSequenceByYear(fallbackReports),
+      lastReporterSeqByYear: {},
       updatedAt: new Date().toISOString(),
     };
+    migrateRelationalReporters(fallback);
     saveDatabase(fallback);
     return fallback;
   }
@@ -503,13 +1334,43 @@ function loadDatabase(): CigapDatabase {
 function saveDatabase(database: CigapDatabase): void {
   ensureDirectories();
   database.updatedAt = new Date().toISOString();
+  database.reports = database.reports.map((r) => normalizeReport(r) as StoredReportItem);
+  database.supports = Array.isArray(database.supports) ? database.supports : [];
+  database.reporters = Array.isArray(database.reporters) ? database.reporters : [];
+  database.staffUsers = Array.isArray(database.staffUsers) ? database.staffUsers : [];
+  database.auditLogs = Array.isArray(database.auditLogs)
+    ? database.auditLogs.slice(0, MAX_AUDIT_LOGS)
+    : [];
+  database.systemSettings = {
+    ...DEFAULT_SYSTEM_SETTINGS,
+    ...(database.systemSettings || {}),
+  };
+  const nowMs = Date.now();
+  database.idempotencyRecords = Array.isArray(database.idempotencyRecords)
+    ? database.idempotencyRecords.filter((rec) => nowMs - rec.createdAtMs <= IDEMPOTENCY_TTL_MS)
+    : [];
+  database.otpChallenges = Array.isArray(database.otpChallenges)
+    ? database.otpChallenges
+        .filter((ch) => nowMs - ch.sentAtMs <= 24 * 60 * 60 * 1000)
+        .slice(-500)
+    : [];
+  database.mediaObjects = Array.isArray(database.mediaObjects)
+    ? database.mediaObjects.slice(-2000)
+    : [];
+  database.webhookEventKeys = Array.isArray(database.webhookEventKeys)
+    ? database.webhookEventKeys.slice(-2000)
+    : [];
   database.lastSequenceByYear = computeMaxSequenceByYear(
     database.reports,
     database.lastSequenceByYear
   );
+  database.lastReporterSeqByYear = computeMaxReporterSeqByYear(
+    database.reporters,
+    database.lastReporterSeqByYear
+  );
   const serialized = JSON.stringify(database, null, 2);
   const tmpFile = path.join(
-    DATA_DIR,
+    getDataDir(),
     `cigap-db.json.tmp-${process.pid}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`
   );
 
@@ -520,7 +1381,7 @@ function saveDatabase(database: CigapDatabase): void {
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = null;
-    fs.renameSync(tmpFile, DB_FILE);
+    fs.renameSync(tmpFile, getDbFile());
   } catch (err) {
     if (fd !== null) {
       try {
@@ -540,66 +1401,204 @@ function saveDatabase(database: CigapDatabase): void {
   }
 }
 
-function saveBase64ImageToDisk(dataUrl: string, prefix = 'evidence'): string {
-  ensureDirectories();
-  const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
-  if (!match) {
-    return dataUrl;
+async function loadDatabaseUnified(): Promise<CigapDatabase> {
+  if (isPostgresDriverEnabled()) {
+    return loadSnapshotFromPostgres();
   }
-
-  const mime = match[1].toLowerCase();
-  const base64Data = match[2];
-  let ext = 'jpg';
-  if (mime.includes('png')) ext = 'png';
-  else if (mime.includes('webp')) ext = 'webp';
-  else if (mime.includes('gif')) ext = 'gif';
-
-  const fileName = `${prefix}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.${ext}`;
-  const filePath = path.join(UPLOADS_DIR, fileName);
-  const buffer = Buffer.from(base64Data, 'base64');
-  fs.writeFileSync(filePath, buffer);
-  return `/uploads/${fileName}`;
+  return loadDatabase();
 }
 
-function persistInlineReportPhotos(report: ReportItem): ReportItem {
-  let primaryPhotoUrl = report.photoUrl || '';
-  if (primaryPhotoUrl.startsWith('data:image/')) {
-    primaryPhotoUrl = saveBase64ImageToDisk(primaryPhotoUrl, `rep-${report.id}`);
+async function saveDatabaseUnified(
+  database: CigapDatabase,
+  options?: { deletedReportId?: string }
+): Promise<void> {
+  if (isPostgresDriverEnabled()) {
+    const pgSnapshot: PgDatabaseSnapshot = {
+      reports: database.reports,
+      notifications: database.notifications,
+      supports: database.supports || [],
+      reporters: database.reporters || [],
+      staffUsers: database.staffUsers || [],
+      auditLogs: (database.auditLogs || []).slice(0, MAX_AUDIT_LOGS),
+      systemSettings: database.systemSettings || { ...DEFAULT_SYSTEM_SETTINGS },
+      idempotencyRecords: database.idempotencyRecords || [],
+      otpChallenges: database.otpChallenges || [],
+      mediaObjects: database.mediaObjects || [],
+      webhookEventKeys: database.webhookEventKeys || [],
+      lastSequenceByYear: computeMaxSequenceByYear(database.reports, database.lastSequenceByYear),
+      lastReporterSeqByYear: computeMaxReporterSeqByYear(
+        database.reporters || [],
+        database.lastReporterSeqByYear
+      ),
+      updatedAt: new Date().toISOString(),
+    };
+    const activeClient = getActivePgTxClient();
+    if (activeClient) {
+      await syncSnapshotToPostgresTx(activeClient, pgSnapshot, options);
+    } else {
+      await withPgLockedMutationTransaction(async (client) => {
+        await syncSnapshotToPostgresTx(client, pgSnapshot, options);
+      });
+    }
+    return;
+  }
+  saveDatabase(database);
+}
+
+class InlineMediaStorageError extends Error {
+  statusCode: number;
+
+  constructor(message: string, statusCode: number) {
+    super(message);
+    this.name = 'InlineMediaStorageError';
+    this.statusCode = statusCode;
+  }
+}
+
+async function persistInlineDataUrlUnified(
+  dataUrl: string,
+  options: {
+    prefix: string;
+    kind: 'bukti_pelapor' | 'hasil_penanganan';
+    uploadedBy: string;
+    reportId?: string | null;
+  }
+): Promise<{ url: string; mediaRecord: PgMediaObjectRecord }> {
+  const mediaStatus = getMediaStorageStatus();
+  const isRuntimeVercel = Boolean(process.env.VERCEL);
+  if (isRuntimeVercel && mediaStatus.driver === 'local_disk') {
+    throw new InlineMediaStorageError(
+      'Penyimpanan foto privat (Vercel Blob / S3) belum dikonfigurasi pada environment serverless. Unggah foto langsung ditolak agar tidak menulis file sementara ke /tmp.',
+      503
+    );
   }
 
-  let photos: ReportPhoto[] = Array.isArray(report.photos) ? [...report.photos] : [];
-  photos = photos.map((p, idx) => {
-    if (p.url && p.url.startsWith('data:image/')) {
-      return {
-        ...p,
-        url: saveBase64ImageToDisk(p.url, `rep-${report.id}-${idx + 1}`),
-      };
+  let validated: ReturnType<typeof decodeAndValidateDataUrl>;
+  try {
+    validated = decodeAndValidateDataUrl(dataUrl);
+  } catch (valErr) {
+    throw new InlineMediaStorageError(
+      valErr instanceof Error
+        ? valErr.message
+        : 'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.',
+      400
+    );
+  }
+
+  try {
+    const stored = await storePrivateMediaBuffer({
+      buffer: validated.buffer,
+      mimeType: validated.mimeType,
+      ext: validated.ext,
+      sha256: validated.sha256,
+      kind: options.kind,
+      prefix: options.prefix,
+      reportId: options.reportId || null,
+      uploadsDir: getUploadsDir(),
+      uploadedBy: options.uploadedBy,
+    });
+
+    return {
+      url: `/api/media/${stored.record.id}`,
+      mediaRecord: stored.record,
+    };
+  } catch (err) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : 'Gagal menyimpan foto bukti ke penyimpanan privat.';
+    throw new InlineMediaStorageError(message, 503);
+  }
+}
+
+async function persistInlineReportPhotosUnified(
+  input: {
+    photoUrl?: string;
+    photos?: ReportPhoto[];
+    resolvedPhotoUrl?: string;
+  },
+  options: {
+    prefixSeed: string;
+    uploadedBy: string;
+    reportId?: string | null;
+    defaultUploadedAt?: string;
+  }
+): Promise<{
+  photoUrl: string;
+  photos: ReportPhoto[];
+  resolvedPhotoUrl?: string;
+  createdMediaRecords: PgMediaObjectRecord[];
+}> {
+  const createdMediaRecords: PgMediaObjectRecord[] = [];
+  const dedupCache = new Map<string, string>();
+
+  const storeOnce = async (
+    rawDataUrl: string,
+    prefix: string,
+    kind: 'bukti_pelapor' | 'hasil_penanganan'
+  ): Promise<string> => {
+    const cached = dedupCache.get(rawDataUrl);
+    if (cached) return cached;
+    const stored = await persistInlineDataUrlUnified(rawDataUrl, {
+      prefix,
+      kind,
+      uploadedBy: options.uploadedBy,
+      reportId: options.reportId || null,
+    });
+    dedupCache.set(rawDataUrl, stored.url);
+    createdMediaRecords.push(stored.mediaRecord);
+    return stored.url;
+  };
+
+  let primaryPhotoUrl = input.photoUrl || '';
+  if (primaryPhotoUrl.startsWith('data:image/')) {
+    primaryPhotoUrl = await storeOnce(
+      primaryPhotoUrl,
+      `rep-${options.prefixSeed}`,
+      'bukti_pelapor'
+    );
+  }
+
+  const incomingPhotos = Array.isArray(input.photos) ? input.photos : [];
+  const photos: ReportPhoto[] = [];
+  for (let idx = 0; idx < incomingPhotos.length; idx += 1) {
+    const p = incomingPhotos[idx];
+    if (p?.url && p.url.startsWith('data:image/')) {
+      const persistedUrl = await storeOnce(
+        p.url,
+        `rep-${options.prefixSeed}-${idx + 1}`,
+        'bukti_pelapor'
+      );
+      photos.push({ ...p, url: persistedUrl });
+    } else if (p) {
+      photos.push(p);
     }
-    return p;
-  });
+  }
 
   if (photos.length === 0 && primaryPhotoUrl) {
-    photos = [
-      {
-        id: `ph-${report.id}-1`,
-        url: primaryPhotoUrl,
-        uploadedAt: report.createdAt,
-      },
-    ];
+    photos.push({
+      id: `ph-${options.prefixSeed}-1`,
+      url: primaryPhotoUrl,
+      uploadedAt: options.defaultUploadedAt || formatWibNow(),
+    });
   } else if (photos.length > 0 && !primaryPhotoUrl) {
     primaryPhotoUrl = photos[0].url;
   }
 
-  let resolvedPhotoUrl = report.resolvedPhotoUrl;
+  let resolvedPhotoUrl = input.resolvedPhotoUrl;
   if (resolvedPhotoUrl && resolvedPhotoUrl.startsWith('data:image/')) {
-    resolvedPhotoUrl = saveBase64ImageToDisk(resolvedPhotoUrl, `resolved-${report.id}`);
+    resolvedPhotoUrl = await storeOnce(
+      resolvedPhotoUrl,
+      `resolved-${options.prefixSeed}`,
+      'hasil_penanganan'
+    );
   }
 
   return {
-    ...report,
     photoUrl: primaryPhotoUrl,
     photos,
     resolvedPhotoUrl,
+    createdMediaRecords,
   };
 }
 
@@ -638,8 +1637,8 @@ function buildStatusNotificationMessage(
       };
     case 'diteruskan_ke_dinas':
       return {
-        title: 'Diteruskan ke Dinas',
-        message: `Laporan telah diteruskan kepada ${assignedDept || 'Dinas Teknis Terkait'}.`,
+        title: 'Disposisi Internal ke Dinas',
+        message: `Laporan ditugaskan secara internal kepada ${assignedDept || 'unit pelaksana terkait'}.`,
         type: 'status_update',
       };
     case 'tindak_lanjut':
@@ -678,10 +1677,33 @@ function buildStatusNotificationMessage(
 }
 
 export function createCigapServerApp(): express.Express {
-  ensureDirectories();
-  let db = loadDatabase();
-  const adminSessions = loadSessionsFromDisk();
+  if (!isPostgresDriverEnabled()) {
+    ensureDirectories();
+  }
+  let db: CigapDatabase = isPostgresDriverEnabled()
+    ? {
+        reports: [],
+        notifications: [],
+        supports: [],
+        reporters: [],
+        staffUsers: [],
+        auditLogs: [],
+        systemSettings: { ...DEFAULT_SYSTEM_SETTINGS },
+        idempotencyRecords: [],
+        otpChallenges: [],
+        mediaObjects: [],
+        webhookEventKeys: [],
+        lastSequenceByYear: {},
+        lastReporterSeqByYear: {},
+        updatedAt: new Date().toISOString(),
+      }
+    : loadDatabase();
+  const adminSessions = isPostgresDriverEnabled()
+    ? new Map<string, StoredAdminSession>()
+    : loadSessionsFromDisk();
   const loginAttempts = new Map<string, LoginAttemptRecord>();
+  const upvoteRateLimits = new Map<string, UpvoteRateRecord>();
+  const trackingRateLimits = new Map<string, UpvoteRateRecord>();
 
   // Periodic cleanup of expired sessions & stale rate-limit records (long-running server only)
   if (!IS_VERCEL) {
@@ -706,21 +1728,48 @@ export function createCigapServerApp(): express.Express {
           loginAttempts.delete(ip);
         }
       }
+      for (const [key, rec] of upvoteRateLimits.entries()) {
+        if (now - rec.windowStartMs > UPVOTE_RATE_LIMIT_WINDOW_MS) {
+          upvoteRateLimits.delete(key);
+        }
+      }
+      for (const [key, rec] of trackingRateLimits.entries()) {
+        if (now - rec.windowStartMs > TRACKING_RATE_LIMIT_WINDOW_MS) {
+          trackingRateLimits.delete(key);
+        }
+      }
     }, 10 * 60 * 1000).unref();
   }
 
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '30mb' }));
+  app.use(
+    express.json({
+      limit: '30mb',
+      verify: (req, _res, buf) => {
+        (req as Request & { rawBody?: Buffer }).rawBody = Buffer.from(buf);
+      },
+    })
+  );
+  const otpIpSendHistory = new Map<string, number[]>();
 
-  const getValidAdminSession = (req: Request): StoredAdminSession | null => {
+  const getValidAdminSession = async (req: Request): Promise<StoredAdminSession | null> => {
     const cookies = parseCookies(req);
     const rawSessionId = cookies[ADMIN_SESSION_COOKIE];
     if (!rawSessionId) return null;
 
     const sessionHash = hashSecretToken(rawSessionId);
     let existing = adminSessions.get(sessionHash);
-    if (!existing) {
+
+    if (isPostgresDriverEnabled()) {
+      const fromPg = await getStaffSessionFromPg(sessionHash);
+      if (!fromPg) {
+        adminSessions.delete(sessionHash);
+        return null;
+      }
+      existing = fromPg;
+      adminSessions.set(sessionHash, fromPg);
+    } else if (!existing) {
       const diskSessions = loadSessionsFromDisk();
       const fromDisk = diskSessions.get(sessionHash);
       if (fromDisk) {
@@ -732,58 +1781,103 @@ export function createCigapServerApp(): express.Express {
 
     if (existing.expiresAtMs <= Date.now()) {
       adminSessions.delete(sessionHash);
-      try {
-        saveSessionsAtomic(adminSessions);
-      } catch {
-        // ignore
+      if (isPostgresDriverEnabled()) {
+        await deleteStaffSessionInPg(sessionHash).catch(() => {});
+      } else {
+        try {
+          saveSessionsAtomic(adminSessions);
+        } catch {
+          // ignore
+        }
       }
       return null;
+    }
+
+    // If individual staff account, verify account is still active and sync latest role/name
+    if (!existing.isPinSession && existing.staffId !== 'pin-super-admin') {
+      const currentDb = await loadDatabaseUnified();
+      const staff = (currentDb.staffUsers || []).find((u) => u.id === existing!.staffId);
+      if (!staff || !staff.isActive) {
+        adminSessions.delete(sessionHash);
+        if (isPostgresDriverEnabled()) {
+          await deleteStaffSessionInPg(sessionHash).catch(() => {});
+        } else {
+          try {
+            saveSessionsAtomic(adminSessions);
+          } catch {
+            // ignore
+          }
+        }
+        return null;
+      }
+      existing.role = staff.role;
+      existing.fullName = staff.fullName;
+      existing.department = staff.department;
     }
 
     return existing;
   };
 
-  const requireAdminAuth = (req: Request, res: Response, next: NextFunction) => {
-    const session = getValidAdminSession(req);
-    if (!session) {
-      const cookies = parseCookies(req);
-      if (cookies[ADMIN_SESSION_COOKIE]) {
-        res.setHeader(
-          'Set-Cookie',
-          buildAdminSessionCookieHeader('', isHttpsRequest(req), true)
-        );
-      }
-      res.status(401).json({
-        error: 'Sesi petugas tidak valid atau telah kedaluwarsa. Silakan masukkan PIN petugas kembali.',
-      });
-      return;
-    }
+  const requireStaffAuth = (requiredPermission?: StaffPermission) => {
+    return async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const session = await getValidAdminSession(req);
+        if (!session) {
+          const cookies = parseCookies(req);
+          if (cookies[ADMIN_SESSION_COOKIE]) {
+            res.setHeader(
+              'Set-Cookie',
+              buildAdminSessionCookieHeader('', isHttpsRequest(req), true)
+            );
+          }
+          res.status(401).json({
+            error: 'Sesi petugas tidak valid atau telah kedaluwarsa. Silakan masuk kembali.',
+          });
+          return;
+        }
 
-    const isMutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase());
-    if (isMutating) {
-      if (!isAllowedOrigin(req)) {
-        res.status(403).json({ error: 'Origin permintaan tidak diizinkan.' });
-        return;
-      }
+        const isMutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase());
+        if (isMutating) {
+          if (!isAllowedOrigin(req)) {
+            res.status(403).json({ error: 'Origin permintaan tidak diizinkan.' });
+            return;
+          }
 
-      const csrfHeader = req.header('x-csrf-token');
-      if (
-        typeof csrfHeader !== 'string' ||
-        !csrfHeader.trim() ||
-        !timingSafeMatchString(hashSecretToken(csrfHeader.trim()), session.csrfTokenHash)
-      ) {
-        res.status(403).json({
-          error: 'Token keamanan CSRF tidak valid. Muat ulang halaman dan coba lagi.',
-        });
-        return;
-      }
-    }
+          const csrfHeader = req.header('x-csrf-token');
+          if (
+            typeof csrfHeader !== 'string' ||
+            !csrfHeader.trim() ||
+            !timingSafeMatchString(hashSecretToken(csrfHeader.trim()), session.csrfTokenHash)
+          ) {
+            res.status(403).json({
+              error: 'Token keamanan CSRF tidak valid. Muat ulang halaman dan coba lagi.',
+            });
+            return;
+          }
+        }
 
-    next();
+        if (requiredPermission && !hasStaffPermission(session.role, requiredPermission)) {
+          res.status(403).json({
+            error: `Akses ditolak. Peran Anda (${session.role}) tidak memiliki izin untuk aksi ini.`,
+          });
+          return;
+        }
+
+        (req as Request & { staffSession?: StoredAdminSession }).staffSession = session;
+        next();
+      } catch (err) {
+        console.error('Auth verification error:', err);
+        res.status(500).json({ error: 'Gagal memverifikasi sesi petugas.' });
+      }
+    };
   };
 
-  // Serve uploaded real evidence photos
-  app.use('/uploads', express.static(UPLOADS_DIR, { maxAge: '7d' }));
+  const requireAdminAuth = requireStaffAuth();
+
+  // Serve uploaded real evidence photos dynamically from configured uploads directory
+  app.use('/uploads', (req: Request, res: Response, next: NextFunction) => {
+    express.static(getUploadsDir(), { maxAge: '7d' })(req, res, next);
+  });
 
   // SSE Clients for real-time updates
   const sseClients = new Set<Response>();
@@ -824,8 +1918,181 @@ export function createCigapServerApp(): express.Express {
     });
   });
 
-  // Admin Authentication Endpoints
-  app.post('/api/admin/login', (req: Request, res: Response) => {
+  const issueStaffSession = async (
+    req: Request,
+    res: Response,
+    staffInfo: {
+      staffId: string;
+      username: string;
+      fullName: string;
+      role: StaffRole;
+      department?: string;
+      isPinSession?: boolean;
+    }
+  ): Promise<{ expiresAtMs: number; rawCsrfToken: string; user: StaffUser } | null> => {
+    const now = Date.now();
+    const rawSessionId = crypto.randomBytes(32).toString('hex');
+    const rawCsrfToken = crypto.randomBytes(32).toString('hex');
+    const expiresAtMs = now + SESSION_TTL_MS;
+
+    const sessionRecord: StoredAdminSession = {
+      sessionIdHash: hashSecretToken(rawSessionId),
+      csrfTokenHash: hashSecretToken(rawCsrfToken),
+      staffId: staffInfo.staffId,
+      username: staffInfo.username,
+      fullName: staffInfo.fullName,
+      role: staffInfo.role,
+      department: staffInfo.department,
+      isPinSession: Boolean(staffInfo.isPinSession),
+      createdAtMs: now,
+      expiresAtMs,
+    };
+
+    adminSessions.set(sessionRecord.sessionIdHash, sessionRecord);
+    try {
+      if (isPostgresDriverEnabled()) {
+        await upsertStaffSessionInPg({
+          sessionIdHash: sessionRecord.sessionIdHash,
+          csrfTokenHash: sessionRecord.csrfTokenHash,
+          staffId: sessionRecord.staffId,
+          username: sessionRecord.username,
+          fullName: sessionRecord.fullName,
+          role: sessionRecord.role,
+          department: sessionRecord.department,
+          isPinSession: sessionRecord.isPinSession,
+          createdAtMs: sessionRecord.createdAtMs,
+          expiresAtMs: sessionRecord.expiresAtMs,
+        });
+      } else {
+        saveSessionsAtomic(adminSessions);
+      }
+    } catch (err) {
+      console.error('Failed to persist admin session:', err);
+      res.status(500).json({ error: 'Gagal membuat sesi petugas.' });
+      return null;
+    }
+
+    res.setHeader(
+      'Set-Cookie',
+      buildAdminSessionCookieHeader(rawSessionId, isHttpsRequest(req), false)
+    );
+    return {
+      expiresAtMs,
+      rawCsrfToken,
+      user: sessionToStaffUser(sessionRecord),
+    };
+  };
+
+  // Setup status for initial admin configuration (supports PIN OR first-run Super Admin bootstrap)
+  app.get('/api/admin/setup-status', async (_req: Request, res: Response) => {
+    try {
+      const currentDb = await loadDatabaseUnified();
+      const pinConfigured = getConfiguredAdminPasscodes().length > 0;
+      const staffCount = (currentDb.staffUsers || []).length;
+      res.json({
+        pinConfigured,
+        staffCount,
+        needsBootstrap: !pinConfigured && staffCount === 0,
+      });
+    } catch (err) {
+      console.error('Setup status error:', err);
+      res.status(500).json({ error: 'Gagal memeriksa status konfigurasi awal server.' });
+    }
+  });
+
+  // One-time Super Admin bootstrap when neither PIN env nor any staff account exists yet
+  app.post('/api/admin/bootstrap-super-admin', async (req: Request, res: Response) => {
+    if (!isAllowedOrigin(req)) {
+      res.status(403).json({ error: 'Origin permintaan tidak diizinkan.' });
+      return;
+    }
+    const { username, fullName, password, department } = req.body as {
+      username?: string;
+      fullName?: string;
+      password?: string;
+      department?: string;
+    };
+    const cleanUsername = typeof username === 'string' ? username.trim().toLowerCase() : '';
+    const cleanFullName = typeof fullName === 'string' ? fullName.trim() : '';
+    const cleanPassword = typeof password === 'string' ? password : '';
+
+    if (!/^[a-z0-9._-]{3,32}$/.test(cleanUsername)) {
+      res.status(400).json({ error: 'Username harus 3-32 karakter (huruf kecil, angka, titik, garis bawah, atau strip).' });
+      return;
+    }
+    if (cleanFullName.length < 2) {
+      res.status(400).json({ error: 'Nama lengkap petugas minimal 2 karakter.' });
+      return;
+    }
+    if (cleanPassword.length < 8) {
+      res.status(400).json({ error: 'Kata sandi minimal 8 karakter.' });
+      return;
+    }
+
+    const outcome = await withDatabaseWriteLock(async () => {
+      const currentDb = await loadDatabaseUnified();
+      const pinConfigured = getConfiguredAdminPasscodes().length > 0;
+      if (pinConfigured || (currentDb.staffUsers || []).length > 0) {
+        return { locked: true as const };
+      }
+
+      const nowIso = new Date().toISOString();
+      const newAdmin: StoredStaffUser = {
+        id: `stf-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
+        username: cleanUsername,
+        fullName: cleanFullName,
+        role: 'SUPER_ADMIN',
+        department: typeof department === 'string' && department.trim() ? department.trim() : 'Posko Kecamatan Ciputat',
+        passwordHash: hashStaffPassword(cleanPassword),
+        isActive: true,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        lastLoginAt: nowIso,
+      };
+      currentDb.staffUsers = [newAdmin];
+      appendAuditLog(currentDb, {
+        actorId: newAdmin.id,
+        actorName: newAdmin.fullName,
+        actorRole: newAdmin.role,
+        action: 'BOOTSTRAP_SUPER_ADMIN',
+        targetType: 'staff',
+        targetId: newAdmin.id,
+        details: `Akun Super Admin pertama (${newAdmin.username}) dibuat melalui inisialisasi awal.`,
+        ip: getClientIp(req),
+      });
+      await saveDatabaseUnified(currentDb);
+      db = currentDb;
+      return { locked: false as const, admin: newAdmin };
+    });
+
+    if (outcome.locked) {
+      res.status(409).json({
+        error: 'Inisialisasi awal Super Admin sudah terkunci karena autentikasi petugas telah dikonfigurasi.',
+      });
+      return;
+    }
+
+    const issued = await issueStaffSession(req, res, {
+      staffId: outcome.admin.id,
+      username: outcome.admin.username,
+      fullName: outcome.admin.fullName,
+      role: outcome.admin.role,
+      department: outcome.admin.department,
+      isPinSession: false,
+    });
+    if (!issued) return;
+
+    res.status(201).json({
+      authenticated: true,
+      user: issued.user,
+      expiresAt: new Date(issued.expiresAtMs).toISOString(),
+      csrfToken: issued.rawCsrfToken,
+      storageInfo: getStorageStatusInfo(),
+    });
+  });
+
+  // Staff Authentication Endpoint (supports BOTH individual username/password AND legacy 6-digit PIN)
+  app.post('/api/admin/login', async (req: Request, res: Response) => {
     if (!isAllowedOrigin(req)) {
       res.status(403).json({ error: 'Origin permintaan login tidak diizinkan.' });
       return;
@@ -848,29 +2115,9 @@ export function createCigapServerApp(): express.Express {
       return;
     }
 
-    const body = req.body as { passcode?: unknown };
-    const passcode = typeof body?.passcode === 'string' ? body.passcode.trim() : '';
-
-    const verification = verifyAdminPasscode(passcode);
-    if (!verification.configured) {
-      console.error('Admin login rejected: CIGAP_ADMIN_PASSCODE environment variable is not configured.');
-      res.status(503).json({
-        error: 'Layanan autentikasi petugas belum dikonfigurasi pada server (CIGAP_ADMIN_PASSCODE belum diset).',
-      });
-      return;
-    }
-
-    if (!/^\d{6}$/.test(passcode)) {
-      res.status(400).json({
-        error: 'Format PIN petugas harus berupa 6 digit angka.',
-      });
-      return;
-    }
-
-    if (!verification.valid) {
+    const recordLoginFailure = (messagePrefix: string) => {
       let failures = 1;
       let windowStartMs = now;
-
       if (existingAttempt && now - existingAttempt.windowStartMs <= LOGIN_WINDOW_MS) {
         failures = existingAttempt.failures + 1;
         windowStartMs = existingAttempt.windowStartMs;
@@ -891,48 +2138,141 @@ export function createCigapServerApp(): express.Express {
       loginAttempts.set(clientIp, { failures, windowStartMs, lockedUntilMs: 0 });
       const remainingAttempts = LOGIN_MAX_FAILURES - failures;
       res.status(401).json({
-        error: `PIN petugas tidak valid (${remainingAttempts} kesempatan tersisa).`,
+        error: `${messagePrefix} (${remainingAttempts} kesempatan tersisa).`,
         remainingAttempts,
+      });
+    };
+
+    const body = req.body as { passcode?: unknown; username?: unknown; password?: unknown };
+    const usernameInput = typeof body?.username === 'string' ? body.username.trim().toLowerCase() : '';
+    const passwordInput = typeof body?.password === 'string' ? body.password : '';
+    const passcodeInput = typeof body?.passcode === 'string' ? body.passcode.trim() : '';
+
+    // Mode 1: Individual Staff Account Login (username + password)
+    if (usernameInput || passwordInput) {
+      if (!usernameInput || !passwordInput) {
+        res.status(400).json({ error: 'Username dan kata sandi petugas wajib diisi.' });
+        return;
+      }
+
+      const currentDb = await loadDatabaseUnified();
+      const matchedUser = (currentDb.staffUsers || []).find(
+        (u) => u.username.toLowerCase() === usernameInput
+      );
+
+      if (!matchedUser || !verifyStaffPassword(passwordInput, matchedUser.passwordHash)) {
+        recordLoginFailure('Username atau kata sandi petugas tidak valid');
+        return;
+      }
+
+      if (!matchedUser.isActive) {
+        res.status(403).json({
+          error: 'Akun petugas ini sedang dinonaktifkan. Hubungi Super Admin Posko CiGap.',
+        });
+        return;
+      }
+
+      loginAttempts.delete(clientIp);
+      await withDatabaseWriteLock(async () => {
+        const latestDb = await loadDatabaseUnified();
+        const uIdx = (latestDb.staffUsers || []).findIndex((u) => u.id === matchedUser.id);
+        if (uIdx !== -1 && latestDb.staffUsers) {
+          latestDb.staffUsers[uIdx].lastLoginAt = new Date().toISOString();
+        }
+        appendAuditLog(latestDb, {
+          actorId: matchedUser.id,
+          actorName: matchedUser.fullName,
+          actorRole: matchedUser.role,
+          action: 'STAFF_LOGIN',
+          targetType: 'session',
+          targetId: matchedUser.id,
+          details: `Login akun petugas ${matchedUser.username} (${matchedUser.role}).`,
+          ip: clientIp,
+        });
+        await saveDatabaseUnified(latestDb);
+        db = latestDb;
+      });
+
+      const issued = await issueStaffSession(req, res, {
+        staffId: matchedUser.id,
+        username: matchedUser.username,
+        fullName: matchedUser.fullName,
+        role: matchedUser.role,
+        department: matchedUser.department,
+        isPinSession: false,
+      });
+      if (!issued) return;
+
+      res.json({
+        authenticated: true,
+        user: issued.user,
+        expiresAt: new Date(issued.expiresAtMs).toISOString(),
+        csrfToken: issued.rawCsrfToken,
+        storageInfo: getStorageStatusInfo(),
       });
       return;
     }
 
-    // Valid PIN: clear rate-limit tracker for this IP
-    loginAttempts.delete(clientIp);
-
-    const rawSessionId = crypto.randomBytes(32).toString('hex');
-    const rawCsrfToken = crypto.randomBytes(32).toString('hex');
-    const expiresAtMs = now + SESSION_TTL_MS;
-
-    const sessionRecord: StoredAdminSession = {
-      sessionIdHash: hashSecretToken(rawSessionId),
-      csrfTokenHash: hashSecretToken(rawCsrfToken),
-      createdAtMs: now,
-      expiresAtMs,
-    };
-
-    adminSessions.set(sessionRecord.sessionIdHash, sessionRecord);
-    try {
-      saveSessionsAtomic(adminSessions);
-    } catch (err) {
-      console.error('Failed to persist admin session:', err);
-      res.status(500).json({ error: 'Gagal membuat sesi petugas.' });
+    // Mode 2: Backwards-compatible 6-digit PIN login (SUPER_ADMIN)
+    const verification = verifyAdminPasscode(passcodeInput);
+    if (!verification.configured) {
+      console.error('Admin login rejected: CIGAP_ADMIN_PASSCODE environment variable is not configured.');
+      res.status(503).json({
+        error: 'Layanan login PIN belum dikonfigurasi pada server (CIGAP_ADMIN_PASSCODE belum diset). Gunakan login Akun Petugas.',
+      });
       return;
     }
 
-    res.setHeader(
-      'Set-Cookie',
-      buildAdminSessionCookieHeader(rawSessionId, isHttpsRequest(req), false)
-    );
+    if (!/^\d{6}$/.test(passcodeInput)) {
+      res.status(400).json({
+        error: 'Format PIN petugas harus berupa 6 digit angka.',
+      });
+      return;
+    }
+
+    if (!verification.valid) {
+      recordLoginFailure('PIN petugas tidak valid');
+      return;
+    }
+
+    loginAttempts.delete(clientIp);
+    await withDatabaseWriteLock(async () => {
+      const latestDb = await loadDatabaseUnified();
+      appendAuditLog(latestDb, {
+        actorId: 'pin-super-admin',
+        actorName: 'Koordinator Posko (PIN)',
+        actorRole: 'SUPER_ADMIN',
+        action: 'STAFF_LOGIN_PIN',
+        targetType: 'session',
+        targetId: 'pin-super-admin',
+        details: 'Login petugas melalui PIN Posko 6 digit (SUPER_ADMIN).',
+        ip: clientIp,
+      });
+      await saveDatabaseUnified(latestDb);
+      db = latestDb;
+    });
+
+    const issued = await issueStaffSession(req, res, {
+      staffId: 'pin-super-admin',
+      username: 'posko-pin',
+      fullName: 'Koordinator Posko (PIN)',
+      role: 'SUPER_ADMIN',
+      department: 'Posko Kecamatan Ciputat',
+      isPinSession: true,
+    });
+    if (!issued) return;
+
     res.json({
       authenticated: true,
-      expiresAt: new Date(expiresAtMs).toISOString(),
-      csrfToken: rawCsrfToken,
+      user: issued.user,
+      expiresAt: new Date(issued.expiresAtMs).toISOString(),
+      csrfToken: issued.rawCsrfToken,
+      storageInfo: getStorageStatusInfo(),
     });
   });
 
-  app.get('/api/admin/session', (req: Request, res: Response) => {
-    const session = getValidAdminSession(req);
+  app.get('/api/admin/session', async (req: Request, res: Response) => {
+    const session = await getValidAdminSession(req);
     if (!session) {
       const cookies = parseCookies(req);
       if (cookies[ADMIN_SESSION_COOKIE]) {
@@ -950,19 +2290,36 @@ export function createCigapServerApp(): express.Express {
     session.csrfTokenHash = hashSecretToken(freshCsrfToken);
     adminSessions.set(session.sessionIdHash, session);
     try {
-      saveSessionsAtomic(adminSessions);
+      if (isPostgresDriverEnabled()) {
+        await upsertStaffSessionInPg({
+          sessionIdHash: session.sessionIdHash,
+          csrfTokenHash: session.csrfTokenHash,
+          staffId: session.staffId,
+          username: session.username,
+          fullName: session.fullName,
+          role: session.role,
+          department: session.department,
+          isPinSession: session.isPinSession,
+          createdAtMs: session.createdAtMs,
+          expiresAtMs: session.expiresAtMs,
+        });
+      } else {
+        saveSessionsAtomic(adminSessions);
+      }
     } catch {
-      // keep in-memory session active even if disk sync warns
+      // keep in-memory session active even if persistence sync warns
     }
 
     res.json({
       authenticated: true,
+      user: sessionToStaffUser(session),
       expiresAt: new Date(session.expiresAtMs).toISOString(),
       csrfToken: freshCsrfToken,
+      storageInfo: getStorageStatusInfo(),
     });
   });
 
-  app.post('/api/admin/logout', (req: Request, res: Response) => {
+  app.post('/api/admin/logout', async (req: Request, res: Response) => {
     if (!isAllowedOrigin(req)) {
       res.status(403).json({ error: 'Origin permintaan logout tidak diizinkan.' });
       return;
@@ -970,10 +2327,9 @@ export function createCigapServerApp(): express.Express {
 
     const cookies = parseCookies(req);
     const rawSessionId = cookies[ADMIN_SESSION_COOKIE];
-    const activeSession = getValidAdminSession(req);
+    const activeSession = await getValidAdminSession(req);
 
     if (activeSession) {
-      // Active session requires valid CSRF token to prevent forced logout via CSRF
       const csrfHeader = req.header('x-csrf-token');
       if (
         typeof csrfHeader !== 'string' ||
@@ -983,16 +2339,35 @@ export function createCigapServerApp(): express.Express {
         res.status(403).json({ error: 'Token keamanan CSRF logout tidak valid.' });
         return;
       }
+
+      await withDatabaseWriteLock(async () => {
+        const latestDb = await loadDatabaseUnified();
+        appendAuditLog(latestDb, {
+          actorId: activeSession.staffId,
+          actorName: activeSession.fullName,
+          actorRole: activeSession.role,
+          action: 'STAFF_LOGOUT',
+          targetType: 'session',
+          targetId: activeSession.staffId,
+          details: `Petugas ${activeSession.fullName} keluar dari sesi CiGap Posko.`,
+          ip: getClientIp(req),
+        });
+        await saveDatabaseUnified(latestDb);
+        db = latestDb;
+      });
     }
 
     if (rawSessionId) {
       const sessionHash = hashSecretToken(rawSessionId);
-      if (adminSessions.delete(sessionHash)) {
-        try {
+      adminSessions.delete(sessionHash);
+      try {
+        if (isPostgresDriverEnabled()) {
+          await deleteStaffSessionInPg(sessionHash);
+        } else {
           saveSessionsAtomic(adminSessions);
-        } catch {
-          // ignore
         }
+      } catch {
+        // ignore cleanup error
       }
     }
 
@@ -1003,177 +2378,2281 @@ export function createCigapServerApp(): express.Express {
     res.json({ ok: true });
   });
 
-  // Upload image file for citizen report evidence (public)
-  app.post('/api/uploads', (req: Request, res: Response) => {
+  // Helper to persist media object metadata in PG or JSON
+  const persistMediaMetadata = async (record: PgMediaObjectRecord): Promise<void> => {
+    if (isPostgresDriverEnabled()) {
+      await upsertMediaObjectInPg(record);
+      return;
+    }
+    await withDatabaseWriteLock(async () => {
+      const currentDb = await loadDatabaseUnified();
+      const existingList = Array.isArray(currentDb.mediaObjects) ? currentDb.mediaObjects : [];
+      const idx = existingList.findIndex((m) => m.id === record.id);
+      if (idx >= 0) {
+        existingList[idx] = record;
+      } else {
+        existingList.push(record);
+      }
+      currentDb.mediaObjects = existingList;
+      await saveDatabaseUnified(currentDb);
+      db = currentDb;
+    });
+  };
+
+  // Upload image file for citizen report evidence (public guest reporting -> private storage + signed preview URL)
+  app.post('/api/uploads', async (req: Request, res: Response) => {
     try {
       const { dataUrl, caption } = req.body as { dataUrl?: string; caption?: string };
-      if (
-        !dataUrl ||
-        typeof dataUrl !== 'string' ||
-        !/^data:image\/(jpeg|jpg|png|webp|gif);base64,/i.test(dataUrl)
-      ) {
+      if (!dataUrl || typeof dataUrl !== 'string') {
         res.status(400).json({ error: 'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.' });
         return;
       }
-      const url = saveBase64ImageToDisk(dataUrl, 'citizen-evidence');
+
+      let validated: ReturnType<typeof decodeAndValidateDataUrl>;
+      try {
+        validated = decodeAndValidateDataUrl(dataUrl);
+      } catch (valErr) {
+        res.status(400).json({
+          error:
+            valErr instanceof Error
+              ? valErr.message
+              : 'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.',
+        });
+        return;
+      }
+
+      const stored = await storePrivateMediaBuffer({
+        buffer: validated.buffer,
+        mimeType: validated.mimeType,
+        ext: validated.ext,
+        sha256: validated.sha256,
+        kind: 'bukti_pelapor',
+        prefix: 'citizen-evidence',
+        uploadsDir: getUploadsDir(),
+        uploadedBy: 'citizen-guest',
+      });
+      await persistMediaMetadata(stored.record);
+
       res.status(201).json({
-        id: `ph-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
-        url,
+        id: stored.record.id,
+        url: stored.proxyUrl,
         caption: caption?.trim() || undefined,
         uploadedAt: formatWibNow(),
+        storageProvider: stored.record.storageProvider,
+        isPrivate: true,
       });
     } catch (err) {
       console.error('Upload error:', err);
-      res.status(500).json({ error: 'Gagal menyimpan foto bukti ke server.' });
+      res.status(500).json({
+        error:
+          err instanceof Error && err.message.includes('BLOB_READ_WRITE_TOKEN')
+            ? err.message
+            : 'Gagal menyimpan foto bukti ke penyimpanan server.',
+      });
     }
   });
 
-  // Upload image file for officer resolution/edit evidence (admin-protected)
-  app.post('/api/admin/uploads', requireAdminAuth, (req: Request, res: Response) => {
+  // Upload image file for officer resolution/edit evidence (admin-protected -> private storage)
+  app.post('/api/admin/uploads', requireAdminAuth, async (req: Request, res: Response) => {
     try {
-      const { dataUrl, caption } = req.body as { dataUrl?: string; caption?: string };
-      if (
-        !dataUrl ||
-        typeof dataUrl !== 'string' ||
-        !/^data:image\/(jpeg|jpg|png|webp|gif);base64,/i.test(dataUrl)
-      ) {
+      const session = (req as Request & { staffSession?: StoredAdminSession }).staffSession;
+      const { dataUrl, caption, reportId } = req.body as {
+        dataUrl?: string;
+        caption?: string;
+        reportId?: string;
+      };
+      if (!dataUrl || typeof dataUrl !== 'string') {
         res.status(400).json({ error: 'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.' });
         return;
       }
-      const url = saveBase64ImageToDisk(dataUrl, 'officer-resolved');
+
+      let validated: ReturnType<typeof decodeAndValidateDataUrl>;
+      try {
+        validated = decodeAndValidateDataUrl(dataUrl);
+      } catch (valErr) {
+        res.status(400).json({
+          error:
+            valErr instanceof Error
+              ? valErr.message
+              : 'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.',
+        });
+        return;
+      }
+
+      const stored = await storePrivateMediaBuffer({
+        buffer: validated.buffer,
+        mimeType: validated.mimeType,
+        ext: validated.ext,
+        sha256: validated.sha256,
+        kind: 'hasil_penanganan',
+        prefix: 'officer-resolved',
+        uploadsDir: getUploadsDir(),
+        reportId: typeof reportId === 'string' && reportId.trim() ? reportId.trim() : null,
+        uploadedBy: session?.staffId || 'staff',
+      });
+      await persistMediaMetadata(stored.record);
+
       res.status(201).json({
-        id: `ph-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
-        url,
+        id: stored.record.id,
+        url: stored.proxyUrl,
         caption: caption?.trim() || undefined,
         uploadedAt: formatWibNow(),
+        storageProvider: stored.record.storageProvider,
+        isPrivate: true,
       });
     } catch (err) {
       console.error('Admin upload error:', err);
-      res.status(500).json({ error: 'Gagal menyimpan foto hasil petugas ke server.' });
+      res.status(500).json({ error: 'Gagal menyimpan foto hasil petugas ke penyimpanan server.' });
     }
   });
 
-  // List all reports + notifications
-  app.get('/api/reports', (req: Request, res: Response) => {
-    db = loadDatabase();
-    const admin = Boolean(getValidAdminSession(req));
+  // Authorized backend media proxy for private Vercel Blob / S3 / local disk photos
+  // Enforces: staff RBAC, signed preview token (?t=), or published non-quarantined report visibility.
+  app.get('/api/media/:mediaId', async (req: Request, res: Response) => {
+    const mediaId = typeof req.params.mediaId === 'string' ? req.params.mediaId.trim() : '';
+    if (!/^med-[a-zA-Z0-9_-]{4,64}$/.test(mediaId)) {
+      res.status(400).json({ error: 'ID media tidak valid.' });
+      return;
+    }
+
+    try {
+      let record: PgMediaObjectRecord | null = null;
+      let currentDbSnapshot: CigapDatabase | null = null;
+
+      if (isPostgresDriverEnabled()) {
+        record = await getMediaObjectFromPg(mediaId);
+      } else {
+        currentDbSnapshot = await loadDatabaseUnified();
+        record = (currentDbSnapshot.mediaObjects || []).find((m) => m.id === mediaId) || null;
+      }
+
+      if (!record) {
+        res.status(404).json({ error: 'Media tidak ditemukan.' });
+        return;
+      }
+
+      const previewToken = typeof req.query.t === 'string' ? req.query.t.trim() : '';
+      const hasValidPreviewToken = Boolean(
+        previewToken &&
+          record.accessTokenHash &&
+          timingSafeHexEquals(
+            crypto.createHash('sha256').update(previewToken, 'utf8').digest('hex'),
+            record.accessTokenHash
+          )
+      );
+
+      let authorized = hasValidPreviewToken;
+      const staffSession = await getValidAdminSession(req);
+
+      if (!authorized && staffSession) {
+        if (!hasStaffPermission(staffSession.role, 'onlyAssignedReports')) {
+          authorized = true;
+        } else if (record.uploadedBy && record.uploadedBy === staffSession.staffId) {
+          authorized = true;
+        } else if (record.reportId) {
+          const snapshot = currentDbSnapshot || (await loadDatabaseUnified());
+          const linkedReport = snapshot.reports.find((r) => r.id === record!.reportId);
+          if (linkedReport && isReportAssignedToStaff(linkedReport, staffSession)) {
+            authorized = true;
+          }
+        }
+      }
+
+      if (!authorized && record.reportId) {
+        const snapshot = currentDbSnapshot || (await loadDatabaseUnified());
+        const linkedReport = snapshot.reports.find((r) => r.id === record!.reportId);
+        // Quarantined / rejected reports MUST NOT expose evidence publicly
+        if (linkedReport && linkedReport.status !== 'ditolak') {
+          authorized = true;
+        }
+      }
+
+      if (!authorized) {
+        res.status(403).json({
+          error: 'Akses media ditolak. Media ini bersifat privat atau berada pada laporan terkarantina.',
+        });
+        return;
+      }
+
+      const loaded = await readPrivateMediaObject(record, getUploadsDir());
+      if (!loaded) {
+        res.status(404).json({ error: 'Berkas media tidak ditemukan pada penyimpanan privat.' });
+        return;
+      }
+
+      res.setHeader('Content-Type', loaded.mimeType);
+      res.setHeader('Content-Length', String(loaded.buffer.length));
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.status(200).send(loaded.buffer);
+    } catch (err) {
+      console.error('Media proxy error:', err);
+      res.status(500).json({ error: 'Gagal memuat media dari penyimpanan privat.' });
+    }
+  });
+
+  // =========================================================================
+  // WhatsApp OTP Verification (Meta Cloud API Official + Dev Simulation Only)
+  // =========================================================================
+
+  // Safe configuration & mode readiness check (NEVER returns credentials or tokens)
+  app.get('/api/otp/whatsapp/status', (_req: Request, res: Response) => {
+    const status = getWhatsAppOtpRuntimeStatus();
     res.json({
-      reports: admin ? db.reports : db.reports.map(sanitizePublicReport),
-      notifications: db.notifications,
-      updatedAt: db.updatedAt,
+      mode: status.mode,
+      provider: status.provider,
+      isProduction: status.isProduction,
+      isSimulation: status.isSimulation,
+      realWhatsAppReady: status.realWhatsAppReady,
+      persistentDbReady: status.persistentDbReady,
+      templateApproved: status.templateApproved,
+      templateNameConfigured: status.templateNameConfigured,
+      templateLanguage: status.templateLanguage,
+      ttlSeconds: status.ttlSeconds,
+      resendCooldownSeconds: status.resendCooldownSeconds,
+      maxAttempts: status.maxAttempts,
+      maxSendsPerWindow: status.maxSendsPerWindow,
+      missingRequirements: status.missingRequirements,
+      statusMessage: status.statusMessage,
     });
   });
 
-  // Get single report by ID (used when clicking map marker / public tracking)
-  app.get('/api/reports/:id', (req: Request, res: Response) => {
-    db = loadDatabase();
-    const report = db.reports.find((r) => r.id === req.params.id);
+  // Send 6-digit OTP via WhatsApp Business Cloud API (or dev-only mock in non-production)
+  app.post('/api/otp/whatsapp/send', async (req: Request, res: Response) => {
+    if (!isAllowedOrigin(req)) {
+      res.status(403).json({ error: 'Origin permintaan verifikasi WhatsApp tidak diizinkan.' });
+      return;
+    }
+
+    const { status: runtimeStatus, provider } = resolveActiveOtpProvider();
+    if (!provider || runtimeStatus.mode === 'unconfigured_blocked') {
+      res.status(503).json({
+        error: runtimeStatus.statusMessage,
+        mode: runtimeStatus.mode,
+        missingRequirements: runtimeStatus.missingRequirements,
+      });
+      return;
+    }
+
+    const body = req.body as {
+      phone?: unknown;
+      purpose?: unknown;
+      consent?: unknown;
+    };
+
+    if (body?.consent !== true) {
+      res.status(400).json({
+        error:
+          'Mohon setujui penerimaan kode verifikasi melalui WhatsApp terlebih dahulu sebelum meminta OTP.',
+      });
+      return;
+    }
+
+    const rawPhone = typeof body?.phone === 'string' ? body.phone.trim() : '';
+    const e164Phone = normalizePhoneToE164(rawPhone);
+    if (!e164Phone) {
+      res.status(400).json({
+        error:
+          'Format nomor WhatsApp tidak valid. Gunakan nomor aktif Indonesia (contoh: 0812xxxxxxxx atau +62812xxxxxxxx).',
+      });
+      return;
+    }
+
+    const purpose: OtpPurpose =
+      body?.purpose === 'contact_verification' ? 'contact_verification' : 'report_submission';
+
+    const cfg = getOtpConfigValues();
+    const nowMs = Date.now();
+    const clientIp = getClientIp(req);
+    const phoneHash = hashNormalizedPhone(e164Phone);
+    const phoneMasked = maskE164Phone(e164Phone);
+
+    // Per-IP rate limiting (persistent PostgreSQL table when PG enabled, else sliding window in memory)
+    let ipTimestamps: number[] = [];
+    if (isPostgresDriverEnabled()) {
+      const pgRate = await checkAndConsumePgRateLimit({
+        rateKey: `otp_ip:${clientIp}`,
+        windowMs: cfg.windowMs,
+        maxRequests: cfg.ipMaxSendsPerWindow,
+      });
+      if (!pgRate.allowed) {
+        res.setHeader('Retry-After', String(pgRate.retryAfterSeconds));
+        res.status(429).json({
+          error:
+            'Terlalu banyak permintaan kode OTP dari jaringan ini. Silakan tunggu beberapa menit sebelum mencoba lagi.',
+          retryAfterSeconds: pgRate.retryAfterSeconds,
+        });
+        return;
+      }
+    } else {
+      ipTimestamps = (otpIpSendHistory.get(clientIp) || []).filter(
+        (ts) => nowMs - ts <= cfg.windowMs
+      );
+      if (ipTimestamps.length >= cfg.ipMaxSendsPerWindow) {
+        const oldest = ipTimestamps[0] || nowMs;
+        const retryAfterSeconds = Math.max(1, Math.ceil((oldest + cfg.windowMs - nowMs) / 1000));
+        res.setHeader('Retry-After', String(retryAfterSeconds));
+        res.status(429).json({
+          error:
+            'Terlalu banyak permintaan kode OTP dari jaringan ini. Silakan tunggu beberapa menit sebelum mencoba lagi.',
+          retryAfterSeconds,
+        });
+        return;
+      }
+    }
+
+    // Per-phone cooldown & sliding-window rate limit check inside DB lock
+    const preCheck = await withDatabaseWriteLock(async () => {
+      const currentDb = await loadDatabaseUnified();
+      const challenges = Array.isArray(currentDb.otpChallenges) ? currentDb.otpChallenges : [];
+      const recentForPhone = challenges
+        .filter(
+          (ch) =>
+            ch.phoneHash === phoneHash &&
+            nowMs - ch.sentAtMs <= cfg.windowMs &&
+            ch.deliveryStatus !== 'failed'
+        )
+        .sort((a, b) => b.sentAtMs - a.sentAtMs);
+
+      const latest = recentForPhone[0];
+      if (latest && nowMs < latest.resendAvailableAtMs) {
+        const retryAfterSeconds = Math.max(
+          1,
+          Math.ceil((latest.resendAvailableAtMs - nowMs) / 1000)
+        );
+        return {
+          blocked: 'cooldown' as const,
+          retryAfterSeconds,
+        };
+      }
+
+      if (recentForPhone.length >= cfg.maxSendsPerWindow) {
+        const oldestInWindow = recentForPhone[recentForPhone.length - 1];
+        const retryAfterSeconds = Math.max(
+          1,
+          Math.ceil((oldestInWindow.sentAtMs + cfg.windowMs - nowMs) / 1000)
+        );
+        return {
+          blocked: 'rate_limit' as const,
+          retryAfterSeconds,
+        };
+      }
+
+      return { blocked: null };
+    });
+
+    if (preCheck.blocked === 'cooldown') {
+      res.setHeader('Retry-After', String(preCheck.retryAfterSeconds));
+      res.status(429).json({
+        error: `Mohon tunggu ${preCheck.retryAfterSeconds} detik sebelum meminta kode verifikasi baru.`,
+        retryAfterSeconds: preCheck.retryAfterSeconds,
+      });
+      return;
+    }
+
+    if (preCheck.blocked === 'rate_limit') {
+      res.setHeader('Retry-After', String(preCheck.retryAfterSeconds));
+      res.status(429).json({
+        error:
+          'Batas pengiriman kode OTP untuk nomor ini tercapai (maksimal 3 kali dalam 15 menit). Anda tetap dapat mengirim laporan tanpa verifikasi WhatsApp.',
+        retryAfterSeconds: preCheck.retryAfterSeconds,
+      });
+      return;
+    }
+
+    // Generate cryptographically secure 6-digit OTP & HMAC verifier (NEVER store raw OTP)
+    const challengeId = `otp_${crypto.randomBytes(12).toString('hex')}`;
+    const rawOtpCode = generateSecureSixDigitOtp();
+    const otpHash = computeOtpHmac({
+      challengeId,
+      phoneHash,
+      purpose,
+      otpCode: rawOtpCode,
+    });
+
+    const providerResult = await provider.sendAuthenticationOtp({
+      e164Phone,
+      otpCode: rawOtpCode,
+      challengeId,
+      ttlMinutes: Math.max(1, Math.round(cfg.ttlSeconds / 60)),
+    });
+
+    const sentAtMs = Date.now();
+    const expiresAtMs = sentAtMs + cfg.ttlSeconds * 1000;
+    const resendAvailableAtMs = sentAtMs + cfg.resendCooldownSeconds * 1000;
+    const sentAtIso = new Date(sentAtMs).toISOString();
+    const expiresAtIso = new Date(expiresAtMs).toISOString();
+    const resendAvailableAtIso = new Date(resendAvailableAtMs).toISOString();
+
+    await withDatabaseWriteLock(async () => {
+      const currentDb = await loadDatabaseUnified();
+      const record: StoredOtpChallenge = {
+        id: `och-${sentAtMs}-${crypto.randomUUID().slice(0, 6)}`,
+        challengeId,
+        phoneHash,
+        phoneMasked,
+        otpHash,
+        purpose,
+        expiresAtMs,
+        expiresAt: expiresAtIso,
+        attempts: 0,
+        maxAttempts: cfg.maxAttempts,
+        sentAtMs,
+        sentAt: sentAtIso,
+        resendAvailableAtMs,
+        resendAvailableAt: resendAvailableAtIso,
+        provider: providerResult.provider,
+        providerMessageId: providerResult.providerMessageId,
+        deliveryStatus: providerResult.deliveryStatus,
+        createdAt: sentAtIso,
+      };
+      currentDb.otpChallenges = [...(currentDb.otpChallenges || []), record];
+      appendAuditLog(currentDb, {
+        actorId: 'citizen-guest',
+        actorName: `Warga (${phoneMasked})`,
+        actorRole: 'SYSTEM_OTP',
+        action: providerResult.ok ? 'OTP_WHATSAPP_SENT' : 'OTP_WHATSAPP_SEND_FAILED',
+        targetType: 'otp',
+        targetId: challengeId,
+        details: providerResult.ok
+          ? `Kode OTP dikirim ke ${phoneMasked} via ${providerResult.provider} (${providerResult.deliveryStatus}, tujuan: ${purpose}).`
+          : `Pengiriman OTP ke ${phoneMasked} gagal (${providerResult.errorCode || 'UNKNOWN'}).`,
+        ip: clientIp,
+      });
+      await saveDatabaseUnified(currentDb);
+      db = currentDb;
+    });
+
+    if (!providerResult.ok) {
+      res.status(502).json({
+        error:
+          providerResult.safeErrorMessage ||
+          'Gagal mengirim kode verifikasi WhatsApp. Silakan coba beberapa saat lagi.',
+        delivery_status: 'failed',
+      });
+      return;
+    }
+
+    if (!isPostgresDriverEnabled()) {
+      ipTimestamps.push(sentAtMs);
+      otpIpSendHistory.set(clientIp, ipTimestamps);
+    }
+
+    // NEVER return OTP code in response body
+    res.status(200).json({
+      challenge_id: challengeId,
+      expires_at: expiresAtIso,
+      resend_available_at: resendAvailableAtIso,
+      delivery_status: providerResult.deliveryStatus,
+      mode: runtimeStatus.mode,
+      is_simulation: runtimeStatus.isSimulation,
+      phone_masked: phoneMasked,
+      max_attempts: cfg.maxAttempts,
+    });
+  });
+
+  // Verify 6-digit OTP and issue single-use HMAC-signed verification grant
+  app.post('/api/otp/whatsapp/verify', async (req: Request, res: Response) => {
+    if (!isAllowedOrigin(req)) {
+      res.status(403).json({ error: 'Origin permintaan verifikasi kode tidak diizinkan.' });
+      return;
+    }
+
+    const body = req.body as {
+      challenge_id?: unknown;
+      phone?: unknown;
+      otp?: unknown;
+    };
+    const challengeId = typeof body?.challenge_id === 'string' ? body.challenge_id.trim() : '';
+    const rawPhone = typeof body?.phone === 'string' ? body.phone.trim() : '';
+    const rawOtp = typeof body?.otp === 'string' ? body.otp.replace(/\s+/g, '').trim() : '';
+
+    if (!challengeId || !rawPhone || !/^\d{6}$/.test(rawOtp)) {
+      res.status(400).json({
+        error: 'Kode verifikasi tidak sesuai atau sudah kedaluwarsa.',
+      });
+      return;
+    }
+
+    const e164Phone = normalizePhoneToE164(rawPhone);
+    if (!e164Phone) {
+      res.status(400).json({
+        error: 'Kode verifikasi tidak sesuai atau sudah kedaluwarsa.',
+      });
+      return;
+    }
+
+    const phoneHash = hashNormalizedPhone(e164Phone);
+    const phoneMasked = maskE164Phone(e164Phone);
+    const clientIp = getClientIp(req);
+    const cfg = getOtpConfigValues();
+
+    const outcome = await withDatabaseWriteLock(async () => {
+      const currentDb = await loadDatabaseUnified();
+      const challenges = Array.isArray(currentDb.otpChallenges) ? currentDb.otpChallenges : [];
+      const idx = challenges.findIndex((c) => c.challengeId === challengeId);
+
+      if (idx === -1) {
+        return { ok: false as const, status: 400, error: 'Kode verifikasi tidak sesuai atau sudah kedaluwarsa.' };
+      }
+
+      const challenge = challenges[idx];
+      const nowMs = Date.now();
+
+      // Bind challenge strictly to phoneHash
+      if (!timingSafeHexEquals(challenge.phoneHash, phoneHash)) {
+        return { ok: false as const, status: 400, error: 'Kode verifikasi tidak sesuai atau sudah kedaluwarsa.' };
+      }
+
+      // Single-use check: cannot verify an already verified or consumed challenge
+      if (challenge.verifiedAt || challenge.consumedAt) {
+        appendAuditLog(currentDb, {
+          actorId: 'citizen-guest',
+          actorName: `Warga (${phoneMasked})`,
+          actorRole: 'SYSTEM_OTP',
+          action: 'OTP_WHATSAPP_REPLAY_BLOCKED',
+          targetType: 'otp',
+          targetId: challengeId,
+          details: `Percobaan pemakaian ulang challenge OTP untuk ${phoneMasked} ditolak.`,
+          ip: clientIp,
+        });
+        await saveDatabaseUnified(currentDb);
+        db = currentDb;
+        return { ok: false as const, status: 400, error: 'Kode verifikasi tidak sesuai atau sudah kedaluwarsa.' };
+      }
+
+      // Expiry check
+      if (nowMs > challenge.expiresAtMs) {
+        appendAuditLog(currentDb, {
+          actorId: 'citizen-guest',
+          actorName: `Warga (${phoneMasked})`,
+          actorRole: 'SYSTEM_OTP',
+          action: 'OTP_WHATSAPP_EXPIRED',
+          targetType: 'otp',
+          targetId: challengeId,
+          details: `Verifikasi OTP untuk ${phoneMasked} ditolak karena kode sudah kedaluwarsa.`,
+          ip: clientIp,
+        });
+        await saveDatabaseUnified(currentDb);
+        db = currentDb;
+        return { ok: false as const, status: 400, error: 'Kode verifikasi tidak sesuai atau sudah kedaluwarsa.' };
+      }
+
+      // Max attempts check
+      if (challenge.attempts >= challenge.maxAttempts) {
+        return {
+          ok: false as const,
+          status: 429,
+          error:
+            'Batas maksimal percobaan verifikasi (5 kali) telah tercapai. Silakan minta kode verifikasi baru.',
+          remainingAttempts: 0,
+        };
+      }
+
+      const expectedHash = computeOtpHmac({
+        challengeId: challenge.challengeId,
+        phoneHash: challenge.phoneHash,
+        purpose: challenge.purpose,
+        otpCode: rawOtp,
+      });
+
+      if (!timingSafeHexEquals(expectedHash, challenge.otpHash)) {
+        challenge.attempts += 1;
+        const remainingAttempts = Math.max(0, challenge.maxAttempts - challenge.attempts);
+        challenges[idx] = challenge;
+        currentDb.otpChallenges = challenges;
+        appendAuditLog(currentDb, {
+          actorId: 'citizen-guest',
+          actorName: `Warga (${phoneMasked})`,
+          actorRole: 'SYSTEM_OTP',
+          action: 'OTP_WHATSAPP_VERIFY_FAILED',
+          targetType: 'otp',
+          targetId: challengeId,
+          details: `Percobaan OTP salah untuk ${phoneMasked} (${challenge.attempts}/${challenge.maxAttempts}).`,
+          ip: clientIp,
+        });
+        await saveDatabaseUnified(currentDb);
+        db = currentDb;
+        return {
+          ok: false as const,
+          status: remainingAttempts === 0 ? 429 : 400,
+          error:
+            remainingAttempts === 0
+              ? 'Batas maksimal percobaan verifikasi tercapai. Silakan minta kode verifikasi baru.'
+              : 'Kode verifikasi tidak sesuai atau sudah kedaluwarsa.',
+          remainingAttempts,
+        };
+      }
+
+      // Success! Mark verifiedAt and issue short-lived HMAC-signed verification grant
+      const verifiedAtIso = new Date(nowMs).toISOString();
+      const grantExpiresAtMs = nowMs + cfg.grantTtlMs;
+      const grantExpiresAtIso = new Date(grantExpiresAtMs).toISOString();
+      const { grantToken, grantTokenHash } = createSignedVerificationGrant({
+        challengeId: challenge.challengeId,
+        phoneHash: challenge.phoneHash,
+        purpose: challenge.purpose,
+        verifiedAt: verifiedAtIso,
+        expiresAtMs: grantExpiresAtMs,
+      });
+
+      challenge.verifiedAt = verifiedAtIso;
+      challenge.grantTokenHash = grantTokenHash;
+      challenge.grantExpiresAtMs = grantExpiresAtMs;
+      challenges[idx] = challenge;
+      currentDb.otpChallenges = challenges;
+
+      appendAuditLog(currentDb, {
+        actorId: 'citizen-guest',
+        actorName: `Warga (${phoneMasked})`,
+        actorRole: 'SYSTEM_OTP',
+        action: 'OTP_WHATSAPP_VERIFIED',
+        targetType: 'otp',
+        targetId: challengeId,
+        details: `Nomor WhatsApp ${phoneMasked} berhasil diverifikasi melalui OTP (${challenge.provider}).`,
+        ip: clientIp,
+      });
+      await saveDatabaseUnified(currentDb);
+      db = currentDb;
+
+      return {
+        ok: true as const,
+        grantToken,
+        verifiedAtIso,
+        grantExpiresAtIso,
+        isSimulation: challenge.provider === 'mock_dev',
+      };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({
+        verified: false,
+        error: outcome.error,
+        remainingAttempts: 'remainingAttempts' in outcome ? outcome.remainingAttempts : undefined,
+      });
+      return;
+    }
+
+    clearDevSimulationPreview(challengeId);
+
+    res.status(200).json({
+      verified: true,
+      verification_grant: outcome.grantToken,
+      verified_at: outcome.verifiedAtIso,
+      grant_expires_at: outcome.grantExpiresAtIso,
+      phone_masked: phoneMasked,
+      is_simulation: outcome.isSimulation,
+    });
+  });
+
+  // Strictly Development/Live Preview simulated inbox (NEVER active in Production or Real WhatsApp mode)
+  app.get('/api/otp/dev-simulation/:challengeId', (req: Request, res: Response) => {
+    if (isProductionRuntime()) {
+      res.status(404).json({ error: 'Endpoint tidak tersedia.' });
+      return;
+    }
+    const preview = getDevSimulationPreview(req.params.challengeId);
+    if (!preview) {
+      res.status(404).json({ error: 'Pratinjau simulasi OTP tidak ditemukan atau sudah kedaluwarsa.' });
+      return;
+    }
+    res.json({
+      simulation: true,
+      challenge_id: preview.challengeId,
+      phone_masked: preview.phoneMasked,
+      otp_code: preview.otpCode,
+      template_name: preview.templateName,
+      notice:
+        'MODE SIMULASI OTP (DEVELOPMENT) — Pesan WhatsApp sungguhan tidak dikirim. Fitur ini otomatis dinonaktifkan di Production.',
+    });
+  });
+
+  // Meta WhatsApp Cloud API Webhook verification (GET)
+  app.get('/api/webhooks/whatsapp', (req: Request, res: Response) => {
+    const mode = typeof req.query['hub.mode'] === 'string' ? req.query['hub.mode'] : '';
+    const token =
+      typeof req.query['hub.verify_token'] === 'string' ? req.query['hub.verify_token'] : '';
+    const challenge =
+      typeof req.query['hub.challenge'] === 'string' ? req.query['hub.challenge'] : '';
+    const expectedToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN?.trim() || '';
+
+    if (
+      mode === 'subscribe' &&
+      expectedToken &&
+      token &&
+      timingSafeMatchString(token, expectedToken)
+    ) {
+      res.status(200).type('text/plain').send(challenge);
+      return;
+    }
+    res.status(403).json({ error: 'Verifikasi webhook WhatsApp ditolak.' });
+  });
+
+  // Meta WhatsApp Cloud API Webhook delivery status callback (POST)
+  app.post('/api/webhooks/whatsapp', async (req: Request, res: Response) => {
+    const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
+    const signature = req.header('x-hub-signature-256');
+    if (!rawBody || !verifyMetaWebhookSignature(rawBody, signature)) {
+      res.status(403).json({ error: 'Signature webhook Meta tidak valid.' });
+      return;
+    }
+
+    const payload = req.body as {
+      entry?: Array<{
+        changes?: Array<{
+          value?: {
+            statuses?: Array<{ id?: string; status?: string; timestamp?: string }>;
+          };
+        }>;
+      }>;
+    };
+
+    const statusUpdates: Array<{
+      messageId: string;
+      status: 'sent' | 'delivered' | 'read' | 'failed';
+      eventKey: string;
+    }> = [];
+    for (const entry of payload?.entry || []) {
+      for (const change of entry?.changes || []) {
+        for (const st of change?.value?.statuses || []) {
+          if (
+            typeof st?.id === 'string' &&
+            st.id &&
+            (st.status === 'sent' ||
+              st.status === 'delivered' ||
+              st.status === 'read' ||
+              st.status === 'failed')
+          ) {
+            statusUpdates.push({
+              messageId: st.id,
+              status: st.status,
+              eventKey: computeWebhookEventKey(st.id, st.status, st.timestamp),
+            });
+          }
+        }
+      }
+    }
+
+    let updatedCount = 0;
+    let deduplicatedCount = 0;
+
+    if (statusUpdates.length > 0) {
+      await withDatabaseWriteLock(async () => {
+        const currentDb = await loadDatabaseUnified();
+        const challenges = Array.isArray(currentDb.otpChallenges) ? currentDb.otpChallenges : [];
+        const seenEventKeys = new Set(currentDb.webhookEventKeys || []);
+        let changed = false;
+
+        for (const upd of statusUpdates) {
+          let isNewEvent = true;
+          if (isPostgresDriverEnabled()) {
+            isNewEvent = await recordWebhookEventIfNewPg({
+              eventKey: upd.eventKey,
+              provider: 'whatsapp_cloud_api',
+              messageId: upd.messageId,
+              deliveryStatus: upd.status,
+            });
+          } else if (seenEventKeys.has(upd.eventKey)) {
+            isNewEvent = false;
+          } else {
+            seenEventKeys.add(upd.eventKey);
+          }
+
+          if (!isNewEvent) {
+            deduplicatedCount += 1;
+            continue;
+          }
+
+          const target = challenges.find((c) => c.providerMessageId === upd.messageId);
+          if (target) {
+            target.deliveryStatus = upd.status;
+            updatedCount += 1;
+            changed = true;
+            appendAuditLog(currentDb, {
+              actorId: 'meta-webhook',
+              actorName: 'Webhook WhatsApp Cloud API',
+              actorRole: 'SYSTEM_OTP',
+              action: 'OTP_DELIVERY_STATUS_UPDATED',
+              targetType: 'otp',
+              targetId: target.challengeId,
+              details: `Status pengiriman OTP untuk ${target.phoneMasked} diperbarui menjadi "${upd.status}".`,
+            });
+          } else {
+            changed = true;
+          }
+        }
+
+        if (changed) {
+          currentDb.otpChallenges = challenges;
+          currentDb.webhookEventKeys = Array.from(seenEventKeys).slice(-5000);
+          await saveDatabaseUnified(currentDb);
+          db = currentDb;
+        }
+      });
+    }
+
+    res.status(200).json({
+      received: true,
+      updated: updatedCount,
+      deduplicated: deduplicatedCount,
+    });
+  });
+
+  // Reverse geocoding proxy for Kecamatan Ciputat map picker (strictly bounded, cached & rate-limited)
+  const reverseGeocodeCache = new Map<
+    string,
+    { roadName: string | null; areaName: string | null; formattedAddress: string | null; expiresAt: number }
+  >();
+  const reverseGeocodeRateMap = new Map<string, { count: number; windowStartMs: number }>();
+
+  app.get('/api/geo/reverse', async (req: Request, res: Response) => {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+
+    if (
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng) ||
+      lat < -90 ||
+      lat > 90 ||
+      lng < -180 ||
+      lng > 180
+    ) {
+      res.status(400).json({ error: 'Koordinat lat/lng tidak valid.' });
+      return;
+    }
+
+    const boundaryCheck = validateCiputatCoordinate(lat, lng);
+
+    // Restrict upstream geocoding calls to Ciputat buffered bounds to avoid abuse
+    if (!isWithinBufferedMapBounds(lat, lng)) {
+      res.json({
+        roadName: null,
+        areaName: null,
+        formattedAddress: null,
+        source: 'fallback',
+        boundaryCheck,
+      });
+      return;
+    }
+
+    const cacheKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+    const now = Date.now();
+    const cached = reverseGeocodeCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      res.json({
+        roadName: cached.roadName,
+        areaName: cached.areaName,
+        formattedAddress: cached.formattedAddress,
+        source: 'nominatim',
+        boundaryCheck,
+      });
+      return;
+    }
+
+    const clientIp = getClientIp(req);
+    const rate = reverseGeocodeRateMap.get(clientIp);
+    if (rate && now - rate.windowStartMs <= 60_000) {
+      if (rate.count >= 45) {
+        res.json({
+          roadName: null,
+          areaName: boundaryCheck.kelurahan ? `Kel. ${boundaryCheck.kelurahan}` : null,
+          formattedAddress: null,
+          source: 'fallback',
+          boundaryCheck,
+        });
+        return;
+      }
+      rate.count += 1;
+    } else {
+      reverseGeocodeRateMap.set(clientIp, { count: 1, windowStartMs: now });
+    }
+
+    try {
+      const upstreamUrl = new URL('https://nominatim.openstreetmap.org/reverse');
+      upstreamUrl.searchParams.set('format', 'jsonv2');
+      upstreamUrl.searchParams.set('lat', lat.toFixed(6));
+      upstreamUrl.searchParams.set('lon', lng.toFixed(6));
+      upstreamUrl.searchParams.set('zoom', '18');
+      upstreamUrl.searchParams.set('addressdetails', '1');
+      upstreamUrl.searchParams.set('accept-language', 'id');
+
+      const upstreamRes = await fetch(upstreamUrl.toString(), {
+        headers: {
+          'User-Agent': 'CiGap-Ciputat-Sigap/1.0 (Pemerintah Kecamatan Ciputat)',
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(4500),
+      });
+
+      if (!upstreamRes.ok) {
+        throw new Error(`Upstream HTTP ${upstreamRes.status}`);
+      }
+
+      const payload = (await upstreamRes.json()) as {
+        display_name?: string;
+        address?: Record<string, string | undefined>;
+      };
+
+      const addr = payload.address || {};
+      const roadName =
+        addr.road ||
+        addr.pedestrian ||
+        addr.residential ||
+        addr.footway ||
+        addr.path ||
+        addr.amenity ||
+        addr.building ||
+        null;
+      const areaName =
+        addr.suburb || addr.village || addr.neighbourhood || addr.quarter || addr.city_district || null;
+      const formattedParts = [roadName, areaName].filter(Boolean);
+      const formattedAddress =
+        formattedParts.length > 0
+          ? formattedParts.join(', ')
+          : typeof payload.display_name === 'string'
+          ? payload.display_name.split(',').slice(0, 2).join(', ').trim()
+          : null;
+
+      if (reverseGeocodeCache.size > 500) {
+        reverseGeocodeCache.clear();
+      }
+      reverseGeocodeCache.set(cacheKey, {
+        roadName,
+        areaName,
+        formattedAddress,
+        expiresAt: now + 10 * 60 * 1000,
+      });
+
+      res.json({
+        roadName,
+        areaName,
+        formattedAddress,
+        source: 'nominatim',
+        boundaryCheck,
+      });
+    } catch {
+      res.json({
+        roadName: null,
+        areaName: boundaryCheck.kelurahan ? `Kel. ${boundaryCheck.kelurahan}` : null,
+        formattedAddress: null,
+        source: 'fallback',
+        boundaryCheck,
+      });
+    }
+  });
+
+  // List all reports + notifications (strictly public-safe for citizen portal)
+  app.get('/api/reports', async (req: Request, res: Response) => {
+    try {
+      db = await loadDatabaseUnified();
+      const supporterHash = getOrCreateSupporterHash(req, res);
+      const supportedIds = getSupportedReportIdSet(db.supports, supporterHash);
+      const baseReports = db.reports.map(sanitizePublicReport);
+      res.json({
+        reports: baseReports.map((r) => attachSupportFlag(r, supportedIds)),
+        notifications: db.notifications,
+        updatedAt: db.updatedAt,
+      });
+    } catch (err) {
+      console.error('List reports error:', err);
+      res.status(500).json({ error: 'Gagal memuat daftar laporan dari basis data.' });
+    }
+  });
+
+  // Get single report by ID (public citizen view; never leaks phone or internalNotes)
+  app.get('/api/reports/:id', async (req: Request, res: Response) => {
+    try {
+      db = await loadDatabaseUnified();
+      const report = db.reports.find((r) => r.id === req.params.id);
+      if (!report) {
+        res.status(404).json({ error: `Laporan #${req.params.id} tidak ditemukan.` });
+        return;
+      }
+      const supporterHash = getOrCreateSupporterHash(req, res);
+      const supportedIds = getSupportedReportIdSet(db.supports, supporterHash);
+      const reportNotifications = db.notifications.filter((n) => n.reportId === report.id);
+      res.json({
+        report: attachSupportFlag(sanitizePublicReport(report), supportedIds),
+        notifications: reportNotifications,
+      });
+    } catch (err) {
+      console.error('Get report error:', err);
+      res.status(500).json({ error: 'Gagal memuat rincian laporan.' });
+    }
+  });
+
+  // Secret tracking token lookup for Guest Reporting (rate-limited, timing-safe, citizen-safe output)
+  app.get('/api/tracking/lookup', async (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const now = Date.now();
+    const rate = trackingRateLimits.get(clientIp);
+    if (rate && now - rate.windowStartMs <= TRACKING_RATE_LIMIT_WINDOW_MS) {
+      if (rate.count >= TRACKING_RATE_LIMIT_MAX) {
+        const retryAfterSeconds = Math.max(
+          1,
+          Math.ceil((TRACKING_RATE_LIMIT_WINDOW_MS - (now - rate.windowStartMs)) / 1000)
+        );
+        res.setHeader('Retry-After', String(retryAfterSeconds));
+        res.status(429).json({
+          error: 'Terlalu banyak percobaan pelacakan. Silakan coba beberapa saat lagi.',
+          retryAfterSeconds,
+        });
+        return;
+      }
+      rate.count += 1;
+      trackingRateLimits.set(clientIp, rate);
+    } else {
+      trackingRateLimits.set(clientIp, { count: 1, windowStartMs: now });
+    }
+
+    const ticket = typeof req.query.ticket === 'string' ? req.query.ticket.trim().toUpperCase() : '';
+    const token = typeof req.query.token === 'string' ? req.query.token.trim().toUpperCase() : '';
+
+    if (!ticket || !token) {
+      res.status(400).json({ error: 'Nomor tiket dan token pelacakan rahasia wajib diisi.' });
+      return;
+    }
+
+    const currentDb = await loadDatabaseUnified();
+    const report = currentDb.reports.find((r) => r.id.toUpperCase() === ticket);
+    if (!report || !report.trackingTokenHash) {
+      res.status(404).json({ error: 'Kombinasi nomor tiket dan token pelacakan tidak ditemukan.' });
+      return;
+    }
+
+    const candidateHash = hashSecretToken(token);
+    if (!timingSafeMatchString(candidateHash, report.trackingTokenHash)) {
+      res.status(403).json({ error: 'Token pelacakan rahasia tidak cocok dengan nomor tiket tersebut.' });
+      return;
+    }
+
+    res.json({
+      verifiedByToken: true,
+      report: sanitizeTrackingReport(report),
+      notifications: currentDb.notifications.filter((n) => n.reportId === report.id),
+    });
+  });
+
+  // Helper: check whether a report is overdue past estimatedCompletionDate or flagged delayed
+  const isReportOverdue = (r: StoredReportItem): boolean => {
+    if (r.status === 'selesai' || r.status === 'ditolak') return false;
+    if (r.isDelayed) return true;
+    if (r.estimatedCompletionDate) {
+      const estMs = Date.parse(`${r.estimatedCompletionDate}T23:59:59+07:00`);
+      if (Number.isFinite(estMs) && estMs < Date.now()) return true;
+    }
+    return false;
+  };
+
+  // Helper: check if a report is assigned to a specific field officer
+  const isReportAssignedToStaff = (r: StoredReportItem, session: StoredAdminSession): boolean => {
+    if (r.assignedStaffId && r.assignedStaffId === session.staffId) return true;
+    if (
+      !r.assignedStaffId &&
+      r.officerName &&
+      session.fullName &&
+      r.officerName.trim().toLowerCase() === session.fullName.trim().toLowerCase()
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const getScopedReportsForSession = (
+    database: CigapDatabase,
+    session: StoredAdminSession
+  ): StoredReportItem[] => {
+    if (hasStaffPermission(session.role, 'onlyAssignedReports')) {
+      return database.reports.filter((r) => isReportAssignedToStaff(r, session));
+    }
+    return database.reports;
+  };
+
+  // Staff Operational Dashboard Summary (real backend aggregations, role-scoped)
+  app.get('/api/admin/dashboard/summary', requireStaffAuth('canViewDashboard'), async (req: Request, res: Response) => {
+    const session = (req as Request & { staffSession: StoredAdminSession }).staffSession;
+    const currentDb = await loadDatabaseUnified();
+    const scopedReports = getScopedReportsForSession(currentDb, session);
+
+    const counts = {
+      total: scopedReports.length,
+      baru: scopedReports.filter((r) => r.status === 'diterima').length,
+      menungguVerifikasi: scopedReports.filter(
+        (r) => r.status === 'diterima' || r.status === 'diverifikasi' || r.status === 'dalam_peninjauan'
+      ).length,
+      disposisiDinas: scopedReports.filter((r) => r.status === 'diteruskan_ke_dinas').length,
+      dalamPenanganan: scopedReports.filter((r) => r.status === 'tindak_lanjut').length,
+      menungguTindakLanjut: scopedReports.filter((r) => r.status === 'menunggu_tindak_lanjut').length,
+      terlambat: scopedReports.filter(isReportOverdue).length,
+      selesai: scopedReports.filter((r) => r.status === 'selesai').length,
+      karantina: scopedReports.filter((r) => r.status === 'ditolak' || r.verification?.isSuspectedFake).length,
+      unreadNotifications: currentDb.notifications.filter((n) => !n.isRead).length,
+      totalPelaporTerdaftar: hasStaffPermission(session.role, 'canViewReporters')
+        ? (currentDb.reporters || []).length
+        : 0,
+      totalLaporanAnonimTanpaIdentitas: hasStaffPermission(session.role, 'canViewReporters')
+        ? currentDb.reports.filter((r) => !r.reporterId).length
+        : 0,
+    };
+
+    // Monthly statistics (last 6 months based on createdAtIso or fallback current year)
+    const monthBuckets = new Map<string, { month: string; label: string; count: number; resolved: number }>();
+    for (const r of scopedReports) {
+      const parsedDate = r.createdAtIso ? new Date(r.createdAtIso) : new Date();
+      const yr = Number.isNaN(parsedDate.getTime()) ? new Date().getFullYear() : parsedDate.getFullYear();
+      const mo = Number.isNaN(parsedDate.getTime()) ? new Date().getMonth() : parsedDate.getMonth();
+      const key = `${yr}-${String(mo + 1).padStart(2, '0')}`;
+      const label = `${BULAN_SHORT_ID[mo]} ${yr}`;
+      const existingBucket = monthBuckets.get(key) || { month: key, label, count: 0, resolved: 0 };
+      existingBucket.count += 1;
+      if (r.status === 'selesai') existingBucket.resolved += 1;
+      monthBuckets.set(key, existingBucket);
+    }
+    const monthlyStats = Array.from(monthBuckets.values()).sort((a, b) => a.month.localeCompare(b.month));
+
+    // Category statistics
+    const catMap = new Map<ReportCategory, number>();
+    for (const r of scopedReports) {
+      catMap.set(r.category, (catMap.get(r.category) || 0) + 1);
+    }
+    const categoryStats = Array.from(catMap.entries())
+      .map(([category, count]) => ({
+        category,
+        label: CATEGORY_LABELS[category]?.label || category.replace(/_/g, ' '),
+        count,
+      }))
+      .sort((a, b) => b.count - a.count);
+
+    // 7 Kelurahan distribution
+    const allKelurahan: KelurahanCiputat[] = [
+      'Ciputat',
+      'Cipayung',
+      'Serua',
+      'Serua Indah',
+      'Sawah Baru',
+      'Sawah',
+      'Jombang',
+    ];
+    const kelurahanStats = allKelurahan.map((kel) => {
+      const list = scopedReports.filter((r) => r.kelurahan === kel);
+      return {
+        kelurahan: kel,
+        count: list.length,
+        resolved: list.filter((r) => r.status === 'selesai').length,
+      };
+    });
+
+    // Average resolution time (hours) from createdAtIso to completed timeline step
+    const resolutionHoursList: number[] = [];
+    for (const r of scopedReports) {
+      if (r.status !== 'selesai' || !r.createdAtIso) continue;
+      const startMs = Date.parse(r.createdAtIso);
+      const doneStep = [...(r.timeline || [])].reverse().find((t) => t.status === 'selesai' && t.createdAtIso);
+      const endMs = doneStep?.createdAtIso ? Date.parse(doneStep.createdAtIso) : NaN;
+      if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+        resolutionHoursList.push((endMs - startMs) / (1000 * 60 * 60));
+      }
+    }
+    const averageResolutionHours =
+      resolutionHoursList.length > 0
+        ? Math.round((resolutionHoursList.reduce((acc, v) => acc + v, 0) / resolutionHoursList.length) * 10) / 10
+        : null;
+
+    const sortedRecent = [...scopedReports]
+      .sort((a, b) => (b.createdAtIso || '').localeCompare(a.createdAtIso || ''))
+      .slice(0, 6)
+      .map(sanitizeStaffReport);
+
+    const verificationQueue = scopedReports
+      .filter((r) => r.status === 'diterima' || r.status === 'diverifikasi')
+      .slice(0, 6)
+      .map(sanitizeStaffReport);
+
+    const overdueReports = scopedReports
+      .filter(isReportOverdue)
+      .slice(0, 6)
+      .map(sanitizeStaffReport);
+
+    const recentActivities = hasStaffPermission(session.role, 'canViewAudit')
+      ? (currentDb.auditLogs || []).slice(0, 10)
+      : (currentDb.auditLogs || [])
+          .filter((a) => a.actorId === session.staffId || a.targetType === 'report')
+          .slice(0, 8);
+
+    const summary: StaffDashboardSummary = {
+      counts,
+      monthlyStats,
+      categoryStats,
+      kelurahanStats,
+      averageResolutionHours,
+      recentReports: sortedRecent,
+      verificationQueue,
+      overdueReports,
+      recentActivities,
+      storageStatus: getStorageStatusInfo(),
+      generatedAt: new Date().toISOString(),
+    };
+    res.json(summary);
+  });
+
+  // Staff-scoped report list (masked phones by default, role-scoped for PETUGAS_LAPANGAN)
+  app.get('/api/admin/reports', requireStaffAuth('canViewDashboard'), async (req: Request, res: Response) => {
+    const session = (req as Request & { staffSession: StoredAdminSession }).staffSession;
+    const currentDb = await loadDatabaseUnified();
+    const scoped = getScopedReportsForSession(currentDb, session);
+    res.json({
+      reports: scoped.map(sanitizeStaffReport),
+      notifications: currentDb.notifications,
+      updatedAt: currentDb.updatedAt,
+    });
+  });
+
+  // Staff-scoped single report detail (masked phone by default)
+  app.get('/api/admin/reports/:id', requireStaffAuth('canViewDashboard'), async (req: Request, res: Response) => {
+    const session = (req as Request & { staffSession: StoredAdminSession }).staffSession;
+    const currentDb = await loadDatabaseUnified();
+    const report = currentDb.reports.find((r) => r.id === req.params.id);
     if (!report) {
       res.status(404).json({ error: `Laporan #${req.params.id} tidak ditemukan.` });
       return;
     }
-    const admin = Boolean(getValidAdminSession(req));
-    const reportNotifications = db.notifications.filter((n) => n.reportId === report.id);
+    if (
+      hasStaffPermission(session.role, 'onlyAssignedReports') &&
+      !isReportAssignedToStaff(report, session)
+    ) {
+      res.status(403).json({
+        error: 'Akses ditolak. Petugas lapangan hanya dapat membuka laporan yang ditugaskan kepadanya.',
+      });
+      return;
+    }
     res.json({
-      report: admin ? report : sanitizePublicReport(report),
-      notifications: reportNotifications,
+      report: sanitizeStaffReport(report),
+      notifications: currentDb.notifications.filter((n) => n.reportId === report.id),
     });
   });
 
-  // Create new report (serialized via write mutex; strictly server-authoritative ID, zero overwrite)
+  // Role-gated & audit-logged contact reveal from report detail (SUPER_ADMIN & ADMIN_POSKO only)
+  app.post(
+    '/api/admin/reports/:id/reveal-contact',
+    requireStaffAuth('canRevealPhone'),
+    async (req: Request, res: Response) => {
+      const session = (req as Request & { staffSession: StoredAdminSession }).staffSession;
+      const reportId = req.params.id;
+      const reason =
+        typeof (req.body as { reason?: unknown })?.reason === 'string' &&
+        (req.body as { reason: string }).reason.trim()
+          ? (req.body as { reason: string }).reason.trim().slice(0, 200)
+          : 'Klarifikasi penanganan pengaduan';
+
+      const outcome = await withDatabaseWriteLock(async () => {
+        const currentDb = await loadDatabaseUnified();
+        const report = currentDb.reports.find((r) => r.id === reportId);
+        if (!report) return { notFound: true as const };
+
+        const linkedReporter = report.reporterId
+          ? (currentDb.reporters || []).find((rep) => rep.id_pelapor === report.reporterId)
+          : undefined;
+        const rawPhone =
+          decryptContactPhone(report.reporterPhone) ||
+          decryptContactPhone(linkedReporter?.encrypted_phone) ||
+          decryptContactPhone(linkedReporter?.no_telepon) ||
+          null;
+
+        appendAuditLog(currentDb, {
+          actorId: session.staffId,
+          actorName: session.fullName,
+          actorRole: session.role,
+          action: 'REVEAL_CITIZEN_CONTACT',
+          targetType: 'report',
+          targetId: report.id,
+          details: `Membuka kontak pelapor pada laporan #${report.id} (Alasan: ${reason}).`,
+          ip: getClientIp(req),
+        });
+        await saveDatabaseUnified(currentDb);
+        db = currentDb;
+        return {
+          notFound: false as const,
+          reportId: report.id,
+          reporterId: report.reporterId ?? null,
+          reporterName: linkedReporter?.nama_pelapor || report.reporterName,
+          reporterPhone: rawPhone,
+          maskedPhone: rawPhone ? maskE164Phone(rawPhone) : null,
+        };
+      });
+
+      if (outcome.notFound) {
+        res.status(404).json({ error: `Laporan #${reportId} tidak ditemukan.` });
+        return;
+      }
+
+      res.json(outcome);
+    }
+  );
+
+  // Build CitizenReporterSummary list dynamically from relational warga_pelapor + laporan
+  const buildReporterSummaries = (currentDb: CigapDatabase): {
+    summaries: CitizenReporterSummary[];
+    anonymousWithoutProfileReports: StoredReportItem[];
+  } => {
+    const reporters = Array.isArray(currentDb.reporters) ? currentDb.reporters : [];
+    const summaries: CitizenReporterSummary[] = reporters.map((rep) => {
+      const linkedReports = currentDb.reports
+        .filter((r) => r.reporterId === rep.id_pelapor)
+        .sort((a, b) => (b.createdAtIso || '').localeCompare(a.createdAtIso || ''));
+      const latest = linkedReports[0];
+      const kelSet = new Set<KelurahanCiputat>();
+      const catSet = new Set<ReportCategory>();
+      for (const r of linkedReports) {
+        kelSet.add(r.kelurahan);
+        catSet.add(r.category);
+      }
+      const plainPhone =
+        decryptContactPhone(rep.encrypted_phone) || decryptContactPhone(rep.no_telepon);
+      const hasPhone = Boolean(plainPhone && plainPhone.trim().length > 0);
+      const contactStatus: ContactVerificationStatus = rep.phone_verified_at
+        ? 'whatsapp_otp_verified'
+        : hasPhone
+        ? 'unverified'
+        : 'none';
+      return {
+        id_pelapor: rep.id_pelapor,
+        nama_pelapor: rep.nama_pelapor,
+        is_anonymous_profile:
+          rep.nama_pelapor === 'Warga Anonim' ||
+          (linkedReports.length > 0 && linkedReports.every((r) => r.isAnonymous)),
+        no_telepon_masked: plainPhone ? maskE164Phone(plainPhone) : null,
+        has_phone: hasPhone,
+        phone_verified_at: rep.phone_verified_at || null,
+        contact_verification_status: contactStatus,
+        jumlah_laporan: linkedReports.length,
+        laporan_terakhir_id: latest?.id || null,
+        laporan_terakhir_judul: latest?.title || null,
+        laporan_terakhir_at: latest?.createdAt || null,
+        laporan_terakhir_iso: latest?.createdAtIso || null,
+        kelurahan_list: Array.from(kelSet),
+        kategori_list: Array.from(catSet),
+        created_at: rep.created_at,
+        updated_at: rep.updated_at,
+      };
+    });
+
+    const anonymousWithoutProfileReports = currentDb.reports
+      .filter((r) => !r.reporterId)
+      .sort((a, b) => (b.createdAtIso || '').localeCompare(a.createdAtIso || ''));
+
+    return { summaries, anonymousWithoutProfileReports };
+  };
+
+  // Data Pelapor Masyarakat list (SUPER_ADMIN, ADMIN_POSKO, VERIFIKATOR; masked contacts, search, filters, pagination)
+  app.get('/api/admin/reporters', requireStaffAuth('canViewReporters'), async (req: Request, res: Response) => {
+    const currentDb = await loadDatabaseUnified();
+    const { summaries, anonymousWithoutProfileReports } = buildReporterSummaries(currentDb);
+
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    const kelurahanFilter = typeof req.query.kelurahan === 'string' ? req.query.kelurahan.trim() : '';
+    const categoryFilter = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+    const anonymousFilter = typeof req.query.anonymous === 'string' ? req.query.anonymous.trim() : 'all';
+    const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : '';
+    const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : '';
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const limit = Math.min(50, Math.max(5, Number(req.query.limit) || 15));
+
+    // Include a read-only grouped view row for anonymous reports without identity (never creates a fake DB profile)
+    const combinedList: CitizenReporterSummary[] = [...summaries];
+    if (anonymousWithoutProfileReports.length > 0) {
+      const latestAnon = anonymousWithoutProfileReports[0];
+      const anonKel = Array.from(new Set(anonymousWithoutProfileReports.map((r) => r.kelurahan)));
+      const anonCat = Array.from(new Set(anonymousWithoutProfileReports.map((r) => r.category)));
+      const oldestAnon = anonymousWithoutProfileReports[anonymousWithoutProfileReports.length - 1];
+      combinedList.push({
+        id_pelapor: 'ANON-TANPA-IDENTITAS',
+        nama_pelapor: 'Warga Anonim (Tanpa Identitas)',
+        is_anonymous_profile: true,
+        no_telepon_masked: null,
+        has_phone: false,
+        phone_verified_at: null,
+        contact_verification_status: 'none',
+        jumlah_laporan: anonymousWithoutProfileReports.length,
+        laporan_terakhir_id: latestAnon.id,
+        laporan_terakhir_judul: latestAnon.title,
+        laporan_terakhir_at: latestAnon.createdAt,
+        laporan_terakhir_iso: latestAnon.createdAtIso || null,
+        kelurahan_list: anonKel,
+        kategori_list: anonCat,
+        created_at: oldestAnon.createdAtIso || currentDb.updatedAt,
+        updated_at: latestAnon.createdAtIso || currentDb.updatedAt,
+      });
+    }
+
+    const filtered = combinedList.filter((item) => {
+      if (anonymousFilter === 'yes' && !item.is_anonymous_profile) return false;
+      if (anonymousFilter === 'no' && item.is_anonymous_profile) return false;
+      if (kelurahanFilter && kelurahanFilter !== 'all' && !item.kelurahan_list.includes(kelurahanFilter as KelurahanCiputat)) {
+        return false;
+      }
+      if (categoryFilter && categoryFilter !== 'all' && !item.kategori_list.includes(categoryFilter as ReportCategory)) {
+        return false;
+      }
+      if (dateFrom) {
+        const refDate = (item.laporan_terakhir_iso || item.created_at || '').slice(0, 10);
+        if (refDate && refDate < dateFrom) return false;
+      }
+      if (dateTo) {
+        const refDate = (item.laporan_terakhir_iso || item.created_at || '').slice(0, 10);
+        if (refDate && refDate > dateTo) return false;
+      }
+      if (search) {
+        const linkedIds =
+          item.id_pelapor === 'ANON-TANPA-IDENTITAS'
+            ? anonymousWithoutProfileReports.map((r) => r.id.toLowerCase())
+            : currentDb.reports
+                .filter((r) => r.reporterId === item.id_pelapor)
+                .map((r) => r.id.toLowerCase());
+        const matchesMeta =
+          item.id_pelapor.toLowerCase().includes(search) ||
+          item.nama_pelapor.toLowerCase().includes(search) ||
+          (item.laporan_terakhir_judul || '').toLowerCase().includes(search) ||
+          linkedIds.some((id) => id.includes(search));
+        if (!matchesMeta) return false;
+      }
+      return true;
+    });
+
+    filtered.sort((a, b) => (b.laporan_terakhir_iso || b.updated_at).localeCompare(a.laporan_terakhir_iso || a.updated_at));
+
+    const totalMatches = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(totalMatches / limit));
+    const safePage = Math.min(page, totalPages);
+    const items = filtered.slice((safePage - 1) * limit, safePage * limit);
+
+    res.json({
+      items,
+      pagination: {
+        page: safePage,
+        limit,
+        totalMatches,
+        totalPages,
+      },
+      totals: {
+        registeredReporters: summaries.length,
+        anonymousWithoutProfileReports: anonymousWithoutProfileReports.length,
+        totalReports: currentDb.reports.length,
+      },
+    });
+  });
+
+  // Data Pelapor detail + report history (masked contact by default)
+  app.get('/api/admin/reporters/:id', requireStaffAuth('canViewReporters'), async (req: Request, res: Response) => {
+    const currentDb = await loadDatabaseUnified();
+    const targetId = req.params.id;
+    const { summaries, anonymousWithoutProfileReports } = buildReporterSummaries(currentDb);
+
+    if (targetId === 'ANON-TANPA-IDENTITAS') {
+      const latestAnon = anonymousWithoutProfileReports[0];
+      const oldestAnon = anonymousWithoutProfileReports[anonymousWithoutProfileReports.length - 1];
+      const detail: CitizenReporterDetail = {
+        id_pelapor: 'ANON-TANPA-IDENTITAS',
+        nama_pelapor: 'Warga Anonim (Tanpa Identitas)',
+        is_anonymous_profile: true,
+        no_telepon_masked: null,
+        has_phone: false,
+        phone_verified_at: null,
+        contact_verification_status: 'none',
+        jumlah_laporan: anonymousWithoutProfileReports.length,
+        laporan_terakhir_id: latestAnon?.id || null,
+        laporan_terakhir_judul: latestAnon?.title || null,
+        laporan_terakhir_at: latestAnon?.createdAt || null,
+        laporan_terakhir_iso: latestAnon?.createdAtIso || null,
+        kelurahan_list: Array.from(new Set(anonymousWithoutProfileReports.map((r) => r.kelurahan))),
+        kategori_list: Array.from(new Set(anonymousWithoutProfileReports.map((r) => r.category))),
+        created_at: oldestAnon?.createdAtIso || currentDb.updatedAt,
+        updated_at: latestAnon?.createdAtIso || currentDb.updatedAt,
+        reports: anonymousWithoutProfileReports.map(sanitizeStaffReport),
+      };
+      res.json({ reporter: detail });
+      return;
+    }
+
+    const summary = summaries.find((s) => s.id_pelapor === targetId);
+    if (!summary) {
+      res.status(404).json({ error: `Data pelapor ${targetId} tidak ditemukan.` });
+      return;
+    }
+
+    const linkedReports = currentDb.reports
+      .filter((r) => r.reporterId === targetId)
+      .sort((a, b) => (b.createdAtIso || '').localeCompare(a.createdAtIso || ''))
+      .map(sanitizeStaffReport);
+
+    const detail: CitizenReporterDetail = {
+      ...summary,
+      reports: linkedReports,
+    };
+    res.json({ reporter: detail });
+  });
+
+  // Role-gated & audit-logged contact reveal from Data Pelapor (SUPER_ADMIN & ADMIN_POSKO only)
+  app.post(
+    '/api/admin/reporters/:id/reveal-contact',
+    requireStaffAuth('canRevealPhone'),
+    async (req: Request, res: Response) => {
+      const session = (req as Request & { staffSession: StoredAdminSession }).staffSession;
+      const reporterId = req.params.id;
+      const reason =
+        typeof (req.body as { reason?: unknown })?.reason === 'string' &&
+        (req.body as { reason: string }).reason.trim()
+          ? (req.body as { reason: string }).reason.trim().slice(0, 200)
+          : 'Verifikasi kontak pelapor di Data Pelapor';
+
+      const outcome = await withDatabaseWriteLock(async () => {
+        const currentDb = await loadDatabaseUnified();
+        const reporter = (currentDb.reporters || []).find((r) => r.id_pelapor === reporterId);
+        if (!reporter) return { notFound: true as const };
+
+        appendAuditLog(currentDb, {
+          actorId: session.staffId,
+          actorName: session.fullName,
+          actorRole: session.role,
+          action: 'REVEAL_CITIZEN_CONTACT',
+          targetType: 'reporter',
+          targetId: reporter.id_pelapor,
+          details: `Membuka nomor kontak lengkap pelapor ${reporter.id_pelapor} (Alasan: ${reason}).`,
+          ip: getClientIp(req),
+        });
+        await saveDatabaseUnified(currentDb);
+        db = currentDb;
+        const plainPhone =
+          decryptContactPhone(reporter.encrypted_phone) ||
+          decryptContactPhone(reporter.no_telepon) ||
+          null;
+        return {
+          notFound: false as const,
+          id_pelapor: reporter.id_pelapor,
+          nama_pelapor: reporter.nama_pelapor,
+          no_telepon: plainPhone,
+          no_telepon_masked: plainPhone ? maskE164Phone(plainPhone) : null,
+        };
+      });
+
+      if (outcome.notFound) {
+        res.status(404).json({ error: `Pelapor ${reporterId} tidak ditemukan atau tidak memiliki data kontak.` });
+        return;
+      }
+      res.json(outcome);
+    }
+  );
+
+  // Assignable field staff list for ADMIN_POSKO and SUPER_ADMIN
+  app.get('/api/admin/staff/assignable', requireStaffAuth('canAssignDept'), async (_req: Request, res: Response) => {
+    const currentDb = await loadDatabaseUnified();
+    const assignable = (currentDb.staffUsers || [])
+      .filter((u) => u.isActive && (u.role === 'PETUGAS_LAPANGAN' || u.role === 'ADMIN_POSKO'))
+      .map(toPublicStaffUser);
+    res.json({ staff: assignable });
+  });
+
+  // Staff Management CRUD (SUPER_ADMIN only)
+  app.get('/api/admin/staff', requireStaffAuth('canManageStaff'), async (_req: Request, res: Response) => {
+    const currentDb = await loadDatabaseUnified();
+    res.json({
+      staff: (currentDb.staffUsers || []).map(toPublicStaffUser),
+    });
+  });
+
+  app.post('/api/admin/staff', requireStaffAuth('canManageStaff'), async (req: Request, res: Response) => {
+    const session = (req as Request & { staffSession: StoredAdminSession }).staffSession;
+    const { username, fullName, role, department, password } = req.body as {
+      username?: string;
+      fullName?: string;
+      role?: StaffRole;
+      department?: string;
+      password?: string;
+    };
+
+    const cleanUsername = typeof username === 'string' ? username.trim().toLowerCase() : '';
+    const cleanFullName = typeof fullName === 'string' ? fullName.trim() : '';
+    const cleanPassword = typeof password === 'string' ? password : '';
+
+    if (!/^[a-z0-9._-]{3,32}$/.test(cleanUsername)) {
+      res.status(400).json({ error: 'Username harus 3-32 karakter (huruf kecil, angka, titik, garis bawah, atau strip).' });
+      return;
+    }
+    if (cleanFullName.length < 2) {
+      res.status(400).json({ error: 'Nama lengkap petugas minimal 2 karakter.' });
+      return;
+    }
+    if (!role || !STAFF_ROLE_LIST.includes(role)) {
+      res.status(400).json({ error: 'Role petugas tidak valid.' });
+      return;
+    }
+    if (cleanPassword.length < 8) {
+      res.status(400).json({ error: 'Kata sandi petugas minimal 8 karakter.' });
+      return;
+    }
+
+    const outcome = await withDatabaseWriteLock(async () => {
+      const currentDb = await loadDatabaseUnified();
+      const staffUsers = Array.isArray(currentDb.staffUsers) ? currentDb.staffUsers : [];
+      if (staffUsers.some((u) => u.username.toLowerCase() === cleanUsername)) {
+        return { duplicate: true as const };
+      }
+
+      const nowIso = new Date().toISOString();
+      const created: StoredStaffUser = {
+        id: `stf-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
+        username: cleanUsername,
+        fullName: cleanFullName,
+        role,
+        department: typeof department === 'string' && department.trim() ? department.trim() : undefined,
+        passwordHash: hashStaffPassword(cleanPassword),
+        isActive: true,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      currentDb.staffUsers = [...staffUsers, created];
+      appendAuditLog(currentDb, {
+        actorId: session.staffId,
+        actorName: session.fullName,
+        actorRole: session.role,
+        action: 'STAFF_CREATED',
+        targetType: 'staff',
+        targetId: created.id,
+        details: `Menambahkan akun petugas ${created.fullName} (@${created.username}) dengan role ${created.role}.`,
+        ip: getClientIp(req),
+      });
+      await saveDatabaseUnified(currentDb);
+      db = currentDb;
+      return { duplicate: false as const, created };
+    });
+
+    if (outcome.duplicate) {
+      res.status(409).json({ error: `Username "@${cleanUsername}" sudah digunakan.` });
+      return;
+    }
+
+    res.status(201).json({ staff: toPublicStaffUser(outcome.created) });
+  });
+
+  app.patch('/api/admin/staff/:id', requireStaffAuth('canManageStaff'), async (req: Request, res: Response) => {
+    const session = (req as Request & { staffSession: StoredAdminSession }).staffSession;
+    const staffId = req.params.id;
+    const { fullName, role, department, isActive, newPassword } = req.body as {
+      fullName?: string;
+      role?: StaffRole;
+      department?: string;
+      isActive?: boolean;
+      newPassword?: string;
+    };
+
+    if (role !== undefined && !STAFF_ROLE_LIST.includes(role)) {
+      res.status(400).json({ error: 'Role petugas tidak valid.' });
+      return;
+    }
+    if (newPassword !== undefined && newPassword !== '' && newPassword.length < 8) {
+      res.status(400).json({ error: 'Kata sandi baru minimal 8 karakter.' });
+      return;
+    }
+
+    const outcome = await withDatabaseWriteLock(async () => {
+      const currentDb = await loadDatabaseUnified();
+      const staffUsers = Array.isArray(currentDb.staffUsers) ? currentDb.staffUsers : [];
+      const idx = staffUsers.findIndex((u) => u.id === staffId);
+      if (idx === -1) return { status: 'not_found' as const };
+
+      const target = staffUsers[idx];
+      const nextRole = role ?? target.role;
+      const nextActive = isActive !== undefined ? Boolean(isActive) : target.isActive;
+
+      // Prevent disabling or demoting the last active SUPER_ADMIN when PIN is not configured
+      if (target.role === 'SUPER_ADMIN' && (nextRole !== 'SUPER_ADMIN' || !nextActive)) {
+        const otherActiveSuperAdmins = staffUsers.filter(
+          (u) => u.id !== target.id && u.role === 'SUPER_ADMIN' && u.isActive
+        ).length;
+        if (otherActiveSuperAdmins === 0 && getConfiguredAdminPasscodes().length === 0) {
+          return { status: 'last_super_admin' as const };
+        }
+      }
+
+      const updated: StoredStaffUser = {
+        ...target,
+        fullName: typeof fullName === 'string' && fullName.trim().length >= 2 ? fullName.trim() : target.fullName,
+        role: nextRole,
+        department: department !== undefined ? department.trim() || undefined : target.department,
+        isActive: nextActive,
+        passwordHash:
+          typeof newPassword === 'string' && newPassword.length >= 8
+            ? hashStaffPassword(newPassword)
+            : target.passwordHash,
+        updatedAt: new Date().toISOString(),
+      };
+      staffUsers[idx] = updated;
+      currentDb.staffUsers = staffUsers;
+
+      appendAuditLog(currentDb, {
+        actorId: session.staffId,
+        actorName: session.fullName,
+        actorRole: session.role,
+        action: 'STAFF_UPDATED',
+        targetType: 'staff',
+        targetId: updated.id,
+        details: `Memperbarui petugas @${updated.username}: role=${updated.role}, aktif=${updated.isActive}${newPassword ? ', password direset' : ''}.`,
+        ip: getClientIp(req),
+      });
+      await saveDatabaseUnified(currentDb);
+      db = currentDb;
+      return { status: 'ok' as const, updated };
+    });
+
+    if (outcome.status === 'not_found') {
+      res.status(404).json({ error: 'Akun petugas tidak ditemukan.' });
+      return;
+    }
+    if (outcome.status === 'last_super_admin') {
+      res.status(400).json({ error: 'Tidak dapat menonaktifkan atau menurunkan role Super Admin terakhir.' });
+      return;
+    }
+    res.json({ staff: toPublicStaffUser(outcome.updated) });
+  });
+
+  // Audit logs (SUPER_ADMIN only)
+  app.get('/api/admin/audit-logs', requireStaffAuth('canViewAudit'), async (req: Request, res: Response) => {
+    const currentDb = await loadDatabaseUnified();
+    const actionFilter = typeof req.query.action === 'string' ? req.query.action.trim().toUpperCase() : '';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    const limit = Math.min(200, Math.max(10, Number(req.query.limit) || 100));
+
+    let logs = Array.isArray(currentDb.auditLogs) ? currentDb.auditLogs : [];
+    if (actionFilter && actionFilter !== 'ALL') {
+      logs = logs.filter((l) => l.action.toUpperCase() === actionFilter);
+    }
+    if (search) {
+      logs = logs.filter(
+        (l) =>
+          l.actorName.toLowerCase().includes(search) ||
+          l.action.toLowerCase().includes(search) ||
+          l.details.toLowerCase().includes(search) ||
+          (l.targetId || '').toLowerCase().includes(search)
+      );
+    }
+    res.json({
+      logs: logs.slice(0, limit),
+      total: logs.length,
+    });
+  });
+
+  // System Settings (SUPER_ADMIN only)
+  app.get('/api/admin/settings', requireStaffAuth('canManageSettings'), async (_req: Request, res: Response) => {
+    const currentDb = await loadDatabaseUnified();
+    res.json({
+      settings: currentDb.systemSettings || DEFAULT_SYSTEM_SETTINGS,
+      storageStatus: getStorageStatusInfo(),
+    });
+  });
+
+  // 13-Point Production Preflight Checker (SUPER_ADMIN only — NEVER exposes secrets/tokens)
+  app.get('/api/admin/preflight', requireStaffAuth('canManageSettings'), async (req: Request, res: Response) => {
+    try {
+      const forceRefreshMeta = req.query.refresh === '1' || req.query.refresh === 'true';
+      const report = await runProductionPreflightCheck({
+        forceRefreshMeta,
+        dataDir: getDataDir(),
+        rootDir: ROOT_DIR,
+      });
+      res.json(report);
+    } catch (err) {
+      console.error('Preflight check error:', err);
+      res.status(500).json({ error: 'Gagal menjalankan pemeriksaan kesiapan Production.' });
+    }
+  });
+
+  app.patch('/api/admin/settings', requireStaffAuth('canManageSettings'), async (req: Request, res: Response) => {
+    const session = (req as Request & { staffSession: StoredAdminSession }).staffSession;
+    const body = req.body as Partial<SystemSettings>;
+
+    const updatedSettings = await withDatabaseWriteLock(async () => {
+      const currentDb = await loadDatabaseUnified();
+      const prev = currentDb.systemSettings || DEFAULT_SYSTEM_SETTINGS;
+      const next: SystemSettings = {
+        serviceAreaName:
+          typeof body.serviceAreaName === 'string' && body.serviceAreaName.trim()
+            ? body.serviceAreaName.trim().slice(0, 120)
+            : prev.serviceAreaName,
+        autoQuarantineThreshold:
+          typeof body.autoQuarantineThreshold === 'number' &&
+          body.autoQuarantineThreshold >= 10 &&
+          body.autoQuarantineThreshold <= 80
+            ? Math.round(body.autoQuarantineThreshold)
+            : prev.autoQuarantineThreshold,
+        defaultSlaDays:
+          typeof body.defaultSlaDays === 'number' &&
+          body.defaultSlaDays >= 1 &&
+          body.defaultSlaDays <= 30
+            ? Math.round(body.defaultSlaDays)
+            : prev.defaultSlaDays,
+        allowAnonymousContact:
+          typeof body.allowAnonymousContact === 'boolean'
+            ? body.allowAnonymousContact
+            : prev.allowAnonymousContact,
+        updatedAt: new Date().toISOString(),
+        updatedBy: session.fullName,
+      };
+      currentDb.systemSettings = next;
+      appendAuditLog(currentDb, {
+        actorId: session.staffId,
+        actorName: session.fullName,
+        actorRole: session.role,
+        action: 'SETTINGS_UPDATED',
+        targetType: 'system',
+        details: `Memperbarui pengaturan sistem (SLA=${next.defaultSlaDays} hari, ambang karantina=${next.autoQuarantineThreshold}%).`,
+        ip: getClientIp(req),
+      });
+      await saveDatabaseUnified(currentDb);
+      db = currentDb;
+      return next;
+    });
+
+    res.json({
+      settings: updatedSettings,
+      storageStatus: getStorageStatusInfo(),
+    });
+  });
+
+  // Create new report (Guest Reporting; idempotent against double-submit; links warga_pelapor when identity given; generates one-time secret tracking token)
   app.post('/api/reports', async (req: Request, res: Response) => {
     try {
-      const incoming = req.body as Partial<ReportItem>;
-      if (!incoming || !incoming.title?.trim() || !incoming.locationName?.trim()) {
+      const incoming = req.body as Partial<ReportItem> & {
+        honestyDeclared?: unknown;
+        clientSubmissionKey?: unknown;
+        identityMode?: unknown;
+        whatsappVerificationGrant?: unknown;
+        whatsappUpdatesConsent?: unknown;
+      };
+      if (
+        !incoming ||
+        typeof incoming.title !== 'string' ||
+        !incoming.title.trim() ||
+        typeof incoming.locationName !== 'string' ||
+        !incoming.locationName.trim()
+      ) {
         res.status(400).json({ error: 'Judul laporan dan lokasi kejadian wajib diisi.' });
         return;
       }
 
-      const result = await withDatabaseWriteLock(() => {
-        const currentDb = loadDatabase();
+      if (incoming.honestyDeclared === false) {
+        res.status(400).json({
+          error: 'Mohon centang pernyataan komitmen kebenaran laporan sebelum mengirim.',
+        });
+        return;
+      }
+
+      const rawIdemKey =
+        req.header('idempotency-key') ||
+        (typeof incoming.clientSubmissionKey === 'string' ? incoming.clientSubmissionKey : '');
+      const idempotencyKey = rawIdemKey.trim().slice(0, 128);
+
+      const validCategories: ReportCategory[] = [
+        'infrastruktur_fasilitas',
+        'lingkungan',
+        'pelayanan_publik',
+        'ketertiban_keamanan',
+        'jalan_rusak',
+        'lampu_mati',
+        'sampah_menumpuk',
+        'drainase_tersumbat',
+        'fasilitas_rusak',
+      ];
+      const validKelurahan: KelurahanCiputat[] = [
+        'Ciputat',
+        'Cipayung',
+        'Serua',
+        'Serua Indah',
+        'Sawah Baru',
+        'Sawah',
+        'Jombang',
+      ];
+
+      const normalizedCategory: ReportCategory = validCategories.includes(
+        incoming.category as ReportCategory
+      )
+        ? (incoming.category as ReportCategory)
+        : 'infrastruktur_fasilitas';
+      const normalizedKelurahan: KelurahanCiputat = validKelurahan.includes(
+        incoming.kelurahan as KelurahanCiputat
+      )
+        ? (incoming.kelurahan as KelurahanCiputat)
+        : 'Ciputat';
+      const normalizedTitle = incoming.title.trim();
+      const normalizedLocation = incoming.locationName.trim();
+      const normalizedSubtype =
+        typeof incoming.subtype === 'string' && incoming.subtype.trim()
+          ? incoming.subtype.trim()
+          : undefined;
+      const normalizedDescription =
+        typeof incoming.description === 'string' && incoming.description.trim()
+          ? incoming.description.trim()
+          : `Laporan keluhan warga terkait masalah ${normalizedCategory.replace(/_/g, ' ')} (${normalizedSubtype || 'Umum'}) di wilayah ${normalizedLocation}, Ciputat.`;
+
+      const rawNameInput =
+        typeof incoming.reporterName === 'string' ? incoming.reporterName.trim() : '';
+      const rawPhoneInput =
+        typeof incoming.reporterPhone === 'string' ? incoming.reporterPhone.trim() : '';
+      const rawGrantInput =
+        typeof incoming.whatsappVerificationGrant === 'string'
+          ? incoming.whatsappVerificationGrant.trim()
+          : '';
+
+      // Determine explicit 3-mode identity policy (backwards compatible with legacy isAnonymous boolean)
+      const explicitMode = incoming.identityMode;
+      const normalizedIdentityMode: IdentityMode =
+        explicitMode === 'identified' ||
+        explicitMode === 'anonymous_public' ||
+        explicitMode === 'fully_anonymous'
+          ? explicitMode
+          : incoming.isAnonymous
+          ? rawPhoneInput || isRealReporterName(rawNameInput)
+            ? 'anonymous_public'
+            : 'fully_anonymous'
+          : 'identified';
+
+      const normalizedIsAnonymous =
+        normalizedIdentityMode === 'anonymous_public' ||
+        normalizedIdentityMode === 'fully_anonymous';
+
+      // Fully anonymous mode collects NO personal name, NO phone, NO OTP, and NO WhatsApp updates consent
+      const effectiveRawName =
+        normalizedIdentityMode === 'fully_anonymous' ? '' : rawNameInput;
+      const normalizedE164Phone =
+        normalizedIdentityMode === 'fully_anonymous'
+          ? null
+          : normalizePhoneToE164(rawPhoneInput);
+
+      if (normalizedIdentityMode !== 'fully_anonymous' && rawPhoneInput && !normalizedE164Phone) {
+        res.status(400).json({
+          error:
+            'Format nomor WhatsApp tidak valid. Gunakan format Indonesia aktif (misal 0812xxxxxxxx atau +62812xxxxxxxx), atau kosongkan jika tidak ingin mencantumkan kontak.',
+        });
+        return;
+      }
+
+      // Public/stored display name:
+      // - fully_anonymous & anonymous_public -> 'Warga Anonim' on public surfaces
+      // - identified -> citizen name if given, else 'Warga Ciputat'
+      const normalizedReporterName = normalizedIsAnonymous
+        ? 'Warga Anonim'
+        : isRealReporterName(effectiveRawName)
+        ? effectiveRawName
+        : 'Warga Ciputat';
+      const normalizedReporterPhone = normalizedE164Phone || undefined;
+      const whatsappUpdatesConsent =
+        normalizedIdentityMode !== 'fully_anonymous' &&
+        Boolean(normalizedE164Phone) &&
+        incoming.whatsappUpdatesConsent === true;
+
+      const rawLat = Number(incoming.coordinates?.lat);
+      const rawLng = Number(incoming.coordinates?.lng);
+      if (
+        !Number.isFinite(rawLat) ||
+        !Number.isFinite(rawLng) ||
+        rawLat < -90 ||
+        rawLat > 90 ||
+        rawLng < -180 ||
+        rawLng > 180
+      ) {
+        res.status(400).json({ error: 'Koordinat lokasi kejadian tidak valid.' });
+        return;
+      }
+
+      // Authoritative server-side point-in-polygon service-area check (shared GeoJSON with frontend)
+      const boundaryCheck = validateCiputatCoordinate(rawLat, rawLng);
+      if (boundaryCheck.status === 'outside') {
+        res.status(400).json({
+          error: SERVICE_AREA_OUTSIDE_MESSAGE,
+          code: 'OUTSIDE_SERVICE_AREA',
+          boundaryCheck,
+        });
+        return;
+      }
+
+      const resolvedKelurahan: KelurahanCiputat =
+        boundaryCheck.kelurahan && validKelurahan.includes(boundaryCheck.kelurahan)
+          ? boundaryCheck.kelurahan
+          : normalizedKelurahan;
+
+      const normalizedCoords = { lat: rawLat, lng: rawLng };
+
+      const sanitizePhotoUrl = (rawUrl: unknown): string => {
+        if (typeof rawUrl !== 'string') return '';
+        const trimmed = rawUrl.trim();
+        if (!trimmed) return '';
+        // Strip transient preview tokens (?t=...) when persisting private /api/media/ URLs on reports
+        if (trimmed.startsWith('/api/media/')) {
+          const cleanMediaId = extractMediaIdFromUrl(trimmed);
+          return cleanMediaId ? `/api/media/${cleanMediaId}` : '';
+        }
+        if (
+          trimmed.startsWith('/uploads/') ||
+          trimmed.startsWith('/assets/') ||
+          /^data:image\/(jpeg|jpg|png|webp|gif);base64,/i.test(trimmed) ||
+          /^https?:\/\//i.test(trimmed)
+        ) {
+          return trimmed;
+        }
+        return '';
+      };
+
+      const incomingPhotos: ReportPhoto[] = Array.isArray(incoming.photos)
+        ? incoming.photos
+            .slice(0, 5)
+            .map((p, idx) => ({
+              id: typeof p?.id === 'string' && p.id.trim() ? p.id.trim() : `ph-${Date.now()}-${idx + 1}`,
+              url: sanitizePhotoUrl(p?.url),
+              caption: typeof p?.caption === 'string' && p.caption.trim() ? p.caption.trim() : undefined,
+              uploadedAt: typeof p?.uploadedAt === 'string' && p.uploadedAt.trim() ? p.uploadedAt.trim() : undefined,
+            }))
+            .filter((p) => p.url !== '')
+        : [];
+      const incomingPrimaryPhotoUrl = sanitizePhotoUrl(incoming.photoUrl) || incomingPhotos[0]?.url || '';
+
+      // Persist any inline data:image/* payloads via private media storage BEFORE acquiring DB lock
+      // so external Blob/S3 uploads never hold the PostgreSQL advisory lock and serverless /tmp writes are prevented.
+      const prePersistedInline = await persistInlineReportPhotosUnified(
+        {
+          photoUrl: incomingPrimaryPhotoUrl,
+          photos: incomingPhotos,
+        },
+        {
+          prefixSeed: `citizen-${Date.now()}`,
+          uploadedBy: 'citizen-guest',
+          reportId: null,
+        }
+      );
+
+      const result = await withDatabaseWriteLock(async () => {
+        const currentDb = await loadDatabaseUnified();
         const now = new Date();
+        const nowMs = now.getTime();
         const nowWib = formatWibNow(now);
         const nowIso = now.toISOString();
 
-        // Always ignore client-supplied ID and generate official CPT-YYYY-NNN ID on server
-        const officialId = generateUniqueReportId(currentDb, now);
-
-        if (currentDb.reports.some((r) => r.id === officialId)) {
-          return { conflict: true as const, officialId };
+        // Idempotency guard against double-click / duplicate submission
+        if (idempotencyKey) {
+          const existingIdem = (currentDb.idempotencyRecords || []).find(
+            (rec) => rec.key === idempotencyKey && nowMs - rec.createdAtMs <= IDEMPOTENCY_TTL_MS
+          );
+          if (existingIdem) {
+            const existingReport = currentDb.reports.find((r) => r.id === existingIdem.reportId);
+            if (existingReport) {
+              const existingNotif = currentDb.notifications.find(
+                (n) => n.reportId === existingReport.id
+              );
+              return {
+                mode: 'idempotent' as const,
+                prepared: existingReport,
+                newNotification: existingNotif || null,
+              };
+            }
+          }
         }
 
-        const isFlagged = Boolean(incoming.verification?.isSuspectedFake) || incoming.status === 'ditolak';
-        const initialStatus: ReportStatus = isFlagged ? 'ditolak' : 'diterima';
-        const createdAtValue =
-          incoming.createdAt && incoming.createdAt !== 'Baru saja (Hari Ini)'
-            ? incoming.createdAt
-            : nowWib;
+        // Always ignore client-supplied ID and generate official CPT-YYYY-NNN ID atomically on server
+        const officialId = await generateUniqueReportIdUnified(currentDb, now);
+        if (currentDb.reports.some((r) => r.id === officialId)) {
+          return { mode: 'conflict' as const, officialId };
+        }
 
-        const baseTimeline: ReportTimelineStep[] =
-          Array.isArray(incoming.timeline) && incoming.timeline.length > 0
-            ? incoming.timeline.map((step, index) =>
-                index === 0
-                  ? {
-                      ...step,
-                      id: step.id || `t-init-${Date.now()}`,
-                      status: initialStatus,
-                      description: isFlagged
-                        ? step.description
-                        : `Laporan Anda telah berhasil masuk ke basis data CIGAP dengan tiket resmi #${officialId}.`,
-                      timestamp: step.timestamp || createdAtValue,
-                      createdAtIso: step.createdAtIso || nowIso,
-                    }
-                  : step
-              )
-            : [
+        // Backend-authoritative OTP verification grant check (NEVER trust client boolean flags!)
+        let contactVerificationStatus: ContactVerificationStatus = normalizedReporterPhone
+          ? 'unverified'
+          : 'none';
+        let contactVerifiedAt: string | undefined;
+
+        if (rawGrantInput && normalizedIdentityMode !== 'fully_anonymous') {
+          if (!normalizedReporterPhone) {
+            return {
+              mode: 'invalid_grant' as const,
+              error: 'Nomor WhatsApp wajib sesuai dengan nomor yang diverifikasi OTP.',
+            };
+          }
+          const grantCheck = verifySignedVerificationGrant(rawGrantInput);
+          const expectedPhoneHash = hashNormalizedPhone(normalizedReporterPhone);
+          if (
+            !grantCheck.valid ||
+            !grantCheck.challengeId ||
+            !grantCheck.phoneHash ||
+            !grantCheck.grantTokenHash ||
+            grantCheck.purpose !== 'report_submission' ||
+            !timingSafeHexEquals(grantCheck.phoneHash, expectedPhoneHash)
+          ) {
+            return {
+              mode: 'invalid_grant' as const,
+              error:
+                'Bukti verifikasi WhatsApp tidak valid atau sudah kedaluwarsa. Silakan verifikasi ulang nomor WhatsApp Anda atau lanjutkan tanpa OTP.',
+            };
+          }
+
+          const challenges = Array.isArray(currentDb.otpChallenges) ? currentDb.otpChallenges : [];
+          const chIdx = challenges.findIndex(
+            (c) =>
+              c.challengeId === grantCheck.challengeId &&
+              c.grantTokenHash &&
+              timingSafeHexEquals(c.grantTokenHash, grantCheck.grantTokenHash!)
+          );
+          if (chIdx === -1) {
+            return {
+              mode: 'invalid_grant' as const,
+              error: 'Bukti verifikasi WhatsApp tidak ditemukan. Silakan verifikasi ulang.',
+            };
+          }
+
+          const matchedChallenge = challenges[chIdx];
+          if (
+            !matchedChallenge.verifiedAt ||
+            matchedChallenge.consumedAt ||
+            (matchedChallenge.grantExpiresAtMs && nowMs > matchedChallenge.grantExpiresAtMs)
+          ) {
+            return {
+              mode: 'invalid_grant' as const,
+              error:
+                'Bukti verifikasi WhatsApp sudah digunakan atau kedaluwarsa. Silakan minta kode verifikasi baru.',
+            };
+          }
+
+          // Consume single-use verification grant atomically inside DB write lock
+          matchedChallenge.consumedAt = nowIso;
+          challenges[chIdx] = matchedChallenge;
+          currentDb.otpChallenges = challenges;
+          contactVerificationStatus = 'whatsapp_otp_verified';
+          contactVerifiedAt = matchedChallenge.verifiedAt;
+        }
+
+        // Link to warga_pelapor strictly per anonymity & OTP-verified deduplication policy
+        const linkedReporterId = await resolveOrCreateCitizenReporterUnified(currentDb, {
+          rawName: effectiveRawName,
+          rawPhone: normalizedReporterPhone,
+          isAnonymous: normalizedIsAnonymous,
+          identityMode: normalizedIdentityMode,
+          contactVerificationStatus,
+          phoneVerifiedAt: contactVerifiedAt,
+          nowIso,
+          nowDate: now,
+        });
+
+        const rawTrackingToken = generateSecretTrackingToken();
+        const trackingTokenHash = hashSecretToken(rawTrackingToken);
+
+        const createdAtValue = nowWib;
+        const encryptedReportPhone = normalizedReporterPhone
+          ? encryptContactPhone(normalizedReporterPhone)
+          : undefined;
+
+        const finalPhotos: ReportPhoto[] =
+          prePersistedInline.photos.length > 0
+            ? prePersistedInline.photos.map((p, idx) => ({
+                ...p,
+                id: p.id || `ph-${officialId}-${idx + 1}`,
+                uploadedAt: p.uploadedAt || createdAtValue,
+              }))
+            : prePersistedInline.photoUrl
+            ? [
                 {
-                  id: `t-init-${Date.now()}`,
-                  status: initialStatus,
-                  title: isFlagged ? 'Laporan Ditolak (Karantina Audit)' : 'Laporan Diterima',
-                  description: isFlagged
-                    ? 'Laporan dikarantina karena indikasi ketidaksesuaian data.'
-                    : `Laporan Anda telah berhasil masuk ke basis data CIGAP dengan tiket resmi #${officialId}.`,
-                  timestamp: createdAtValue,
-                  createdAtIso: nowIso,
-                  actor: 'Sistem Portal CIGAP',
+                  id: `ph-${officialId}-1`,
+                  url: prePersistedInline.photoUrl,
+                  uploadedAt: createdAtValue,
                 },
-              ];
+              ]
+            : [];
 
-        const incomingInternalNote =
-          typeof incoming.internalNotes === 'string' && incoming.internalNotes.trim()
-            ? incoming.internalNotes.trim()
-            : typeof incoming.adminNotes === 'string' &&
-              (incoming.adminNotes.startsWith('PERINGATAN SISTEM:') ||
-                incoming.adminNotes.includes('Skor Keaslian'))
-            ? incoming.adminNotes.trim()
-            : undefined;
+        const withPersistedPhotos: ReportItem = {
+          id: officialId,
+          title: normalizedTitle,
+          description: normalizedDescription,
+          category: normalizedCategory,
+          subtype: normalizedSubtype,
+          status: 'diterima',
+          kelurahan: resolvedKelurahan,
+          locationName: normalizedLocation,
+          coordinates: normalizedCoords,
+          reporterName: normalizedReporterName,
+          reporterPhone: encryptedReportPhone,
+          reporterId: linkedReporterId,
+          isAnonymous: normalizedIsAnonymous,
+          identityMode: normalizedIdentityMode,
+          contactVerificationStatus,
+          contactVerifiedAt,
+          whatsappUpdatesConsent,
+          whatsappUpdatesConsentAt: whatsappUpdatesConsent ? nowIso : undefined,
+          submissionSource: 'portal_warga_web',
+          hasTrackingToken: true,
+          photoUrl: prePersistedInline.photoUrl || finalPhotos[0]?.url || '',
+          photos: finalPhotos,
+          createdAt: createdAtValue,
+          createdAtIso: nowIso,
+          updatedAt: nowWib,
+          upvotes: 1,
+          timeline: [],
+        };
+
+        // Authoritative server-side Trust Index computation (never trust client-supplied verification/status)
+        const serverVerification = verifyReportAuthenticity({
+          title: normalizedTitle,
+          description: normalizedDescription,
+          category: normalizedCategory,
+          kelurahan: resolvedKelurahan,
+          coordinates: normalizedCoords,
+          photoUrl: withPersistedPhotos.photoUrl,
+          reporterPhone: normalizedReporterPhone,
+          isAnonymous: normalizedIsAnonymous,
+          existingReports: currentDb.reports,
+        });
+
+        const isFlagged = serverVerification.isSuspectedFake;
+        const initialStatus: ReportStatus = isFlagged ? 'ditolak' : 'diterima';
+
+        const baseTimeline: ReportTimelineStep[] = [
+          {
+            id: `t-init-${Date.now()}`,
+            status: initialStatus,
+            title: isFlagged ? 'Laporan Ditolak (Karantina Audit)' : 'Laporan Diterima',
+            description: isFlagged
+              ? 'Laporan dikarantina untuk pemeriksaan petugas karena indikasi ketidaksesuaian data.'
+              : `Laporan Anda telah berhasil masuk ke basis data CIGAP dengan tiket resmi #${officialId}.`,
+            timestamp: createdAtValue,
+            createdAtIso: nowIso,
+            actor: 'Sistem Portal CIGAP',
+          },
+        ];
+
+        const internalAuditNote = isFlagged
+          ? `PERINGATAN SISTEM: Terdeteksi skor validitas rendah (${serverVerification.trustScore}%). Laporan dikarantina untuk audit posko. Alasan: ${serverVerification.reasons.join('; ')}`
+          : `Laporan baru diterima dari kanal warga. Terverifikasi sistem validitas internal (Skor Keaslian: ${serverVerification.trustScore}%, Verdict: ${serverVerification.verdict}).`;
 
         const cleanPublicAdminNote = isFlagged
           ? 'Laporan tidak memenuhi ketentuan verifikasi dan sedang dalam pemeriksaan petugas.'
           : 'Laporan baru telah diterima dari kanal warga dan sedang menunggu verifikasi petugas.';
 
-        const prepared = persistInlineReportPhotos({
-          ...(incoming as ReportItem),
-          id: officialId,
+        const prepared: StoredReportItem = {
+          ...withPersistedPhotos,
+          trackingTokenHash,
           status: initialStatus,
           urgency: undefined,
           priorityUpdatedAt: undefined,
           priorityAssignedBy: undefined,
           priorityHistory: undefined,
-          assignedDepartment: undefined,
+          assignedDepartment: isFlagged
+            ? 'Tim Audit Anti-Fraud Posko CIGAP'
+            : 'Posko Pelayanan Cepat Tanggap Ciputat',
           officerName: undefined,
           resolvedPhotoUrl: undefined,
+          estimatedCompletion: isFlagged ? 'Dibatalkan (Karantina Audit)' : undefined,
+          rejectionReason: isFlagged ? serverVerification.reasons.join('; ') : undefined,
           adminNotes: cleanPublicAdminNote,
-          internalNotes: incomingInternalNote,
-          createdAt: createdAtValue,
-          createdAtIso: incoming.createdAtIso || nowIso,
-          updatedAt: nowWib,
+          internalNotes: internalAuditNote,
+          verification: serverVerification,
           timeline: baseTimeline,
-        });
+        };
 
-        // Final uniqueness guard before insert (never overwrite existing reports)
         if (currentDb.reports.some((r) => r.id === prepared.id)) {
-          return { conflict: true as const, officialId: prepared.id };
+          return { mode: 'conflict' as const, officialId: prepared.id };
         }
 
         const notifMeta = buildStatusNotificationMessage(
@@ -1198,15 +4677,70 @@ export function createCigapServerApp(): express.Express {
 
         currentDb.reports = [prepared, ...currentDb.reports];
         currentDb.notifications = [newNotification, ...currentDb.notifications];
-        saveDatabase(currentDb);
+
+        // Merge newly created inline media records and link all /api/media/med-... IDs to this official report
+        if (prePersistedInline.createdMediaRecords.length > 0) {
+          const existingMedia = Array.isArray(currentDb.mediaObjects)
+            ? [...currentDb.mediaObjects]
+            : [];
+          const existingIds = new Set(existingMedia.map((m) => m.id));
+          for (const rec of prePersistedInline.createdMediaRecords) {
+            const linkedRec: PgMediaObjectRecord = { ...rec, reportId: prepared.id };
+            if (!existingIds.has(linkedRec.id)) {
+              existingMedia.push(linkedRec);
+              existingIds.add(linkedRec.id);
+            }
+          }
+          currentDb.mediaObjects = existingMedia;
+        }
+
+        const linkedMediaIds = new Set<string>();
+        const primaryMid = extractMediaIdFromUrl(prepared.photoUrl);
+        if (primaryMid) linkedMediaIds.add(primaryMid);
+        for (const p of prepared.photos || []) {
+          const mid = extractMediaIdFromUrl(p.url);
+          if (mid) linkedMediaIds.add(mid);
+        }
+        if (linkedMediaIds.size > 0) {
+          currentDb.mediaObjects = (currentDb.mediaObjects || []).map((m) =>
+            linkedMediaIds.has(m.id) ? { ...m, reportId: prepared.id } : m
+          );
+        }
+
+        if (idempotencyKey) {
+          currentDb.idempotencyRecords = [
+            ...(currentDb.idempotencyRecords || []),
+            { key: idempotencyKey, reportId: prepared.id, createdAtMs: nowMs },
+          ];
+        }
+        await saveDatabaseUnified(currentDb);
         db = currentDb;
 
-        return { conflict: false as const, prepared, newNotification };
+        return {
+          mode: 'created' as const,
+          prepared,
+          newNotification,
+          rawTrackingToken,
+        };
       });
 
-      if (result.conflict) {
+      if (result.mode === 'invalid_grant') {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+
+      if (result.mode === 'conflict') {
         res.status(409).json({
           error: `Konflik ID laporan #${result.officialId} terdeteksi. Silakan kirim ulang laporan Anda.`,
+        });
+        return;
+      }
+
+      if (result.mode === 'idempotent') {
+        res.status(200).json({
+          report: sanitizePublicReport(result.prepared),
+          notification: result.newNotification,
+          idempotentReplay: true,
         });
         return;
       }
@@ -1218,23 +4752,31 @@ export function createCigapServerApp(): express.Express {
       });
 
       res.status(201).json({
-        report: getValidAdminSession(req) ? result.prepared : publicReport,
+        report: publicReport,
         notification: result.newNotification,
+        trackingToken: result.rawTrackingToken,
       });
     } catch (err) {
+      if (err instanceof InlineMediaStorageError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
       console.error('Create report error:', err);
       res.status(500).json({ error: 'Gagal menyimpan laporan baru ke basis data.' });
     }
   });
 
-  // Update status, estimation, department, officer, and generate timeline + notification (admin-protected)
-  app.patch('/api/reports/:id/status', requireAdminAuth, async (req: Request, res: Response) => {
+  // Update status, estimation, department, field assignment, and notes (role-enforced + audit-logged)
+  app.patch('/api/reports/:id/status', requireStaffAuth('canViewDashboard'), async (req: Request, res: Response) => {
     try {
+      const session = (req as Request & { staffSession: StoredAdminSession }).staffSession;
       const reportId = req.params.id;
       const {
         status,
         adminNote,
+        internalNote,
         assignedDepartment,
+        assignedStaffId,
         officerName,
         resolvedPhotoUrl,
         estimatedCompletionDate,
@@ -1246,7 +4788,9 @@ export function createCigapServerApp(): express.Express {
       } = req.body as {
         status: ReportStatus;
         adminNote?: string;
+        internalNote?: string;
         assignedDepartment?: string;
+        assignedStaffId?: string | null;
         officerName?: string;
         resolvedPhotoUrl?: string;
         estimatedCompletionDate?: string;
@@ -1257,33 +4801,150 @@ export function createCigapServerApp(): express.Express {
         priorityReason?: string;
       };
 
-      const outcome = await withDatabaseWriteLock(() => {
-        const currentDb = loadDatabase();
+      const validStatuses: ReportStatus[] = [
+        'diterima',
+        'diverifikasi',
+        'dalam_peninjauan',
+        'diteruskan_ke_dinas',
+        'tindak_lanjut',
+        'menunggu_tindak_lanjut',
+        'selesai',
+        'ditolak',
+      ];
+      if (!status || !validStatuses.includes(status)) {
+        res.status(400).json({ error: 'Status laporan tidak valid.' });
+        return;
+      }
+
+      // Role-specific transition & capability enforcement
+      if (session.role === 'VERIFIKATOR') {
+        const allowedForVerifikator: ReportStatus[] = ['diverifikasi', 'dalam_peninjauan', 'ditolak'];
+        if (!allowedForVerifikator.includes(status)) {
+          res.status(403).json({
+            error: 'Verifikator hanya diizinkan melakukan verifikasi, peninjauan, atau karantina/penolakan laporan.',
+          });
+          return;
+        }
+        if (assignedStaffId !== undefined || urgency !== undefined) {
+          res.status(403).json({
+            error: 'Verifikator tidak memiliki izin untuk mengubah penugasan petugas lapangan atau prioritas.',
+          });
+          return;
+        }
+      } else if (session.role === 'PETUGAS_LAPANGAN') {
+        const allowedForField: ReportStatus[] = [
+          'tindak_lanjut',
+          'menunggu_tindak_lanjut',
+          'selesai',
+        ];
+        if (!allowedForField.includes(status)) {
+          res.status(403).json({
+            error: 'Petugas lapangan hanya dapat memperbarui progres penanganan (Dalam Penanganan, Menunggu Tindak Lanjut, atau Selesai).',
+          });
+          return;
+        }
+        if (assignedDepartment !== undefined || assignedStaffId !== undefined || urgency !== undefined) {
+          res.status(403).json({
+            error: 'Petugas lapangan tidak memiliki izin untuk mengubah disposisi dinas, penugasan, atau prioritas.',
+          });
+          return;
+        }
+      }
+
+      // Persist any inline resolved photo via private media storage BEFORE acquiring DB lock
+      let prePersistedResolvedPhoto: { url: string; mediaRecord: PgMediaObjectRecord } | null = null;
+      if (typeof resolvedPhotoUrl === 'string' && resolvedPhotoUrl.startsWith('data:image/')) {
+        prePersistedResolvedPhoto = await persistInlineDataUrlUnified(resolvedPhotoUrl, {
+          prefix: `resolved-${reportId}`,
+          kind: 'hasil_penanganan',
+          uploadedBy: session.staffId || 'staff',
+          reportId,
+        });
+      }
+
+      const outcome = await withDatabaseWriteLock(async () => {
+        const currentDb = await loadDatabaseUnified();
         const idx = currentDb.reports.findIndex((r) => r.id === reportId);
         if (idx === -1) {
-          return { notFound: true as const };
+          return { status: 'not_found' as const };
         }
 
         const existing = currentDb.reports[idx];
+
+        // Field officers may ONLY update reports assigned to them
+        if (
+          hasStaffPermission(session.role, 'onlyAssignedReports') &&
+          !isReportAssignedToStaff(existing, session)
+        ) {
+          return { status: 'forbidden_unassigned' as const };
+        }
+
         const now = new Date();
         const nowWib = formatWibNow(now);
         const nowIso = now.toISOString();
 
-        let finalResolvedPhoto = resolvedPhotoUrl || existing.resolvedPhotoUrl;
-        if (finalResolvedPhoto && finalResolvedPhoto.startsWith('data:image/')) {
-          finalResolvedPhoto = saveBase64ImageToDisk(finalResolvedPhoto, `resolved-${reportId}`);
+        let finalResolvedPhoto = prePersistedResolvedPhoto
+          ? prePersistedResolvedPhoto.url
+          : resolvedPhotoUrl || existing.resolvedPhotoUrl;
+        if (prePersistedResolvedPhoto) {
+          const existingMedia = Array.isArray(currentDb.mediaObjects)
+            ? [...currentDb.mediaObjects]
+            : [];
+          if (!existingMedia.some((m) => m.id === prePersistedResolvedPhoto!.mediaRecord.id)) {
+            existingMedia.push({ ...prePersistedResolvedPhoto.mediaRecord, reportId });
+          }
+          currentDb.mediaObjects = existingMedia;
+        } else if (finalResolvedPhoto && finalResolvedPhoto.startsWith('/api/media/')) {
+          const cleanMediaId = extractMediaIdFromUrl(finalResolvedPhoto);
+          if (cleanMediaId) {
+            finalResolvedPhoto = `/api/media/${cleanMediaId}`;
+            currentDb.mediaObjects = (currentDb.mediaObjects || []).map((m) =>
+              m.id === cleanMediaId ? { ...m, reportId } : m
+            );
+          }
         }
 
-        const statusInfo = STATUS_LABELS[status];
-        const noteText =
-          adminNote?.trim() ||
-          (status === 'ditolak' && rejectionReason
-            ? `Laporan ditolak: ${rejectionReason}`
-            : statusInfo?.description || `Status diperbarui menjadi ${statusInfo?.label || status}.`);
+        // Resolve assigned staff if provided by ADMIN_POSKO or SUPER_ADMIN
+        let nextAssignedStaffId = existing.assignedStaffId;
+        let nextAssignedStaffName = existing.assignedStaffName;
+        let nextOfficerName =
+          officerName !== undefined ? officerName.trim() || undefined : existing.officerName;
 
-        const actorLabel = officerName?.trim()
-          ? `${officerName.trim()} (${assignedDepartment || existing.assignedDepartment || 'Posko CiGap'})`
-          : assignedDepartment || existing.assignedDepartment || 'Petugas Posko CiGap';
+        if (assignedStaffId !== undefined && hasStaffPermission(session.role, 'canAssignDept')) {
+          if (!assignedStaffId) {
+            nextAssignedStaffId = undefined;
+            nextAssignedStaffName = undefined;
+          } else {
+            const staffTarget = (currentDb.staffUsers || []).find(
+              (u) => u.id === assignedStaffId && u.isActive
+            );
+            if (!staffTarget) {
+              return { status: 'invalid_assignee' as const };
+            }
+            nextAssignedStaffId = staffTarget.id;
+            nextAssignedStaffName = staffTarget.fullName;
+            if (!nextOfficerName) {
+              nextOfficerName = staffTarget.fullName;
+            }
+          }
+        }
+
+        const nextAssignedDept =
+          hasStaffPermission(session.role, 'canAssignDept') && assignedDepartment
+            ? assignedDepartment
+            : existing.assignedDepartment;
+
+        const statusInfo = STATUS_LABELS[status];
+        const defaultDescription =
+          status === 'diteruskan_ke_dinas'
+            ? `Laporan ditugaskan secara internal kepada ${nextAssignedDept || 'unit pelaksana terkait'}${nextAssignedStaffName ? ` (Petugas: ${nextAssignedStaffName})` : ''}.`
+            : status === 'ditolak' && rejectionReason
+            ? `Laporan tidak dapat diproses: ${rejectionReason}`
+            : statusInfo?.description || `Status diperbarui menjadi ${statusInfo?.label || status}.`;
+
+        const noteText = adminNote?.trim() || defaultDescription;
+
+        const actorLabel = `${session.fullName} (${session.department || nextAssignedDept || 'Posko CiGap'})`;
 
         const newStep: ReportTimelineStep = {
           id: `t-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
@@ -1297,7 +4958,7 @@ export function createCigapServerApp(): express.Express {
         };
 
         const validUrgencies: UrgencyLevel[] = ['rendah', 'sedang', 'tinggi', 'darurat'];
-        const hasPriorityPayload = urgency !== undefined;
+        const hasPriorityPayload = urgency !== undefined && hasStaffPermission(session.role, 'canSetPriority');
         const normalizedNextUrgency: UrgencyLevel | undefined =
           urgency === null || (urgency as unknown as string) === ''
             ? undefined
@@ -1326,7 +4987,12 @@ export function createCigapServerApp(): express.Express {
           Boolean(estimatedCompletionDate) && estimatedCompletionDate !== existing.estimatedCompletionDate;
         const delayTriggered = Boolean(isDelayed) || (estimateChanged && Boolean(existing.estimatedCompletionDate));
 
-        const updated: ReportItem = {
+        const nextInternalNotes =
+          typeof internalNote === 'string' && internalNote.trim()
+            ? `${existing.internalNotes ? `${existing.internalNotes}\n` : ''}[${nowWib} - ${session.fullName}]: ${internalNote.trim()}`
+            : existing.internalNotes;
+
+        const updated: StoredReportItem = {
           ...existing,
           status,
           urgency: hasPriorityPayload ? normalizedNextUrgency : existing.urgency,
@@ -1334,8 +5000,11 @@ export function createCigapServerApp(): express.Express {
           priorityAssignedBy: priorityChanged ? actorLabel : existing.priorityAssignedBy,
           priorityHistory: nextPriorityHistory.length > 0 ? nextPriorityHistory : existing.priorityHistory,
           adminNotes: noteText,
-          assignedDepartment: assignedDepartment || existing.assignedDepartment,
-          officerName: officerName !== undefined ? officerName.trim() || undefined : existing.officerName,
+          internalNotes: nextInternalNotes,
+          assignedDepartment: nextAssignedDept,
+          assignedStaffId: nextAssignedStaffId,
+          assignedStaffName: nextAssignedStaffName,
+          officerName: nextOfficerName,
           resolvedPhotoUrl: finalResolvedPhoto,
           estimatedCompletionDate:
             estimatedCompletionDate !== undefined ? estimatedCompletionDate || undefined : existing.estimatedCompletionDate,
@@ -1347,6 +5016,21 @@ export function createCigapServerApp(): express.Express {
             status === 'ditolak'
               ? rejectionReason?.trim() || noteText
               : existing.rejectionReason,
+          verification: existing.verification
+            ? {
+                ...existing.verification,
+                reviewedByAdmin:
+                  status === 'diverifikasi' || status === 'dalam_peninjauan' || status === 'ditolak'
+                    ? true
+                    : existing.verification.reviewedByAdmin,
+                fraudAction:
+                  status === 'ditolak'
+                    ? 'ditolak_hoaks'
+                    : status === 'diverifikasi' || status === 'dalam_peninjauan'
+                    ? 'lolos'
+                    : existing.verification.fraudAction,
+              }
+            : existing.verification,
           updatedAt: nowWib,
           timeline: [...existing.timeline, newStep],
         };
@@ -1361,7 +5045,6 @@ export function createCigapServerApp(): express.Express {
         );
 
         const createdNotifications: ReportNotification[] = [];
-
         const mainNotif: ReportNotification = {
           id: `notif-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
           reportId: updated.id,
@@ -1392,14 +5075,34 @@ export function createCigapServerApp(): express.Express {
         }
 
         currentDb.notifications = [...createdNotifications, ...currentDb.notifications];
-        saveDatabase(currentDb);
+        appendAuditLog(currentDb, {
+          actorId: session.staffId,
+          actorName: session.fullName,
+          actorRole: session.role,
+          action: 'REPORT_STATUS_UPDATED',
+          targetType: 'report',
+          targetId: updated.id,
+          details: `Memperbarui laporan #${updated.id}: ${existing.status} -> ${updated.status}${updated.assignedStaffName ? ` (Petugas: ${updated.assignedStaffName})` : ''}.`,
+          ip: getClientIp(req),
+        });
+        await saveDatabaseUnified(currentDb);
         db = currentDb;
 
-        return { notFound: false as const, updated, createdNotifications };
+        return { status: 'ok' as const, updated, createdNotifications };
       });
 
-      if (outcome.notFound) {
+      if (outcome.status === 'not_found') {
         res.status(404).json({ error: `Laporan #${reportId} tidak ditemukan.` });
+        return;
+      }
+      if (outcome.status === 'forbidden_unassigned') {
+        res.status(403).json({
+          error: 'Akses ditolak. Anda hanya dapat memperbarui laporan yang ditugaskan kepada Anda.',
+        });
+        return;
+      }
+      if (outcome.status === 'invalid_assignee') {
+        res.status(400).json({ error: 'Petugas yang ditugaskan tidak ditemukan atau tidak aktif.' });
         return;
       }
 
@@ -1410,33 +5113,119 @@ export function createCigapServerApp(): express.Express {
       });
 
       res.json({
-        report: outcome.updated,
+        report: sanitizeStaffReport(outcome.updated),
         notifications: outcome.createdNotifications,
       });
     } catch (err) {
+      if (err instanceof InlineMediaStorageError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
       console.error('Update status error:', err);
       res.status(500).json({ error: 'Gagal memperbarui status laporan.' });
     }
   });
 
-  // Update full report (EditReportModal - admin-protected)
-  app.put('/api/reports/:id', requireAdminAuth, async (req: Request, res: Response) => {
+  // Update full report (EditReportModal - SUPER_ADMIN & ADMIN_POSKO only, preserves server secrets)
+  app.put('/api/reports/:id', requireStaffAuth('canEditReport'), async (req: Request, res: Response) => {
     try {
+      const session = (req as Request & { staffSession: StoredAdminSession }).staffSession;
       const reportId = req.params.id;
-      const outcome = await withDatabaseWriteLock(() => {
-        const currentDb = loadDatabase();
+      const body = req.body as Partial<ReportItem>;
+
+      // Persist any inline data:image/* payloads via private media storage BEFORE acquiring DB lock
+      const hasInlinePhoto =
+        (typeof body.photoUrl === 'string' && body.photoUrl.startsWith('data:image/')) ||
+        (typeof body.resolvedPhotoUrl === 'string' && body.resolvedPhotoUrl.startsWith('data:image/')) ||
+        (Array.isArray(body.photos) &&
+          body.photos.some((p) => typeof p?.url === 'string' && p.url.startsWith('data:image/')));
+
+      const prePersistedEditPhotos = hasInlinePhoto
+        ? await persistInlineReportPhotosUnified(
+            {
+              photoUrl: body.photoUrl,
+              photos: body.photos,
+              resolvedPhotoUrl: body.resolvedPhotoUrl,
+            },
+            {
+              prefixSeed: reportId,
+              uploadedBy: session.staffId || 'staff',
+              reportId,
+            }
+          )
+        : null;
+
+      const outcome = await withDatabaseWriteLock(async () => {
+        const currentDb = await loadDatabaseUnified();
         const idx = currentDb.reports.findIndex((r) => r.id === reportId);
         if (idx === -1) {
           return { notFound: true as const };
         }
 
-        const prepared = persistInlineReportPhotos({
-          ...(req.body as ReportItem),
+        const existing = currentDb.reports[idx];
+        const prepared: StoredReportItem = {
+          ...existing,
+          ...body,
+          photoUrl: prePersistedEditPhotos
+            ? prePersistedEditPhotos.photoUrl || existing.photoUrl
+            : body.photoUrl ?? existing.photoUrl,
+          photos: prePersistedEditPhotos
+            ? prePersistedEditPhotos.photos
+            : body.photos ?? existing.photos,
+          resolvedPhotoUrl: prePersistedEditPhotos
+            ? prePersistedEditPhotos.resolvedPhotoUrl ?? existing.resolvedPhotoUrl
+            : body.resolvedPhotoUrl ?? existing.resolvedPhotoUrl,
           id: reportId,
+          reporterId: existing.reporterId,
+          reporterPhone: existing.reporterPhone,
+          createdAt: existing.createdAt,
+          createdAtIso: existing.createdAtIso,
           updatedAt: formatWibNow(),
-        });
+        };
+        prepared.trackingTokenHash = existing.trackingTokenHash;
+
+        if (prePersistedEditPhotos && prePersistedEditPhotos.createdMediaRecords.length > 0) {
+          const existingMedia = Array.isArray(currentDb.mediaObjects)
+            ? [...currentDb.mediaObjects]
+            : [];
+          const existingIds = new Set(existingMedia.map((m) => m.id));
+          for (const rec of prePersistedEditPhotos.createdMediaRecords) {
+            if (!existingIds.has(rec.id)) {
+              existingMedia.push({ ...rec, reportId });
+              existingIds.add(rec.id);
+            }
+          }
+          currentDb.mediaObjects = existingMedia;
+        }
+
+        // Link any /api/media/med-... URLs referenced on the edited report
+        const editMediaIds = new Set<string>();
+        const editPrimaryMid = extractMediaIdFromUrl(prepared.photoUrl);
+        if (editPrimaryMid) editMediaIds.add(editPrimaryMid);
+        const editResolvedMid = extractMediaIdFromUrl(prepared.resolvedPhotoUrl);
+        if (editResolvedMid) editMediaIds.add(editResolvedMid);
+        for (const p of prepared.photos || []) {
+          const mid = extractMediaIdFromUrl(p.url);
+          if (mid) editMediaIds.add(mid);
+        }
+        if (editMediaIds.size > 0) {
+          currentDb.mediaObjects = (currentDb.mediaObjects || []).map((m) =>
+            editMediaIds.has(m.id) ? { ...m, reportId } : m
+          );
+        }
+
         currentDb.reports[idx] = prepared;
-        saveDatabase(currentDb);
+        appendAuditLog(currentDb, {
+          actorId: session.staffId,
+          actorName: session.fullName,
+          actorRole: session.role,
+          action: 'REPORT_EDITED',
+          targetType: 'report',
+          targetId: reportId,
+          details: `Menyunting data laporan #${reportId}.`,
+          ip: getClientIp(req),
+        });
+        await saveDatabaseUnified(currentDb);
         db = currentDb;
         return { notFound: false as const, prepared };
       });
@@ -1448,26 +5237,42 @@ export function createCigapServerApp(): express.Express {
 
       const publicReport = sanitizePublicReport(outcome.prepared);
       broadcastEvent('report_updated', { report: publicReport, notifications: [] });
-      res.json({ report: outcome.prepared });
+      res.json({ report: sanitizeStaffReport(outcome.prepared) });
     } catch (err) {
+      if (err instanceof InlineMediaStorageError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
       console.error('Update report error:', err);
       res.status(500).json({ error: 'Gagal memperbarui data laporan.' });
     }
   });
 
-  // Delete report (admin-protected)
-  app.delete('/api/reports/:id', requireAdminAuth, async (req: Request, res: Response) => {
+  // Delete report (SUPER_ADMIN only + audit log)
+  app.delete('/api/reports/:id', requireStaffAuth('canDeleteReport'), async (req: Request, res: Response) => {
     try {
+      const session = (req as Request & { staffSession: StoredAdminSession }).staffSession;
       const reportId = req.params.id;
-      const found = await withDatabaseWriteLock(() => {
-        const currentDb = loadDatabase();
+      const found = await withDatabaseWriteLock(async () => {
+        const currentDb = await loadDatabaseUnified();
         const beforeLen = currentDb.reports.length;
         currentDb.reports = currentDb.reports.filter((r) => r.id !== reportId);
         if (currentDb.reports.length === beforeLen) {
           return false;
         }
         currentDb.notifications = currentDb.notifications.filter((n) => n.reportId !== reportId);
-        saveDatabase(currentDb);
+        currentDb.supports = (currentDb.supports || []).filter((s) => s.reportId !== reportId);
+        appendAuditLog(currentDb, {
+          actorId: session.staffId,
+          actorName: session.fullName,
+          actorRole: session.role,
+          action: 'REPORT_DELETED',
+          targetType: 'report',
+          targetId: reportId,
+          details: `Menghapus laporan #${reportId}.`,
+          ip: getClientIp(req),
+        });
+        await saveDatabaseUnified(currentDb, { deletedReportId: reportId });
         db = currentDb;
         return true;
       });
@@ -1485,35 +5290,122 @@ export function createCigapServerApp(): express.Express {
     }
   });
 
-  // Upvote report
+  // Upvote / Support report (one-time per anonymous HttpOnly supporter identity per report)
   app.post('/api/reports/:id/upvote', async (req: Request, res: Response) => {
     try {
-      const reportId = req.params.id;
-      const updated = await withDatabaseWriteLock(() => {
-        const currentDb = loadDatabase();
-        const idx = currentDb.reports.findIndex((r) => r.id === reportId);
-        if (idx === -1) return null;
+      if (!isAllowedOrigin(req)) {
+        res.status(403).json({ error: 'Origin permintaan dukungan tidak diizinkan.' });
+        return;
+      }
 
-        currentDb.reports[idx] = {
+      const reportId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+      if (!reportId || reportId.length > 64) {
+        res.status(400).json({ error: 'ID laporan tidak valid.' });
+        return;
+      }
+
+      const supporterHash = getOrCreateSupporterHash(req, res);
+
+      // Rate limiting per client IP + supporter identity (IP is NOT used as supporter identity)
+      const rateKey = `${getClientIp(req)}:${supporterHash.slice(0, 16)}`;
+      const now = Date.now();
+      const existingRate = upvoteRateLimits.get(rateKey);
+      if (existingRate && now - existingRate.windowStartMs <= UPVOTE_RATE_LIMIT_WINDOW_MS) {
+        if (existingRate.count >= UPVOTE_RATE_LIMIT_MAX) {
+          const retryAfterSeconds = Math.max(
+            1,
+            Math.ceil((UPVOTE_RATE_LIMIT_WINDOW_MS - (now - existingRate.windowStartMs)) / 1000)
+          );
+          res.setHeader('Retry-After', String(retryAfterSeconds));
+          res.status(429).json({
+            error: 'Terlalu banyak permintaan dukungan dalam waktu singkat. Coba lagi sebentar lagi.',
+            retryAfterSeconds,
+          });
+          return;
+        }
+        existingRate.count += 1;
+        upvoteRateLimits.set(rateKey, existingRate);
+      } else {
+        upvoteRateLimits.set(rateKey, { count: 1, windowStartMs: now });
+      }
+
+      const outcome = await withDatabaseWriteLock(async () => {
+        const currentDb = await loadDatabaseUnified();
+        const idx = currentDb.reports.findIndex((r) => r.id === reportId);
+        if (idx === -1) {
+          return { notFound: true as const };
+        }
+
+        const supports = Array.isArray(currentDb.supports) ? currentDb.supports : [];
+        const alreadySupported = supports.some(
+          (s) => s.reportId === reportId && s.supporterHash === supporterHash
+        );
+
+        if (alreadySupported) {
+          return {
+            notFound: false as const,
+            alreadySupported: true as const,
+            report: currentDb.reports[idx],
+          };
+        }
+
+        const updatedReport: ReportItem = {
           ...currentDb.reports[idx],
           upvotes: (currentDb.reports[idx].upvotes || 0) + 1,
         };
-        saveDatabase(currentDb);
+        currentDb.reports[idx] = updatedReport;
+        currentDb.supports = [
+          ...supports,
+          {
+            reportId,
+            supporterHash,
+            createdAt: new Date().toISOString(),
+          },
+        ];
+
+        await saveDatabaseUnified(currentDb);
         db = currentDb;
-        return currentDb.reports[idx];
+        return {
+          notFound: false as const,
+          alreadySupported: false as const,
+          report: updatedReport,
+        };
       });
 
-      if (!updated) {
+      if (outcome.notFound) {
         res.status(404).json({ error: 'Laporan tidak ditemukan.' });
         return;
       }
 
-      const publicReport = sanitizePublicReport(updated);
-      broadcastEvent('report_updated', { report: publicReport, notifications: [] });
-      res.json({ report: getValidAdminSession(req) ? updated : publicReport });
+      const baseReport = sanitizePublicReport(outcome.report);
+      const responseReport: ReportItem = {
+        ...baseReport,
+        hasSupported: true,
+      };
+
+      if (outcome.alreadySupported) {
+        res.status(200).json({
+          report: responseReport,
+          upvotes: outcome.report.upvotes,
+          alreadySupported: true,
+          message: 'Anda sudah memberikan dukungan pada laporan ini.',
+        });
+        return;
+      }
+
+      // Broadcast updated public count without exposing supporter status or creating fake status-change notifications
+      const publicReport = sanitizePublicReport(outcome.report);
+      broadcastEvent('report_updated', { report: publicReport });
+
+      res.status(201).json({
+        report: responseReport,
+        upvotes: outcome.report.upvotes,
+        alreadySupported: false,
+        message: `Laporan ${reportId} berhasil mendapatkan dukungan dari Anda.`,
+      });
     } catch (err) {
       console.error('Upvote report error:', err);
-      res.status(500).json({ error: 'Gagal memberikan dukungan.' });
+      res.status(500).json({ error: 'Dukungan belum berhasil diberikan. Silakan coba kembali.' });
     }
   });
 
@@ -1522,8 +5414,8 @@ export function createCigapServerApp(): express.Express {
     try {
       const reportId = req.params.id;
       const feedback = req.body as UserFeedback;
-      const updated = await withDatabaseWriteLock(() => {
-        const currentDb = loadDatabase();
+      const updated = await withDatabaseWriteLock(async () => {
+        const currentDb = await loadDatabaseUnified();
         const idx = currentDb.reports.findIndex((r) => r.id === reportId);
         if (idx === -1) return null;
 
@@ -1531,7 +5423,7 @@ export function createCigapServerApp(): express.Express {
           ...currentDb.reports[idx],
           feedback,
         };
-        saveDatabase(currentDb);
+        await saveDatabaseUnified(currentDb);
         db = currentDb;
         return currentDb.reports[idx];
       });
@@ -1542,20 +5434,46 @@ export function createCigapServerApp(): express.Express {
       }
 
       const publicReport = sanitizePublicReport(updated);
-      broadcastEvent('report_updated', { report: publicReport, notifications: [] });
-      res.json({ report: getValidAdminSession(req) ? updated : publicReport });
+      broadcastEvent('report_updated', { report: publicReport });
+      res.json({ report: publicReport });
     } catch (err) {
       console.error('Feedback error:', err);
       res.status(500).json({ error: 'Gagal mengirim ulasan.' });
     }
   });
 
-  // Reset reports to initial seed data (admin-protected; preserves monotonic sequence history)
-  app.post('/api/reports/reset', requireAdminAuth, async (_req: Request, res: Response) => {
+  // Reset reports to initial seed data — STRICTLY BLOCKED in Production/Vercel and disabled by default
+  app.post('/api/reports/reset', requireStaffAuth('canResetData'), async (req: Request, res: Response) => {
+    const session = (req as Request & { staffSession: StoredAdminSession }).staffSession;
+    const isProductionEnv = IS_VERCEL || process.env.NODE_ENV === 'production';
+    const allowResetFlag = process.env.CIGAP_ALLOW_SAMPLE_RESET === 'true';
+
+    if (isProductionEnv || !allowResetFlag) {
+      await withDatabaseWriteLock(async () => {
+        const currentDb = await loadDatabaseUnified();
+        appendAuditLog(currentDb, {
+          actorId: session.staffId,
+          actorName: session.fullName,
+          actorRole: session.role,
+          action: 'SYSTEM_DATA_RESET_BLOCKED',
+          targetType: 'system',
+          details: 'Permintaan reset data sampel ditolak karena dinonaktifkan untuk melindungi data pengaduan operasional.',
+          ip: getClientIp(req),
+        });
+        await saveDatabaseUnified(currentDb);
+        db = currentDb;
+      });
+      res.status(403).json({
+        error:
+          'Reset sampel dinonaktifkan pada server untuk melindungi data pengaduan masyarakat. Operasi ini tidak diizinkan pada lingkungan operasional/Production.',
+      });
+      return;
+    }
+
     try {
-      const nextDb = await withDatabaseWriteLock(() => {
-        const currentDb = loadDatabase();
-        const seededReports = INITIAL_REPORTS.map(normalizeReport);
+      const nextDb = await withDatabaseWriteLock(async () => {
+        const currentDb = await loadDatabaseUnified();
+        const seededReports: StoredReportItem[] = INITIAL_REPORTS.map((r) => normalizeReport(r));
         const preservedSeq = computeMaxSequenceByYear(
           seededReports,
           currentDb.lastSequenceByYear
@@ -1563,10 +5481,29 @@ export function createCigapServerApp(): express.Express {
         const resetDb: CigapDatabase = {
           reports: seededReports,
           notifications: INITIAL_NOTIFICATIONS,
+          supports: [],
+          reporters: [],
+          staffUsers: currentDb.staffUsers || [],
+          auditLogs: currentDb.auditLogs || [],
+          systemSettings: currentDb.systemSettings || { ...DEFAULT_SYSTEM_SETTINGS },
+          idempotencyRecords: [],
+          mediaObjects: currentDb.mediaObjects || [],
+          webhookEventKeys: currentDb.webhookEventKeys || [],
           lastSequenceByYear: preservedSeq,
+          lastReporterSeqByYear: currentDb.lastReporterSeqByYear || {},
           updatedAt: new Date().toISOString(),
         };
-        saveDatabase(resetDb);
+        migrateRelationalReporters(resetDb);
+        appendAuditLog(resetDb, {
+          actorId: session.staffId,
+          actorName: session.fullName,
+          actorRole: session.role,
+          action: 'SYSTEM_DATA_RESET',
+          targetType: 'system',
+          details: 'Mereset daftar pengaduan ke 7 laporan awal (CPT-2026-001 s.d. CPT-2026-007).',
+          ip: getClientIp(req),
+        });
+        await saveDatabaseUnified(resetDb);
         db = resetDb;
         return resetDb;
       });
@@ -1577,7 +5514,7 @@ export function createCigapServerApp(): express.Express {
         notifications: nextDb.notifications,
       });
       res.json({
-        reports: nextDb.reports,
+        reports: nextDb.reports.map(sanitizeStaffReport),
         notifications: nextDb.notifications,
       });
     } catch (err) {
@@ -1587,20 +5524,20 @@ export function createCigapServerApp(): express.Express {
   });
 
   // Notifications endpoints
-  app.get('/api/notifications', (_req: Request, res: Response) => {
-    db = loadDatabase();
+  app.get('/api/notifications', async (_req: Request, res: Response) => {
+    db = await loadDatabaseUnified();
     res.json({ notifications: db.notifications });
   });
 
   app.patch('/api/notifications/:id/read', requireAdminAuth, async (req: Request, res: Response) => {
     try {
       const notifId = req.params.id;
-      const notifications = await withDatabaseWriteLock(() => {
-        const currentDb = loadDatabase();
+      const notifications = await withDatabaseWriteLock(async () => {
+        const currentDb = await loadDatabaseUnified();
         currentDb.notifications = currentDb.notifications.map((n) =>
           n.id === notifId ? { ...n, isRead: true } : n
         );
-        saveDatabase(currentDb);
+        await saveDatabaseUnified(currentDb);
         db = currentDb;
         return currentDb.notifications;
       });
@@ -1613,10 +5550,10 @@ export function createCigapServerApp(): express.Express {
 
   app.patch('/api/notifications/read-all', requireAdminAuth, async (_req: Request, res: Response) => {
     try {
-      const notifications = await withDatabaseWriteLock(() => {
-        const currentDb = loadDatabase();
+      const notifications = await withDatabaseWriteLock(async () => {
+        const currentDb = await loadDatabaseUnified();
         currentDb.notifications = currentDb.notifications.map((n) => ({ ...n, isRead: true }));
-        saveDatabase(currentDb);
+        await saveDatabaseUnified(currentDb);
         db = currentDb;
         return currentDb.notifications;
       });

@@ -1,0 +1,937 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import {
+  checkPostgresHealthAndSchema,
+  getConfiguredStorageDriver,
+  isPostgresDriverEnabled,
+  REQUIRED_POSTGRES_TABLES,
+  type PostgresHealthReport,
+} from './postgresRepo.ts';
+import {
+  getMediaStorageStatus,
+  probeMediaStorageConnectivity,
+  type MediaStorageStatus,
+} from './mediaStorage.ts';
+import {
+  getWhatsAppOtpRuntimeStatus,
+  isProductionRuntime,
+  verifyMetaCredentialsAndTemplateLive,
+  verifyMetaWebhookSignature,
+  type MetaLiveVerificationResult,
+} from './whatsappOtp.ts';
+import { INITIAL_REPORTS } from '../src/data/mockReports.ts';
+
+export type PreflightItemStatus = 'READY' | 'NOT CONFIGURED' | 'INVALID' | 'NEEDS REVIEW';
+
+export interface PreflightCheckItem {
+  id:
+    | 'postgresql_connection'
+    | 'database_schema'
+    | 'migration_status'
+    | 'legacy_data_integrity'
+    | 'photo_storage'
+    | 'whatsapp_provider'
+    | 'system_user_token'
+    | 'phone_number_id'
+    | 'authentication_template'
+    | 'otp_hash_secret'
+    | 'phone_encryption_key'
+    | 'webhook_verification'
+    | 'rate_limit_storage';
+  order: number;
+  label: string;
+  category: 'database' | 'media' | 'whatsapp' | 'security';
+  status: PreflightItemStatus;
+  summary: string;
+  actionHint?: string;
+  meta?: Record<string, string | number | boolean | null>;
+}
+
+export interface ProductionPreflightReport {
+  checkedAt: string;
+  environment: 'production' | 'development';
+  isVercel: boolean;
+  overall: {
+    databaseReady: boolean;
+    mediaReady: boolean;
+    whatsappOtpProductionReady: boolean;
+    canCutoverProduction: boolean;
+    readyCount: number;
+    totalCount: number;
+    countsByStatus: Record<PreflightItemStatus, number>;
+  };
+  items: PreflightCheckItem[];
+  requiredEnvChecklist: Array<{
+    name: string;
+    group: 'database' | 'media' | 'whatsapp' | 'security';
+    configured: boolean;
+    requiredForProduction: boolean;
+    purpose: string;
+  }>;
+}
+
+function inspectLegacyJsonIntegrity(dataDir: string, rootDir: string): {
+  status: PreflightItemStatus;
+  summary: string;
+  actionHint?: string;
+  meta: Record<string, string | number | boolean | null>;
+} {
+  const dbPath = path.join(dataDir, 'cigap-db.json');
+  const uploadsDir = path.join(dataDir, 'uploads');
+  const staticImagesDir = path.join(rootDir, 'public', 'assets', 'images');
+
+  if (!fs.existsSync(dbPath)) {
+    return {
+      status: 'NEEDS REVIEW',
+      summary: 'File sumber lama data/cigap-db.json tidak ditemukan di direktori kerja saat ini.',
+      actionHint: 'Pastikan arsip backup JSON lama tetap tersimpan aman sebelum cutover.',
+      meta: { fileExists: false },
+    };
+  }
+
+  try {
+    const rawBuf = fs.readFileSync(dbPath);
+    const sha256Short = crypto.createHash('sha256').update(rawBuf).digest('hex').slice(0, 16);
+    const parsed = JSON.parse(rawBuf.toString('utf-8')) as {
+      reports?: Array<{ id: string; photos?: Array<{ url?: string }> }>;
+      reporters?: Array<{ id_pelapor: string }>;
+      auditLogs?: unknown[];
+    };
+    const reports = Array.isArray(parsed.reports) ? parsed.reports : [];
+    const reporters = Array.isArray(parsed.reporters) ? parsed.reporters : [];
+    const expectedIds = [
+      'CPT-2026-001',
+      'CPT-2026-002',
+      'CPT-2026-003',
+      'CPT-2026-004',
+      'CPT-2026-005',
+      'CPT-2026-006',
+      'CPT-2026-007',
+    ];
+    const idSet = new Set(reports.map((r) => r.id));
+    const presentLegacyCount = expectedIds.filter((id) => idSet.has(id)).length;
+    const hasPlp001 = reporters.some((r) => r.id_pelapor === 'PLP-2026-001');
+
+    let missingStaticAssets = 0;
+    for (const r of reports) {
+      for (const p of r.photos || []) {
+        if (p?.url?.startsWith('/assets/images/')) {
+          const filePath = path.join(staticImagesDir, path.basename(p.url));
+          if (!fs.existsSync(filePath)) missingStaticAssets += 1;
+        }
+      }
+    }
+
+    const localUploadCount = fs.existsSync(uploadsDir)
+      ? fs.readdirSync(uploadsDir, { withFileTypes: true }).filter((e) => e.isFile()).length
+      : 0;
+
+    if (presentLegacyCount === 7 && hasPlp001 && missingStaticAssets === 0) {
+      return {
+        status: 'READY',
+        summary: `Sumber data lama utuh: ${reports.length} laporan (7/7 CPT-2026-001..007), ${reporters.length} pelapor (PLP-2026-001 ada), ${localUploadCount} unggahan lokal, 0 foto statis hilang.`,
+        meta: {
+          reportsCount: reports.length,
+          reportersCount: reporters.length,
+          legacySevenComplete: true,
+          hasPlp001,
+          localUploadCount,
+          sha256Prefix: sha256Short,
+        },
+      };
+    }
+
+    return {
+      status: 'NEEDS REVIEW',
+      summary: `Integritas data lama perlu diperiksa: ${presentLegacyCount}/7 laporan awal, PLP-2026-001=${hasPlp001 ? 'ada' : 'tidak ada'}, foto statis hilang=${missingStaticAssets}.`,
+      actionHint: 'Jalankan backup & verifikasi data/cigap-db.json sebelum migrasi.',
+      meta: {
+        reportsCount: reports.length,
+        reportersCount: reporters.length,
+        legacySevenComplete: presentLegacyCount === 7,
+        hasPlp001,
+        missingStaticAssets,
+      },
+    };
+  } catch {
+    return {
+      status: 'INVALID',
+      summary: 'File data/cigap-db.json gagal dibaca atau format JSON rusak.',
+      actionHint: 'Pulihkan data/cigap-db.json dari arsip backup sebelum menjalankan migrasi.',
+      meta: { fileExists: true, parseError: true },
+    };
+  }
+}
+
+function countMissingStaticSeedAssets(rootDir: string): number {
+  const staticImagesDir = path.join(rootDir, 'public', 'assets', 'images');
+  const expectedStaticUrls = new Set<string>();
+  for (const r of INITIAL_REPORTS) {
+    if (r.photoUrl?.startsWith('/assets/images/')) {
+      expectedStaticUrls.add(r.photoUrl);
+    }
+    if (r.resolvedPhotoUrl?.startsWith('/assets/images/')) {
+      expectedStaticUrls.add(r.resolvedPhotoUrl);
+    }
+    for (const p of r.photos || []) {
+      if (p?.url?.startsWith('/assets/images/')) {
+        expectedStaticUrls.add(p.url);
+      }
+    }
+  }
+  let missing = 0;
+  for (const url of expectedStaticUrls) {
+    const filePath = path.join(staticImagesDir, path.basename(url));
+    if (!fs.existsSync(filePath)) missing += 1;
+  }
+  return missing;
+}
+
+export function inspectLegacyPostgresIntegrity(
+  pgHealth: PostgresHealthReport,
+  rootDir: string
+): {
+  status: PreflightItemStatus;
+  summary: string;
+  actionHint?: string;
+  meta: Record<string, string | number | boolean | null>;
+} {
+  if (!pgHealth.connected) {
+    return {
+      status: 'INVALID',
+      summary: 'Integritas data historis di PostgreSQL tidak dapat diperiksa karena koneksi database gagal.',
+      actionHint: 'Periksa DATABASE_URL dan status koneksi PostgreSQL sebelum memeriksa data historis.',
+      meta: {
+        source: 'postgresql',
+        connected: false,
+        legacySevenComplete: false,
+        hasPlp001: false,
+      },
+    };
+  }
+
+  if (!pgHealth.schemaValid) {
+    const presentTablesCount = Math.max(
+      0,
+      REQUIRED_POSTGRES_TABLES.length - pgHealth.missingTables.length
+    );
+    return {
+      status: 'NEEDS REVIEW',
+      summary: `Skema PostgreSQL belum lengkap (${presentTablesCount}/${REQUIRED_POSTGRES_TABLES.length} tabel), sehingga baseline CPT-2026-001..007 belum dapat diverifikasi.`,
+      actionHint: 'Jalankan migrasi skema & data (npm run migrate:staging) menggunakan DATABASE_URL_UNPOOLED.',
+      meta: {
+        source: 'postgresql',
+        connected: true,
+        schemaValid: false,
+        legacySevenComplete: false,
+        hasPlp001: false,
+      },
+    };
+  }
+
+  const hasCpt001To007 = Boolean(pgHealth.legacyBaselinePresent?.hasCpt001To007);
+  const hasPlp001 = Boolean(pgHealth.legacyBaselinePresent?.hasPlp001);
+  const missingStaticAssets = countMissingStaticSeedAssets(rootDir);
+  const reportsCount = pgHealth.counts?.reports ?? 0;
+  const reportersCount = pgHealth.counts?.reporters ?? 0;
+
+  if (hasCpt001To007 && hasPlp001 && missingStaticAssets === 0) {
+    return {
+      status: 'READY',
+      summary: `Baseline data historis PostgreSQL utuh: ${reportsCount} laporan (7/7 CPT-2026-001..007), ${reportersCount} pelapor (PLP-2026-001 ada), 0 foto statis hilang.`,
+      meta: {
+        source: 'postgresql',
+        reportsCount,
+        reportersCount,
+        legacySevenComplete: true,
+        hasPlp001: true,
+        missingStaticAssets: 0,
+      },
+    };
+  }
+
+  return {
+    status: 'NEEDS REVIEW',
+    summary: `Baseline data historis PostgreSQL belum lengkap: CPT-2026-001..007=${hasCpt001To007 ? 'lengkap (7/7)' : 'TIDAK LENGKAP'}, PLP-2026-001=${hasPlp001 ? 'ada' : 'tidak ada'}, foto statis hilang=${missingStaticAssets}.`,
+    actionHint:
+      'Jalankan skrip migrasi idempoten (scripts/migrate-json-to-postgres.ts) agar 7 laporan awal CPT-2026-001..007 dan PLP-2026-001 terimpor utuh ke PostgreSQL.',
+    meta: {
+      source: 'postgresql',
+      reportsCount,
+      reportersCount,
+      legacySevenComplete: hasCpt001To007,
+      hasPlp001,
+      missingStaticAssets,
+    },
+  };
+}
+
+/**
+ * Runs the full 13-point CiGap Production Preflight Check.
+ * NEVER exposes secret values, connection strings, passwords, or tokens.
+ */
+export async function runProductionPreflightCheck(options: {
+  forceRefreshMeta?: boolean;
+  dataDir?: string;
+  rootDir?: string;
+  fetchImpl?: typeof fetch;
+} = {}): Promise<ProductionPreflightReport> {
+  const checkedAt = new Date().toISOString();
+  const isProd = isProductionRuntime();
+  const isVercel = Boolean(process.env.VERCEL);
+  const rootDir = options.rootDir || process.cwd();
+  const dataDir =
+    options.dataDir ||
+    process.env.CIGAP_DATA_DIR?.trim() ||
+    (isVercel ? path.join('/tmp', 'cigap-data') : path.join(rootDir, 'data'));
+
+  // Run independent live checks concurrently
+  const [pgHealth, mediaProbe, metaLive]: [
+    PostgresHealthReport,
+    { ok: boolean; detail: string },
+    MetaLiveVerificationResult
+  ] = await Promise.all([
+    checkPostgresHealthAndSchema(),
+    probeMediaStorageConnectivity(),
+    verifyMetaCredentialsAndTemplateLive({
+      forceRefresh: options.forceRefreshMeta,
+      fetchImpl: options.fetchImpl,
+    }),
+  ]);
+
+  const mediaStatus: MediaStorageStatus = getMediaStorageStatus();
+  const otpRuntime = getWhatsAppOtpRuntimeStatus();
+  const storageDriver = getConfiguredStorageDriver();
+  const legacyCheck = isPostgresDriverEnabled()
+    ? inspectLegacyPostgresIntegrity(pgHealth, rootDir)
+    : inspectLegacyJsonIntegrity(dataDir, rootDir);
+  const pgActive = isPostgresDriverEnabled() && pgHealth.connected && pgHealth.schemaValid;
+
+  const items: PreflightCheckItem[] = [];
+
+  // 1. PostgreSQL Connection
+  {
+    let status: PreflightItemStatus = 'NOT CONFIGURED';
+    let summary =
+      'DATABASE_URL belum dikonfigurasi dan CIGAP_STORAGE_DRIVER masih "json".';
+    let actionHint: string | undefined =
+      'Siapkan PostgreSQL Neon/Supabase, pasang DATABASE_URL (pooled), DATABASE_URL_UNPOOLED (migrasi), dan CIGAP_STORAGE_DRIVER=postgres di Vercel Environment Variables.';
+
+    if (pgHealth.configured) {
+      if (!pgHealth.connected) {
+        status = 'INVALID';
+        summary = `Koneksi ke PostgreSQL gagal: ${pgHealth.errorMessage || 'periksa DATABASE_URL dan SSL.'}`;
+      } else if (!pgHealth.driverActive) {
+        status = 'NEEDS REVIEW';
+        summary = `PostgreSQL terhubung (${pgHealth.serverVersion}, ${pgHealth.latencyMs}ms), tetapi CIGAP_STORAGE_DRIVER masih "${storageDriver}" (belum "postgres").`;
+        actionHint = 'Aktifkan CIGAP_STORAGE_DRIVER=postgres setelah migrasi Staging terverifikasi.';
+      } else if (!pgHealth.unpooledUrlConfigured) {
+        status = 'NEEDS REVIEW';
+        summary = `PostgreSQL pooled terhubung (${pgHealth.serverVersion}, ${pgHealth.latencyMs}ms), tetapi DATABASE_URL_UNPOOLED belum diset untuk migrasi DDL.`;
+        actionHint = 'Tambahkan DATABASE_URL_UNPOOLED (direct connection) untuk menjalankan skrip migrasi.';
+      } else {
+        status = 'READY';
+        summary = `PostgreSQL pooled & unpooled aktif (${pgHealth.serverVersion}, latensi ${pgHealth.latencyMs}ms, driver=postgres).`;
+        actionHint = undefined;
+      }
+    }
+
+    items.push({
+      id: 'postgresql_connection',
+      order: 1,
+      label: 'PostgreSQL Connection',
+      category: 'database',
+      status,
+      summary,
+      actionHint,
+      meta: {
+        driver: storageDriver,
+        pooledConfigured: pgHealth.pooledUrlConfigured,
+        unpooledConfigured: pgHealth.unpooledUrlConfigured,
+        connected: pgHealth.connected,
+        latencyMs: pgHealth.latencyMs,
+      },
+    });
+  }
+
+  // 2. Database Schema
+  {
+    let status: PreflightItemStatus = 'NOT CONFIGURED';
+    let summary = 'Skema PostgreSQL belum dapat diperiksa karena DATABASE_URL belum aktif.';
+    let actionHint: string | undefined =
+      'Jalankan db/migrations/001_cigap_schema.sql melalui scripts/migrate-json-to-postgres.ts --apply --target=staging.';
+
+    if (pgHealth.configured && !pgHealth.connected) {
+      status = 'INVALID';
+      summary = 'Gagal memeriksa tabel PostgreSQL karena koneksi database gagal.';
+    } else if (pgHealth.connected) {
+      if (pgHealth.schemaValid) {
+        status = 'READY';
+        summary = `Seluruh 17 tabel skema CiGap tersedia (${pgHealth.appliedMigrations.join(', ') || '001_cigap_schema'}).`;
+        actionHint = undefined;
+      } else {
+        status = 'NEEDS REVIEW';
+        summary = `${pgHealth.missingTables.length} tabel wajib belum ditemukan di PostgreSQL: ${pgHealth.missingTables.slice(0, 5).join(', ')}${pgHealth.missingTables.length > 5 ? ', ...' : ''}.`;
+      }
+    }
+
+    items.push({
+      id: 'database_schema',
+      order: 2,
+      label: 'Database Schema',
+      category: 'database',
+      status,
+      summary,
+      actionHint,
+      meta: {
+        schemaValid: pgHealth.schemaValid,
+        missingTablesCount: pgHealth.missingTables.length,
+      },
+    });
+  }
+
+  // 3. Migration Status
+  {
+    let status: PreflightItemStatus = 'NOT CONFIGURED';
+    let summary =
+      'Data operasional masih berada di penyimpanan JSON lokal; migrasi ke PostgreSQL belum dijalankan.';
+    let actionHint: string | undefined =
+      'Jalankan backup (npm run backup:legacy), dry-run (npm run migrate:dry-run), lalu migrasi Staging (npm run migrate:staging).';
+
+    if (pgHealth.connected && pgHealth.schemaValid && pgHealth.counts) {
+      if (
+        pgHealth.legacyBaselinePresent?.hasCpt001To007 &&
+        pgHealth.legacyBaselinePresent?.hasPlp001
+      ) {
+        status = pgHealth.driverActive ? 'READY' : 'NEEDS REVIEW';
+        summary = pgHealth.driverActive
+          ? `Migrasi terverifikasi: ${pgHealth.counts.reports} laporan (termasuk CPT-2026-001..007), ${pgHealth.counts.reporters} pelapor (termasuk PLP-2026-001), ${pgHealth.counts.photos} foto, ${pgHealth.counts.auditLogs} audit log.`
+          : `Data historis sudah ada di PostgreSQL (${pgHealth.counts.reports} laporan), namun runtime masih memakai driver "${storageDriver}".`;
+        actionHint = pgHealth.driverActive
+          ? undefined
+          : 'Ubah CIGAP_STORAGE_DRIVER=postgres setelah seluruh pemeriksaan Staging lulus.';
+      } else if (pgHealth.counts.reports === 0) {
+        status = 'NOT CONFIGURED';
+        summary =
+          'Skema PostgreSQL sudah siap tetapi tabel laporan masih kosong (belum diimpor dari backup JSON).';
+      } else {
+        status = 'NEEDS REVIEW';
+        summary = `PostgreSQL berisi ${pgHealth.counts.reports} laporan, namun kelengkapan 7 laporan awal (${pgHealth.legacyBaselinePresent?.foundLegacyReportIds.length || 0}/7) atau PLP-2026-001 perlu diverifikasi.`;
+      }
+    } else if (pgHealth.configured && !pgHealth.connected) {
+      status = 'INVALID';
+      summary = 'Status migrasi tidak dapat diverifikasi karena koneksi PostgreSQL gagal.';
+    }
+
+    items.push({
+      id: 'migration_status',
+      order: 3,
+      label: 'Migration Status',
+      category: 'database',
+      status,
+      summary,
+      actionHint,
+      meta: {
+        pgReports: pgHealth.counts?.reports ?? null,
+        pgReporters: pgHealth.counts?.reporters ?? null,
+        legacyCompleteInPg: pgHealth.legacyBaselinePresent?.hasCpt001To007 ?? false,
+      },
+    });
+  }
+
+  // 4. Legacy Data Integrity
+  items.push({
+    id: 'legacy_data_integrity',
+    order: 4,
+    label: 'Legacy Data Integrity',
+    category: 'database',
+    status: legacyCheck.status,
+    summary: legacyCheck.summary,
+    actionHint: legacyCheck.actionHint,
+    meta: legacyCheck.meta,
+  });
+
+  // 5. Photo Storage
+  {
+    let status: PreflightItemStatus = 'NOT CONFIGURED';
+    let summary = mediaStatus.statusMessage;
+    let actionHint: string | undefined =
+      'Konfigurasikan CIGAP_MEDIA_DRIVER=vercel_blob + BLOB_READ_WRITE_TOKEN (private store) atau S3 Private Bucket di Vercel Environment Variables.';
+
+    if (mediaStatus.driver === 'vercel_blob' || mediaStatus.driver === 's3') {
+      if (!mediaStatus.readyForProduction) {
+        status = 'NOT CONFIGURED';
+      } else if (mediaProbe.ok) {
+        status = 'READY';
+        summary = `${mediaProbe.detail} Akses foto privat dilayani melalui proxy backend /api/media/:id.`;
+        actionHint = undefined;
+      } else {
+        status = 'INVALID';
+        summary = mediaProbe.detail;
+      }
+    } else {
+      status = 'NOT CONFIGURED';
+    }
+
+    items.push({
+      id: 'photo_storage',
+      order: 5,
+      label: 'Photo Storage',
+      category: 'media',
+      status,
+      summary,
+      actionHint,
+      meta: {
+        driver: mediaStatus.driver,
+        isPrivateByDefault: mediaStatus.isPrivateByDefault,
+        isPersistentOnVercel: mediaStatus.isPersistentOnVercel,
+      },
+    });
+  }
+
+  // 6. WhatsApp Provider
+  {
+    const configuredProvider = (process.env.WHATSAPP_PROVIDER || 'meta_cloud_api')
+      .trim()
+      .toLowerCase();
+    let status: PreflightItemStatus = 'NOT CONFIGURED';
+    let summary = '';
+    let actionHint: string | undefined;
+
+    if (configuredProvider !== 'meta_cloud_api') {
+      status = isProd ? 'INVALID' : 'NEEDS REVIEW';
+      summary = `WHATSAPP_PROVIDER="${configuredProvider}". Production mewajibkan WHATSAPP_PROVIDER=meta_cloud_api.`;
+      actionHint = 'Set WHATSAPP_PROVIDER=meta_cloud_api untuk lingkungan Staging/Production.';
+    } else if (!pgActive) {
+      status = 'NEEDS REVIEW';
+      summary = `Provider diset ke meta_cloud_api (mode runtime saat ini: ${otpRuntime.mode}), namun WhatsApp OTP Production tetap NONAKTIF sampai PostgreSQL persisten aktif.`;
+      actionHint =
+        'Aktifkan PostgreSQL persisten terlebih dahulu sebelum menyalakan pengiriman OTP nyata.';
+    } else if (
+      metaLive.tokenStatus === 'READY' &&
+      metaLive.phoneNumberStatus === 'READY' &&
+      metaLive.liveApprovedAuthenticationTemplate
+    ) {
+      status = 'READY';
+      summary = `WhatsAppCloudApiProvider siap (Graph API ${metaLive.graphApiVersion}) dan terhubung dengan PostgreSQL persisten.`;
+    } else if (
+      metaLive.tokenStatus === 'INVALID' ||
+      metaLive.phoneNumberStatus === 'INVALID' ||
+      metaLive.templateStatus === 'INVALID'
+    ) {
+      status = 'INVALID';
+      summary =
+        'WhatsAppCloudApiProvider dikonfigurasi tetapi kredensial/template Meta ditolak atau tidak valid. OTP nyata tetap nonaktif.';
+      actionHint = 'Perbaiki System User Token, Phone Number ID, atau Template Authentication di Meta.';
+    } else {
+      status = 'NOT CONFIGURED';
+      summary =
+        'WhatsAppCloudApiProvider siap di kode tetapi kredensial Meta atau template APPROVED belum lengkap. Guest Reporting tetap berjalan normal.';
+      actionHint = 'Pasang kredensial Meta Cloud API di Vercel Secrets dan verifikasi template AUTHENTICATION APPROVED.';
+    }
+
+    items.push({
+      id: 'whatsapp_provider',
+      order: 6,
+      label: 'WhatsApp Provider',
+      category: 'whatsapp',
+      status,
+      summary,
+      actionHint,
+      meta: {
+        configuredProvider,
+        runtimeMode: otpRuntime.mode,
+        graphApiVersion: metaLive.graphApiVersion,
+        isSimulation: otpRuntime.isSimulation,
+      },
+    });
+  }
+
+  // 7. System User Token Validity (LIVE Meta Graph API check, NEVER reveals token)
+  items.push({
+    id: 'system_user_token',
+    order: 7,
+    label: 'System User Token Validity',
+    category: 'whatsapp',
+    status: metaLive.tokenStatus,
+    summary: metaLive.tokenDetail,
+    actionHint:
+      metaLive.tokenStatus === 'READY'
+        ? undefined
+        : 'Buat System User permanen di Meta Business Settings dengan izin whatsapp_business_messaging & whatsapp_business_management, lalu simpan token di Vercel Environment Variables (WHATSAPP_ACCESS_TOKEN).',
+    meta: {
+      configured: Boolean(process.env.WHATSAPP_ACCESS_TOKEN?.trim()),
+      permissionsCount: metaLive.tokenPermissions.length,
+    },
+  });
+
+  // 8. Phone Number ID (LIVE Meta Graph API check)
+  items.push({
+    id: 'phone_number_id',
+    order: 8,
+    label: 'Phone Number ID',
+    category: 'whatsapp',
+    status: metaLive.phoneNumberStatus,
+    summary: metaLive.phoneNumberDetail,
+    actionHint:
+      metaLive.phoneNumberStatus === 'READY'
+        ? undefined
+        : 'Set WHATSAPP_PHONE_NUMBER_ID numerik dari WhatsApp Manager dan pastikan aset nomor tersebut diberikan ke System User.',
+    meta: {
+      configured: Boolean(process.env.WHATSAPP_PHONE_NUMBER_ID?.trim()),
+      verifiedName: metaLive.verifiedName || null,
+    },
+  });
+
+  // 9. Authentication Template Status (LIVE GET /{WABA_ID}/message_templates)
+  items.push({
+    id: 'authentication_template',
+    order: 9,
+    label: 'Authentication Template Status',
+    category: 'whatsapp',
+    status: metaLive.templateStatus,
+    summary: metaLive.templateDetail,
+    actionHint:
+      metaLive.templateStatus === 'READY'
+        ? undefined
+        : 'Buat template kategori AUTHENTICATION (tombol COPY_CODE, bahasa sesuai WHATSAPP_OTP_TEMPLATE_LANGUAGE) di WhatsApp Manager dan tunggu hingga status aktual di Meta Graph API menjadi APPROVED.',
+    meta: {
+      actualStatus: metaLive.templateActualStatus || null,
+      actualCategory: metaLive.templateActualCategory || null,
+      actualLanguage: metaLive.templateActualLanguage || null,
+      hasOtpComponent: metaLive.templateHasOtpComponent ?? null,
+      codeExpirationMinutes: metaLive.templateCodeExpirationMinutes ?? null,
+    },
+  });
+
+  // 10. OTP Hash Secret (NEVER reveals secret value)
+  {
+    const secret = process.env.OTP_HASH_SECRET?.trim() || '';
+    let status: PreflightItemStatus = 'NOT CONFIGURED';
+    let summary = 'OTP_HASH_SECRET belum dikonfigurasi (saat ini menggunakan kunci sementara per-proses).';
+    let actionHint: string | undefined =
+      'Generate secret acak minimal 32 karakter (openssl rand -hex 32) dan pasang di Vercel Environment Variables sebagai OTP_HASH_SECRET.';
+
+    if (secret.length > 0 && secret.length < 32) {
+      status = secret.length >= 16 ? 'NEEDS REVIEW' : 'INVALID';
+      summary = `OTP_HASH_SECRET terlalu pendek (${secret.length} karakter). Disarankan minimal 32 karakter acak untuk Production.`;
+    } else if (secret.length >= 32) {
+      status = 'READY';
+      summary = 'OTP_HASH_SECRET terkonfigurasi kuat (≥ 32 karakter) pada environment server.';
+      actionHint = undefined;
+    }
+
+    items.push({
+      id: 'otp_hash_secret',
+      order: 10,
+      label: 'OTP Hash Secret',
+      category: 'security',
+      status,
+      summary,
+      actionHint,
+      meta: { configured: secret.length > 0, meetsProductionLength: secret.length >= 32 },
+    });
+  }
+
+  // 11. Phone Encryption Key (NEVER reveals secret value)
+  {
+    const encKey = process.env.CIGAP_PHONE_ENCRYPTION_KEY?.trim() || '';
+    const otpSecret = process.env.OTP_HASH_SECRET?.trim() || '';
+    let status: PreflightItemStatus = 'NOT CONFIGURED';
+    let summary = 'CIGAP_PHONE_ENCRYPTION_KEY belum dikonfigurasi (enkripsi AES-256-GCM masih menggunakan fallback sementara).';
+    let actionHint: string | undefined =
+      'Generate kunci acak terpisah minimal 32 karakter (openssl rand -hex 32) untuk CIGAP_PHONE_ENCRYPTION_KEY agar kontak warga terenkripsi persisten lintas redeploy.';
+
+    if (encKey.length > 0 && encKey.length < 32) {
+      status = encKey.length >= 16 ? 'NEEDS REVIEW' : 'INVALID';
+      summary = `CIGAP_PHONE_ENCRYPTION_KEY terlalu pendek (${encKey.length} karakter). Minimal 32 karakter untuk Production.`;
+    } else if (encKey.length >= 32 && otpSecret && encKey === otpSecret) {
+      status = 'NEEDS REVIEW';
+      summary = 'CIGAP_PHONE_ENCRYPTION_KEY sama dengan OTP_HASH_SECRET. Pisahkan kedua kunci untuk isolasi kriptografi.';
+    } else if (encKey.length >= 32) {
+      status = 'READY';
+      summary = 'CIGAP_PHONE_ENCRYPTION_KEY terkonfigurasi kuat & terpisah untuk enkripsi AES-256-GCM kontak warga.';
+      actionHint = undefined;
+    }
+
+    items.push({
+      id: 'phone_encryption_key',
+      order: 11,
+      label: 'Phone Encryption Key',
+      category: 'security',
+      status,
+      summary,
+      actionHint,
+      meta: { configured: encKey.length > 0, meetsProductionLength: encKey.length >= 32 },
+    });
+  }
+
+  // 12. Webhook Verification
+  {
+    const verifyToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN?.trim() || '';
+    const appSecret = process.env.WHATSAPP_APP_SECRET?.trim() || '';
+    let status: PreflightItemStatus = 'NOT CONFIGURED';
+    let summary =
+      'WHATSAPP_WEBHOOK_VERIFY_TOKEN dan WHATSAPP_APP_SECRET belum dikonfigurasi (GET/POST /api/webhooks/whatsapp belum siap untuk callback Meta).';
+    let actionHint: string | undefined =
+      'Set WHATSAPP_WEBHOOK_VERIFY_TOKEN & WHATSAPP_APP_SECRET di Vercel, lalu daftarkan callback URL https://<domain>/api/webhooks/whatsapp di Meta App Dashboard.';
+
+    let hmacSelfTestOk = false;
+    if (verifyToken && appSecret) {
+      if (verifyToken.length < 16 || appSecret.length < 16) {
+        status = 'NEEDS REVIEW';
+        summary = 'Token verifikasi atau App Secret webhook terlalu pendek; periksa kembali nilai dari Meta App Dashboard.';
+      } else {
+        const probePayload = Buffer.from('{"object":"whatsapp_business_account","entry":[]}', 'utf8');
+        const validSig = `sha256=${crypto
+          .createHmac('sha256', appSecret)
+          .update(probePayload)
+          .digest('hex')}`;
+        const forgedSig = `sha256=${'0'.repeat(64)}`;
+        hmacSelfTestOk =
+          verifyMetaWebhookSignature(probePayload, validSig) &&
+          !verifyMetaWebhookSignature(probePayload, forgedSig) &&
+          !verifyMetaWebhookSignature(probePayload, undefined);
+
+        if (hmacSelfTestOk) {
+          status = 'READY';
+          summary =
+            'Webhook GET verification & POST X-Hub-Signature-256 (HMAC-SHA256 raw-body fail-closed + event deduplication) tervalidasi dan siap menerima callback Meta.';
+          actionHint = undefined;
+        } else {
+          status = 'INVALID';
+          summary = 'Uji mandiri verifikasi HMAC-SHA256 webhook gagal. Periksa WHATSAPP_APP_SECRET.';
+        }
+      }
+    } else if (verifyToken || appSecret) {
+      status = 'NEEDS REVIEW';
+      summary = `Konfigurasi webhook belum lengkap: ${
+        !verifyToken ? 'WHATSAPP_WEBHOOK_VERIFY_TOKEN kosong' : 'WHATSAPP_APP_SECRET kosong'
+      }.`;
+    }
+
+    items.push({
+      id: 'webhook_verification',
+      order: 12,
+      label: 'Webhook Verification',
+      category: 'whatsapp',
+      status,
+      summary,
+      actionHint,
+      meta: {
+        verifyTokenConfigured: Boolean(verifyToken),
+        appSecretConfigured: Boolean(appSecret),
+        hmacSelfTestPassed: hmacSelfTestOk,
+      },
+    });
+  }
+
+  // 13. Rate Limit Storage
+  {
+    let status: PreflightItemStatus = 'NOT CONFIGURED';
+    let summary =
+      'Rate limiter OTP masih menggunakan memori proses lokal (tidak konsisten lintas instance Vercel Serverless).';
+    let actionHint: string | undefined =
+      'Aktifkan PostgreSQL (CIGAP_STORAGE_DRIVER=postgres) agar tabel otp_rate_limits & otp_challenges menyimpan rate limit lintas instance.';
+
+    if (pgActive) {
+      status = 'READY';
+      summary =
+        'Rate limiting OTP (per-nomor, per-IP, cooldown 60 detik, batas 3/15 menit) tersimpan persisten di PostgreSQL (otp_rate_limits & otp_challenges).';
+      actionHint = undefined;
+    } else if (pgHealth.connected && pgHealth.schemaValid) {
+      status = 'NEEDS REVIEW';
+      summary =
+        'Tabel otp_rate_limits sudah ada di PostgreSQL, tetapi runtime belum memakai CIGAP_STORAGE_DRIVER=postgres.';
+    }
+
+    items.push({
+      id: 'rate_limit_storage',
+      order: 13,
+      label: 'Rate Limit Storage',
+      category: 'security',
+      status,
+      summary,
+      actionHint,
+      meta: { persistent: pgActive },
+    });
+  }
+
+  const countsByStatus: Record<PreflightItemStatus, number> = {
+    READY: 0,
+    'NOT CONFIGURED': 0,
+    INVALID: 0,
+    'NEEDS REVIEW': 0,
+  };
+  for (const it of items) {
+    countsByStatus[it.status] += 1;
+  }
+
+  const byId = new Map(items.map((it) => [it.id, it.status]));
+  const databaseReady =
+    byId.get('postgresql_connection') === 'READY' &&
+    byId.get('database_schema') === 'READY' &&
+    byId.get('migration_status') === 'READY';
+  const mediaReady = byId.get('photo_storage') === 'READY';
+  const whatsappOtpProductionReady =
+    databaseReady &&
+    byId.get('whatsapp_provider') === 'READY' &&
+    byId.get('system_user_token') === 'READY' &&
+    byId.get('phone_number_id') === 'READY' &&
+    byId.get('authentication_template') === 'READY' &&
+    byId.get('otp_hash_secret') === 'READY' &&
+    byId.get('phone_encryption_key') === 'READY' &&
+    byId.get('rate_limit_storage') === 'READY';
+
+  const canCutoverProduction = databaseReady && mediaReady && countsByStatus.INVALID === 0;
+
+  const requiredEnvChecklist: ProductionPreflightReport['requiredEnvChecklist'] = [
+    {
+      name: 'DATABASE_URL',
+      group: 'database',
+      configured: Boolean(process.env.DATABASE_URL?.trim()),
+      requiredForProduction: true,
+      purpose: 'Pooled PostgreSQL URL (Neon/Supabase) untuk runtime serverless Vercel',
+    },
+    {
+      name: 'DATABASE_URL_UNPOOLED',
+      group: 'database',
+      configured: Boolean(process.env.DATABASE_URL_UNPOOLED?.trim()),
+      requiredForProduction: true,
+      purpose: 'Direct/unpooled PostgreSQL URL khusus menjalankan DDL & skrip migrasi',
+    },
+    {
+      name: 'CIGAP_STORAGE_DRIVER',
+      group: 'database',
+      configured: process.env.CIGAP_STORAGE_DRIVER?.trim().toLowerCase() === 'postgres',
+      requiredForProduction: true,
+      purpose: 'Switch penyimpanan: "json" (dev) atau "postgres" (Staging/Production)',
+    },
+    {
+      name: 'CIGAP_MEDIA_DRIVER',
+      group: 'media',
+      configured: ['vercel_blob', 's3'].includes(
+        (process.env.CIGAP_MEDIA_DRIVER || '').trim().toLowerCase()
+      ),
+      requiredForProduction: true,
+      purpose: 'Driver media privat: "vercel_blob" atau "s3"',
+    },
+    {
+      name: 'BLOB_READ_WRITE_TOKEN',
+      group: 'media',
+      configured:
+        mediaStatus.driver === 's3'
+          ? mediaStatus.s3Configured
+          : Boolean(process.env.BLOB_READ_WRITE_TOKEN?.trim()),
+      requiredForProduction: mediaStatus.driver !== 's3',
+      purpose:
+        mediaStatus.driver === 's3'
+          ? 'Opsional (aktif memakai S3_ENDPOINT/S3_BUCKET/S3_REGION/S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY)'
+          : 'Token private store Vercel Blob (atau gunakan set variabel S3_* dengan CIGAP_MEDIA_DRIVER=s3)',
+    },
+    {
+      name: 'WHATSAPP_PROVIDER',
+      group: 'whatsapp',
+      configured:
+        (process.env.WHATSAPP_PROVIDER || 'meta_cloud_api').trim().toLowerCase() ===
+        'meta_cloud_api',
+      requiredForProduction: true,
+      purpose: 'Wajib "meta_cloud_api" di Production',
+    },
+    {
+      name: 'WHATSAPP_ACCESS_TOKEN',
+      group: 'whatsapp',
+      configured: Boolean(process.env.WHATSAPP_ACCESS_TOKEN?.trim()),
+      requiredForProduction: true,
+      purpose: 'System User Access Token permanen Meta (server-side only)',
+    },
+    {
+      name: 'WHATSAPP_PHONE_NUMBER_ID',
+      group: 'whatsapp',
+      configured: Boolean(process.env.WHATSAPP_PHONE_NUMBER_ID?.trim()),
+      requiredForProduction: true,
+      purpose: 'ID numerik nomor WhatsApp Business pengirim OTP',
+    },
+    {
+      name: 'WHATSAPP_BUSINESS_ACCOUNT_ID',
+      group: 'whatsapp',
+      configured: Boolean(process.env.WHATSAPP_BUSINESS_ACCOUNT_ID?.trim()),
+      requiredForProduction: true,
+      purpose: 'ID numerik WABA untuk validasi live template Authentication',
+    },
+    {
+      name: 'WHATSAPP_OTP_TEMPLATE_NAME',
+      group: 'whatsapp',
+      configured: Boolean(process.env.WHATSAPP_OTP_TEMPLATE_NAME?.trim()),
+      requiredForProduction: true,
+      purpose: 'Nama template kategori AUTHENTICATION yang sudah APPROVED di Meta',
+    },
+    {
+      name: 'WHATSAPP_OTP_TEMPLATE_LANGUAGE',
+      group: 'whatsapp',
+      configured: Boolean(process.env.WHATSAPP_OTP_TEMPLATE_LANGUAGE?.trim()),
+      requiredForProduction: true,
+      purpose: 'Kode bahasa template (mis. "id")',
+    },
+    {
+      name: 'META_GRAPH_API_VERSION',
+      group: 'whatsapp',
+      configured: Boolean(process.env.META_GRAPH_API_VERSION?.trim()),
+      requiredForProduction: true,
+      purpose: 'Versi Meta Graph API yang didukung (mis. "v21.0")',
+    },
+    {
+      name: 'WHATSAPP_WEBHOOK_VERIFY_TOKEN',
+      group: 'whatsapp',
+      configured: Boolean(process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN?.trim()),
+      requiredForProduction: true,
+      purpose: 'Token rahasia verifikasi GET /api/webhooks/whatsapp',
+    },
+    {
+      name: 'WHATSAPP_APP_SECRET',
+      group: 'whatsapp',
+      configured: Boolean(process.env.WHATSAPP_APP_SECRET?.trim()),
+      requiredForProduction: true,
+      purpose: 'App Secret Meta untuk validasi X-Hub-Signature-256 (HMAC-SHA256)',
+    },
+    {
+      name: 'OTP_HASH_SECRET',
+      group: 'security',
+      configured: (process.env.OTP_HASH_SECRET?.trim().length || 0) >= 32,
+      requiredForProduction: true,
+      purpose: 'Kunci rahasia ≥ 32 karakter untuk HMAC OTP & phone hash',
+    },
+    {
+      name: 'CIGAP_PHONE_ENCRYPTION_KEY',
+      group: 'security',
+      configured: (process.env.CIGAP_PHONE_ENCRYPTION_KEY?.trim().length || 0) >= 32,
+      requiredForProduction: true,
+      purpose: 'Kunci rahasia ≥ 32 karakter terpisah untuk enkripsi AES-256-GCM kontak warga',
+    },
+    {
+      name: 'CIGAP_ADMIN_PASSCODE',
+      group: 'security',
+      configured: Boolean(process.env.CIGAP_ADMIN_PASSCODE?.trim()),
+      requiredForProduction: false,
+      purpose: 'Opsional: PIN cadangan SUPER_ADMIN (nama kanonis tunggal; akun petugas individual tetap utama)',
+    },
+  ];
+
+  return {
+    checkedAt,
+    environment: isProd ? 'production' : 'development',
+    isVercel,
+    overall: {
+      databaseReady,
+      mediaReady,
+      whatsappOtpProductionReady,
+      canCutoverProduction,
+      readyCount: countsByStatus.READY,
+      totalCount: items.length,
+      countsByStatus,
+    },
+    items,
+    requiredEnvChecklist,
+  };
+}

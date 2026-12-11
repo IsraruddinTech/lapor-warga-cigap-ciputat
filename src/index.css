@@ -1,3 +1,127 @@
 @import "tailwindcss";
 
 @custom-variant dark (&:where(.dark, .dark *));
+
+/* Mobile Hamburger Menu Always-On Spotlight Animation (CiGap) */
+@keyframes cigap-menu-spotlight-pulse {
+  0% {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  65% {
+    transform: scale(1.36);
+    opacity: 0.24;
+  }
+  92% {
+    transform: scale(1.5);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 0;
+  }
+}
+
+.cigap-menu-spotlight-active,
+#btn-mobile-menu-toggle[data-spotlight-active="true"] {
+  position: relative;
+  isolation: isolate;
+  overflow: visible;
+  border: 2px solid #0ea5e9;
+  box-shadow:
+    inset 0 0 10px rgba(56, 189, 248, 0.38),
+    0 0 0 2.5px rgba(56, 189, 248, 0.32),
+    0 0 16px rgba(14, 165, 233, 0.55),
+    0 4px 14px rgba(2, 132, 199, 0.34);
+}
+
+.dark .cigap-menu-spotlight-active,
+.dark #btn-mobile-menu-toggle[data-spotlight-active="true"] {
+  border-color: #38bdf8;
+  box-shadow:
+    inset 0 0 12px rgba(56, 189, 248, 0.42),
+    0 0 0 2.5px rgba(56, 189, 248, 0.38),
+    0 0 18px rgba(56, 189, 248, 0.62),
+    0 4px 16px rgba(14, 165, 233, 0.4);
+}
+
+.cigap-menu-spotlight-active::before,
+.cigap-menu-spotlight-active::after,
+#btn-mobile-menu-toggle[data-spotlight-active="true"]::before,
+#btn-mobile-menu-toggle[data-spotlight-active="true"]::after {
+  content: "";
+  position: absolute;
+  border-radius: 1rem;
+  pointer-events: none;
+  z-index: -1;
+}
+
+/* Layer 2: Outer concentric luminous outline + radial cyan/light-blue glow (always steady) */
+.cigap-menu-spotlight-active::before,
+#btn-mobile-menu-toggle[data-spotlight-active="true"]::before {
+  inset: -6px;
+  border: 2px solid rgba(56, 189, 248, 0.78);
+  background: radial-gradient(
+    circle,
+    rgba(56, 189, 248, 0.24) 0%,
+    rgba(14, 165, 233, 0.1) 62%,
+    transparent 100%
+  );
+  box-shadow:
+    0 0 16px rgba(34, 211, 238, 0.52),
+    0 0 28px rgba(2, 132, 199, 0.28);
+}
+
+.dark .cigap-menu-spotlight-active::before,
+.dark #btn-mobile-menu-toggle[data-spotlight-active="true"]::before {
+  border-color: rgba(125, 211, 252, 0.82);
+  background: radial-gradient(
+    circle,
+    rgba(56, 189, 248, 0.3) 0%,
+    rgba(14, 165, 233, 0.12) 65%,
+    transparent 100%
+  );
+  box-shadow:
+    0 0 18px rgba(56, 189, 248, 0.6),
+    0 0 32px rgba(14, 165, 233, 0.34);
+}
+
+/* Outermost expanding & fading infinite pulse ring (only this ring animates; button stays rock-steady) */
+.cigap-menu-spotlight-active::after,
+#btn-mobile-menu-toggle[data-spotlight-active="true"]::after {
+  inset: -6px;
+  border: 2px solid rgba(34, 211, 238, 0.9);
+  box-shadow:
+    0 0 18px rgba(56, 189, 248, 0.68),
+    0 0 28px rgba(2, 132, 199, 0.32);
+  animation-name: cigap-menu-spotlight-pulse;
+  animation-duration: 1.75s;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  animation-iteration-count: infinite;
+  will-change: transform, opacity;
+}
+
+.dark .cigap-menu-spotlight-active::after,
+.dark #btn-mobile-menu-toggle[data-spotlight-active="true"]::after {
+  border-color: rgba(125, 211, 252, 0.94);
+  box-shadow:
+    0 0 20px rgba(56, 189, 248, 0.75),
+    0 0 30px rgba(14, 165, 233, 0.38);
+}
+
+/* Respect prefers-reduced-motion: stop pulse ring while keeping both static blue outline layers */
+@media (prefers-reduced-motion: reduce) {
+  .cigap-menu-spotlight-active::after,
+  #btn-mobile-menu-toggle[data-spotlight-active="true"]::after {
+    animation: none;
+    display: none;
+  }
+}
+
+/* Guarantee zero leftover border, glow, or pseudo-element animation once spotlight is dismissed */
+#btn-mobile-menu-toggle[data-spotlight-active="false"]::before,
+#btn-mobile-menu-toggle[data-spotlight-active="false"]::after {
+  content: none;
+  animation: none;
+}
+

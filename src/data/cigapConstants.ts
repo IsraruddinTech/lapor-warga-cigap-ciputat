@@ -24,16 +24,17 @@ export interface CiputatLandmarkItem {
   lng: number;
 }
 
+// Seluruh lokasi preset terverifikasi point-in-polygon berada di dalam 7 kelurahan Kecamatan Ciputat (OSM Nominatim)
 export const CIPUTAT_LANDMARKS: CiputatLandmarkItem[] = [
-  { name: 'Pasar Ciputat & Jl. Dewi Sartika', kelurahan: 'Ciputat', lat: -6.3115, lng: 106.7452 },
-  { name: 'Kolong Flyover Ciputat', kelurahan: 'Ciputat', lat: -6.3138, lng: 106.7431 },
-  { name: 'Kampus UIN Syarif Hidayatullah (Jl. Juanda)', kelurahan: 'Cipayung', lat: -6.3087, lng: 106.7533 },
-  { name: 'Danau Situ Gintung', kelurahan: 'Cipayung', lat: -6.3056, lng: 106.7584 },
-  { name: 'Stasiun Sudimara & Pasar Jombang', kelurahan: 'Jombang', lat: -6.2966, lng: 106.7165 },
-  { name: 'Stasiun Jurang Mangu & BXchange', kelurahan: 'Sawah Baru', lat: -6.2896, lng: 106.7278 },
-  { name: 'Kantor Kelurahan Sawah (Jl. Cendrawasih)', kelurahan: 'Sawah', lat: -6.3021, lng: 106.7329 },
+  { name: 'Flyover Ciputat', kelurahan: 'Ciputat', lat: -6.31138, lng: 106.74781 },
+  { name: 'Pasar Ciputat (Jl. H. Usman)', kelurahan: 'Ciputat', lat: -6.31352, lng: 106.74624 },
+  { name: 'Kantor Kecamatan Ciputat (Jl. Boulevard UPJ)', kelurahan: 'Sawah', lat: -6.29032, lng: 106.72918 },
+  { name: 'Jl. Cendrawasih Raya (Kel. Sawah)', kelurahan: 'Sawah', lat: -6.29203, lng: 106.73233 },
+  { name: 'Kantor Kelurahan Cipayung (Jl. Citarum 2)', kelurahan: 'Cipayung', lat: -6.31695, lng: 106.74819 },
+  { name: 'Stasiun Sudimara (Jl. Jombang Raya)', kelurahan: 'Jombang', lat: -6.29684, lng: 106.71265 },
+  { name: 'Jl. Merpati Raya (Kel. Sawah Baru)', kelurahan: 'Sawah Baru', lat: -6.30307, lng: 106.72078 },
   { name: 'SDN Serua Indah 01 (Jl. Merpati Raya)', kelurahan: 'Serua Indah', lat: -6.3198, lng: 106.7291 },
-  { name: 'Bukit Nusa Indah & Serua', kelurahan: 'Serua', lat: -6.3264, lng: 106.7192 },
+  { name: 'Bukit Nusa Indah (Kel. Serua)', kelurahan: 'Serua', lat: -6.3092, lng: 106.71435 },
 ];
 
 export interface CategoryHierarchyItem {

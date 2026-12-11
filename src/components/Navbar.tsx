@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
+import { createPortal } from 'react-dom';
+import { motion, AnimatePresence, useReducedMotion } from 'motion/react';
 import {
   PlusCircle,
   LayoutDashboard,
@@ -29,6 +30,30 @@ import { CigapLogo } from './CigapLogo';
 import { getThemeColors } from '../utils/themeColors';
 import { NotificationCenterPopover } from './NotificationCenterPopover';
 
+const MOBILE_MENU_SPOTLIGHT_KEY = 'cigap_mobile_menu_spotlight_seen';
+const AUTO_SPOTLIGHT_READY_DELAY_MS = 600;
+
+function readSpotlightSeenFlag(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return localStorage.getItem(MOBILE_MENU_SPOTLIGHT_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function isMobileViewportNow(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.matchMedia('(max-width: 1023px)').matches;
+}
+
+interface SpotlightTooltipPosition {
+  top: number;
+  left: number;
+  width: number;
+  arrowLeft: number;
+}
+
 interface NavbarProps {
   activeTab: AppTab;
   onTabChange: (tab: AppTab) => void;
@@ -46,6 +71,8 @@ interface NavbarProps {
   onMarkNotificationRead?: (notificationId: string) => void;
   onMarkAllNotificationsRead?: () => void;
   onSelectReportById?: (reportId: string) => void;
+  suppressMobileSpotlight?: boolean;
+  spotlightReplayTrigger?: number;
 }
 
 type DesktopDropdown = 'bantuan' | 'accessibility' | null;
@@ -67,21 +94,257 @@ export const Navbar: React.FC<NavbarProps> = ({
   onMarkNotificationRead,
   onMarkAllNotificationsRead,
   onSelectReportById,
+  suppressMobileSpotlight = false,
+  spotlightReplayTrigger = 0,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [openDropdown, setOpenDropdown] = useState<DesktopDropdown>(null);
   const [mobileBantuanOpen, setMobileBantuanOpen] = useState(false);
   const [mobileAccessibilityOpen, setMobileAccessibilityOpen] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => isMobileViewportNow());
+  // A. Automatic First-Visit Onboarding state (persisted strictly via localStorage)
+  const [onboardingSeen, setOnboardingSeen] = useState<boolean>(() => readSpotlightSeenFlag());
+  const [autoOnboardingReady, setAutoOnboardingReady] = useState<boolean>(false);
+  // B. Manual Replay state (Tutorial -> Tunjukkan Menu; isolated from localStorage completion status)
+  const [isManualReplayActive, setIsManualReplayActive] = useState<boolean>(false);
+  const [tooltipPos, setTooltipPos] = useState<SpotlightTooltipPosition | null>(null);
 
+  const prefersReducedMotion = useReducedMotion();
+  const headerRef = useRef<HTMLElement | null>(null);
+  const hamburgerBtnRef = useRef<HTMLButtonElement | null>(null);
   const bantuanContainerRef = useRef<HTMLDivElement | null>(null);
   const bantuanTriggerRef = useRef<HTMLButtonElement | null>(null);
   const accessibilityContainerRef = useRef<HTMLDivElement | null>(null);
   const accessibilityTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const lastReplayTriggerRef = useRef<number>(spotlightReplayTrigger);
 
   const themeColors = getThemeColors(accent);
   const unreadCount = notifications.filter((n) => !n.isRead).length;
   const isBantuanActive = activeTab === 'tentang' || activeTab === 'faq';
+
+  // Dismisses spotlight & popup cleanly:
+  // - During manual replay for returning users: closes replay only without touching localStorage.
+  // - During automatic first-visit onboarding: stops spotlight permanently and saves localStorage = "true".
+  const dismissMobileMenuSpotlight = useCallback(() => {
+    if (isManualReplayActive) {
+      setIsManualReplayActive(false);
+      if (!onboardingSeen) {
+        setAutoOnboardingReady(false);
+        setOnboardingSeen(true);
+        try {
+          localStorage.setItem(MOBILE_MENU_SPOTLIGHT_KEY, 'true');
+        } catch {
+          // Ignore storage access restrictions
+        }
+      }
+      return;
+    }
+
+    setAutoOnboardingReady(false);
+    setOnboardingSeen(true);
+    try {
+      localStorage.setItem(MOBILE_MENU_SPOTLIGHT_KEY, 'true');
+    } catch {
+      // Ignore storage access restrictions
+    }
+  }, [isManualReplayActive, onboardingSeen]);
+
+  // Track (max-width: 1023px) reliably across mobile browsers and responsive viewports
+  // Never depends on user-agent and never resets onboardingSeen
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mediaQuery = window.matchMedia('(max-width: 1023px)');
+    const syncViewport = () => {
+      const mobile = mediaQuery.matches;
+      setIsMobileViewport(mobile);
+      if (!mobile) {
+        setIsManualReplayActive(false);
+      }
+    };
+    syncViewport();
+    mediaQuery.addEventListener('change', syncViewport);
+    window.addEventListener('resize', syncViewport);
+    window.addEventListener('orientationchange', syncViewport);
+    window.visualViewport?.addEventListener('resize', syncViewport);
+    return () => {
+      mediaQuery.removeEventListener('change', syncViewport);
+      window.removeEventListener('resize', syncViewport);
+      window.removeEventListener('orientationchange', syncViewport);
+      window.visualViewport?.removeEventListener('resize', syncViewport);
+    };
+  }, []);
+
+  // A. Automatic First-Visit Onboarding activation:
+  // Waits 600ms after navbar mounts on mobile and confirms #btn-mobile-menu-toggle is in DOM
+  // before activating spotlight & popup automatically when localStorage key !== "true".
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (!isMobileViewport || onboardingSeen || suppressMobileSpotlight || mobileMenuOpen) {
+      setAutoOnboardingReady(false);
+      return;
+    }
+
+    let cancelled = false;
+    let rafId: number | null = null;
+
+    const activateWhenButtonMounted = () => {
+      if (cancelled) return;
+      const btn = hamburgerBtnRef.current;
+      if (btn && btn.isConnected) {
+        setAutoOnboardingReady(true);
+        return;
+      }
+      rafId = window.requestAnimationFrame(activateWhenButtonMounted);
+    };
+
+    const timerId = window.setTimeout(activateWhenButtonMounted, AUTO_SPOTLIGHT_READY_DELAY_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, [isMobileViewport, onboardingSeen, suppressMobileSpotlight, mobileMenuOpen]);
+
+  // B. Manual Replay from Tutorial / FAQ ("Tunjukkan Menu"):
+  // Displays spotlight & popup again without deleting or altering localStorage onboarding status.
+  useEffect(() => {
+    if (spotlightReplayTrigger <= lastReplayTriggerRef.current) return;
+    lastReplayTriggerRef.current = spotlightReplayTrigger;
+
+    if (!isMobileViewportNow()) return;
+
+    setMobileMenuOpen(false);
+    setNotifOpen(false);
+    setOpenDropdown(null);
+    window.scrollTo({ top: 0, behavior: prefersReducedMotion ? 'auto' : 'smooth' });
+
+    if (hamburgerBtnRef.current && hamburgerBtnRef.current.isConnected) {
+      setIsManualReplayActive(true);
+    } else {
+      const rafId = window.requestAnimationFrame(() => {
+        if (hamburgerBtnRef.current && hamburgerBtnRef.current.isConnected) {
+          setIsManualReplayActive(true);
+        }
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }
+  }, [spotlightReplayTrigger, prefersReducedMotion]);
+
+  // Derived spotlight states keeping Automatic Onboarding and Manual Replay strictly separated
+  const isAutoOnboardingActive = isMobileViewport && !onboardingSeen && autoOnboardingReady;
+  const isSpotlightActive = isMobileViewport && (isAutoOnboardingActive || isManualReplayActive);
+  const isPopupVisible =
+    isSpotlightActive && !mobileMenuOpen && !notifOpen && !suppressMobileSpotlight;
+
+  // Dynamically anchor floating speech-bubble popup & pointer directly to #btn-mobile-menu-toggle
+  useLayoutEffect(() => {
+    if (!isPopupVisible) {
+      setTooltipPos(null);
+      return;
+    }
+
+    const computeFallbackPosition = (): SpotlightTooltipPosition => {
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 375;
+      const edgePadding = vw < 640 ? 12 : 16;
+      const width = vw < 640 ? Math.min(400, Math.max(260, vw - edgePadding * 2)) : 380;
+      const left = Math.max(edgePadding, vw - width - edgePadding);
+      return {
+        top: 74,
+        left,
+        width,
+        arrowLeft: Math.max(24, width - 38),
+      };
+    };
+
+    const updatePosition = () => {
+      const btn = hamburgerBtnRef.current;
+      const vw = window.innerWidth;
+      const edgePadding = vw < 640 ? 12 : 16;
+      const width = vw < 640 ? Math.min(400, Math.max(260, vw - edgePadding * 2)) : 380;
+
+      if (!btn) {
+        setTooltipPos(computeFallbackPosition());
+        return;
+      }
+
+      const rect = btn.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) {
+        setTooltipPos(computeFallbackPosition());
+        return;
+      }
+
+      const preferredLeft =
+        vw < 640 ? Math.round((vw - width) / 2) : rect.right - width + 4;
+      const left = Math.max(edgePadding, Math.min(preferredLeft, vw - width - edgePadding));
+      const top = Math.max(62, rect.bottom + 14);
+      const buttonCenterX = rect.left + rect.width / 2;
+      const arrowLeft = Math.max(24, Math.min(buttonCenterX - left - 8, width - 38));
+
+      setTooltipPos({ top, left, width, arrowLeft });
+    };
+
+    updatePosition();
+    const rafId = window.requestAnimationFrame(updatePosition);
+    const settleTimer = window.setTimeout(updatePosition, 120);
+
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(updatePosition);
+      if (hamburgerBtnRef.current) resizeObserver.observe(hamburgerBtnRef.current);
+      if (headerRef.current) resizeObserver.observe(headerRef.current);
+    }
+
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, { passive: true });
+    window.visualViewport?.addEventListener('resize', updatePosition);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(settleTimer);
+      resizeObserver?.disconnect();
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition);
+      window.visualViewport?.removeEventListener('resize', updatePosition);
+    };
+  }, [isPopupVisible]);
+
+  // Dismiss onboarding or manual replay spotlight on Escape key
+  useEffect(() => {
+    if (!isPopupVisible) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        dismissMobileMenuSpotlight();
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [isPopupVisible, dismissMobileMenuSpotlight]);
+
+  // Close mobile drawer when clicking outside header or pressing Escape
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node | null;
+      if (target && headerRef.current && !headerRef.current.contains(target)) {
+        setMobileMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMobileMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('touchstart', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('touchstart', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [mobileMenuOpen]);
 
   // Close desktop dropdowns on outside click or Escape key
   useEffect(() => {
@@ -171,7 +434,10 @@ export const Navbar: React.FC<NavbarProps> = ({
   const darkModeTooltip = isDarkMode ? 'Aktifkan Light Mode' : 'Aktifkan Dark Mode';
 
   return (
-    <header className="sticky top-0 z-40 w-full overflow-x-clip backdrop-blur-md bg-white/95 dark:bg-slate-900/95 border-b border-slate-200/80 dark:border-slate-800 transition-colors duration-200 shadow-xs">
+    <header
+      ref={headerRef}
+      className="sticky top-0 z-40 w-full backdrop-blur-md bg-white/95 dark:bg-slate-900/95 border-b border-slate-200/80 dark:border-slate-800 transition-colors duration-200 shadow-xs"
+    >
       <div className="max-w-7xl mx-auto px-3 sm:px-5 lg:px-6">
         <div className="flex items-center justify-between h-16 lg:h-[72px] gap-2 sm:gap-3">
           {/* LEFT: Official CiGap Brand Logo */}
@@ -396,6 +662,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 type="button"
                 onClick={() => {
                   setOpenDropdown(null);
+                  setMobileMenuOpen(false);
                   setNotifOpen((prev) => !prev);
                 }}
                 title={
@@ -637,23 +904,112 @@ export const Navbar: React.FC<NavbarProps> = ({
               )}
             </div>
 
-            {/* Mobile & Tablet Hamburger Menu Toggle */}
+            {/* Mobile & Tablet Hamburger Menu Toggle with One-Time Spotlight Onboarding (< lg) */}
             <button
+              ref={hamburgerBtnRef}
               type="button"
               onClick={() => {
+                if (isSpotlightActive) {
+                  dismissMobileMenuSpotlight();
+                }
                 setNotifOpen(false);
                 setMobileMenuOpen((prev) => !prev);
               }}
-              className="lg:hidden w-9 h-9 rounded-xl flex items-center justify-center text-slate-700 dark:text-slate-200 bg-slate-100/90 dark:bg-slate-800 hover:bg-slate-200/80 dark:hover:bg-slate-700 transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
+              data-spotlight-active={isSpotlightActive ? 'true' : 'false'}
+              className={`lg:hidden w-9 h-9 rounded-xl flex items-center justify-center transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 ${
+                isSpotlightActive
+                  ? 'cigap-menu-spotlight-active bg-sky-50/95 dark:bg-sky-950/90 text-[#0F4C81] dark:text-sky-200'
+                  : 'text-slate-700 dark:text-slate-200 bg-slate-100/90 dark:bg-slate-800 hover:bg-slate-200/80 dark:hover:bg-slate-700'
+              }`}
               aria-label={mobileMenuOpen ? 'Tutup menu navigasi' : 'Buka menu navigasi'}
               aria-expanded={mobileMenuOpen}
+              aria-describedby={isPopupVisible ? 'mobile-menu-spotlight-desc' : undefined}
               id="btn-mobile-menu-toggle"
             >
-              {mobileMenuOpen ? <X size={19} /> : <Menu size={19} />}
+              <span className="relative z-10 flex items-center justify-center">
+                {mobileMenuOpen ? <X size={19} /> : <Menu size={19} />}
+              </span>
             </button>
           </div>
         </div>
       </div>
+
+      {/* Floating Menu Guide Speech-Bubble Popup (< lg, anchored via getBoundingClientRect) */}
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {isPopupVisible && tooltipPos && (
+              <motion.div
+                id="mobile-menu-spotlight-tooltip"
+                role="region"
+                aria-labelledby="mobile-menu-spotlight-title"
+                aria-describedby="mobile-menu-spotlight-desc"
+                initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -8, scale: 0.97 }}
+                animate={prefersReducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
+                exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -6, scale: 0.97 }}
+                transition={{ duration: prefersReducedMotion ? 0.08 : 0.22, ease: 'easeOut' }}
+                style={{
+                  position: 'fixed',
+                  top: tooltipPos.top,
+                  left: tooltipPos.left,
+                  width: tooltipPos.width,
+                }}
+                className="lg:hidden z-[60] rounded-[24px] bg-white dark:bg-[#0D213B] border border-slate-200/85 dark:border-sky-500/40 shadow-[0_18px_45px_rgba(15,76,129,0.16),0_6px_18px_rgba(15,23,42,0.08)] dark:shadow-[0_20px_50px_rgba(0,0,0,0.65)] p-5 sm:p-6 text-left"
+              >
+                {/* Speech-bubble pointer triangle aligned directly to the hamburger button center */}
+                <span
+                  aria-hidden="true"
+                  style={{ left: tooltipPos.arrowLeft }}
+                  className="absolute -top-2 w-4 h-4 rotate-45 bg-white dark:bg-[#0D213B] border-l border-t border-slate-200/85 dark:border-sky-500/40 rounded-tl-[3px]"
+                />
+
+                {/* Title row aligned directly with Close (X) — no icon next to title */}
+                <div className="relative flex items-start justify-between gap-3">
+                  <h3
+                    id="mobile-menu-spotlight-title"
+                    className={`${
+                      elderlyFriendlyMode ? 'text-[22px]' : 'text-[20px] sm:text-[21px]'
+                    } font-extrabold text-[#0F4C81] dark:text-white leading-snug tracking-tight`}
+                  >
+                    Temukan Menu Lainnya!
+                  </h3>
+                  <button
+                    type="button"
+                    id="btn-mobile-spotlight-close"
+                    onClick={dismissMobileMenuSpotlight}
+                    aria-label="Tutup petunjuk menu"
+                    className="w-9 h-9 -mr-1.5 -mt-1.5 rounded-xl flex items-center justify-center text-slate-400 hover:text-slate-600 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-slate-100/80 dark:hover:bg-slate-800/70 transition-colors shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
+                  >
+                    <X size={20} />
+                  </button>
+                </div>
+
+                {/* Description directly below title */}
+                <p
+                  id="mobile-menu-spotlight-desc"
+                  className={`${
+                    elderlyFriendlyMode ? 'text-base' : 'text-[15px]'
+                  } text-slate-600 dark:text-slate-300 mt-2.5 leading-relaxed`}
+                >
+                  Ketuk ikon ini untuk melihat Statistik, Bantuan, Tutorial, dan fitur lainnya.
+                </p>
+
+                {/* Full-width CiGap blue gradient primary button */}
+                <div className="mt-5">
+                  <button
+                    type="button"
+                    id="btn-mobile-spotlight-dismiss"
+                    onClick={dismissMobileMenuSpotlight}
+                    className="w-full py-3.5 px-5 rounded-2xl text-[15px] font-bold text-white bg-gradient-to-r from-[#0F4C81] via-[#1261A0] to-[#0284C7] hover:from-[#0B3B66] hover:via-[#0F4C81] hover:to-[#0369A1] active:scale-[0.99] shadow-lg shadow-sky-600/30 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-sky-500 dark:focus-visible:ring-offset-[#0D213B]"
+                  >
+                    Mengerti, lanjutkan
+                  </button>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body
+        )}
 
       {/* Tablet & Mobile Navigation Drawer (< lg) */}
       <AnimatePresence>
@@ -662,7 +1018,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             initial={{ opacity: 0, height: 0 }}
             animate={{ opacity: 1, height: 'auto' }}
             exit={{ opacity: 0, height: 0 }}
-            transition={{ duration: 0.18 }}
+            transition={{ duration: prefersReducedMotion ? 0 : 0.18 }}
             className="lg:hidden border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 space-y-1.5 shadow-xl overflow-y-auto max-h-[calc(100vh-4rem)]"
           >
             {/* Primary CTA */}

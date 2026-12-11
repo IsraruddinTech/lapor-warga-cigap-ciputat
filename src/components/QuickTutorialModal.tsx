@@ -10,18 +10,21 @@ import {
   Glasses, 
   MessageSquare, 
   ShieldCheck,
-  Zap
+  Zap,
+  Menu
 } from 'lucide-react';
 
 interface QuickTutorialModalProps {
   isOpen: boolean;
   onClose: () => void;
+  onReplayMenuSpotlight?: () => void;
   elderlyMode?: boolean;
 }
 
 export const QuickTutorialModal: React.FC<QuickTutorialModalProps> = ({
   isOpen,
   onClose,
+  onReplayMenuSpotlight,
   elderlyMode,
 }) => {
   const [currentStep, setCurrentStep] = useState(0);
@@ -173,6 +176,28 @@ export const QuickTutorialModal: React.FC<QuickTutorialModalProps> = ({
               ))}
             </ul>
           </div>
+
+          {onReplayMenuSpotlight && (
+            <div className="lg:hidden flex items-center justify-between gap-3 rounded-2xl bg-sky-50/90 dark:bg-sky-950/40 border border-sky-200/80 dark:border-sky-800/70 px-3.5 py-2.5">
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-[#0F4C81] dark:text-sky-200">
+                  Mencari Statistik, FAQ, atau Mode Lansia?
+                </p>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  Tampilkan kembali petunjuk lokasi ikon menu di pojok kanan atas.
+                </p>
+              </div>
+              <button
+                type="button"
+                id="btn-tutorial-replay-menu-spotlight"
+                onClick={onReplayMenuSpotlight}
+                className="shrink-0 px-3 py-1.5 rounded-xl text-[11px] font-bold bg-[#0F4C81] hover:bg-[#0B3B66] text-white flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+              >
+                <Menu size={13} />
+                <span>Tunjukkan Menu</span>
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Footer Navigation Bar */}

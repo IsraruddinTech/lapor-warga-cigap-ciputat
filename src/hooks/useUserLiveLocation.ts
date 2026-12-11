@@ -1,6 +1,12 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { KelurahanCiputat } from '../types';
 import { CIPUTAT_LANDMARKS } from '../data/cigapConstants';
+import {
+  CIPUTAT_DISTRICT_CENTER,
+  detectKelurahanInPolygon,
+  findNearestKelurahanByPolygon,
+  validateCiputatCoordinate,
+} from '../utils/ciputatGeo';
 
 export type LocationPermissionState = 'prompt' | 'granted' | 'denied' | 'unsupported';
 
@@ -27,25 +33,6 @@ export interface UserLiveLocationState {
   dismissBanner: () => void;
 }
 
-// Approximate bounds for Kecamatan Ciputat
-const CIPUTAT_BOUNDS = {
-  minLat: -6.345,
-  maxLat: -6.285,
-  minLng: 106.705,
-  maxLng: 106.775,
-};
-
-// Kelurahan center coordinates
-const KELURAHAN_CENTERS: Record<KelurahanCiputat, { lat: number; lng: number }> = {
-  Ciputat: { lat: -6.3138, lng: 106.7431 },
-  Cipayung: { lat: -6.3056, lng: 106.7584 },
-  Serua: { lat: -6.3150, lng: 106.7210 },
-  'Serua Indah': { lat: -6.3198, lng: 106.7291 },
-  'Sawah Baru': { lat: -6.3021, lng: 106.7329 },
-  Sawah: { lat: -6.3080, lng: 106.7380 },
-  Jombang: { lat: -6.2991, lng: 106.7121 },
-};
-
 function getDistanceKm(lat1: number, lon1: number, lat2: number, lon2: number) {
   const R = 6371; // Radius of the Earth in km
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
@@ -61,19 +48,9 @@ function getDistanceKm(lat1: number, lon1: number, lat2: number, lon2: number) {
 }
 
 export function findNearestKelurahan(lat: number, lng: number): KelurahanCiputat {
-  let minDistance = Infinity;
-  let nearest: KelurahanCiputat = 'Ciputat';
-
-  (Object.keys(KELURAHAN_CENTERS) as KelurahanCiputat[]).forEach((kel) => {
-    const center = KELURAHAN_CENTERS[kel];
-    const dist = getDistanceKm(lat, lng, center.lat, center.lng);
-    if (dist < minDistance) {
-      minDistance = dist;
-      nearest = kel;
-    }
-  });
-
-  return nearest;
+  const inside = detectKelurahanInPolygon(lat, lng);
+  if (inside) return inside;
+  return findNearestKelurahanByPolygon(lat, lng);
 }
 
 export function findNearestLandmark(lat: number, lng: number): string {
@@ -92,12 +69,7 @@ export function findNearestLandmark(lat: number, lng: number): string {
 }
 
 export function checkIsInCiputat(lat: number, lng: number): boolean {
-  return (
-    lat >= CIPUTAT_BOUNDS.minLat &&
-    lat <= CIPUTAT_BOUNDS.maxLat &&
-    lng >= CIPUTAT_BOUNDS.minLng &&
-    lng <= CIPUTAT_BOUNDS.maxLng
-  );
+  return validateCiputatCoordinate(lat, lng).isInsideServiceArea;
 }
 
 export function useUserLiveLocation(): UserLiveLocationState {
@@ -296,13 +268,13 @@ export function useUserLiveLocation(): UserLiveLocationState {
     setShowPermissionBanner(false);
   }, []);
 
-  const currentLat = userCoords?.lat ?? -6.3115;
-  const currentLng = userCoords?.lng ?? 106.7452;
+  const currentLat = userCoords?.lat ?? CIPUTAT_DISTRICT_CENTER.lat;
+  const currentLng = userCoords?.lng ?? CIPUTAT_DISTRICT_CENTER.lng;
 
   const isInCiputat = userCoords ? checkIsInCiputat(userCoords.lat, userCoords.lng) : false;
   const nearestKelurahan = findNearestKelurahan(currentLat, currentLng);
   const nearestLandmark = findNearestLandmark(currentLat, currentLng);
-  const detectedKelurahan = userCoords ? findNearestKelurahan(userCoords.lat, userCoords.lng) : null;
+  const detectedKelurahan = userCoords ? detectKelurahanInPolygon(userCoords.lat, userCoords.lng) : null;
   const detectedLandmark = userCoords ? findNearestLandmark(userCoords.lat, userCoords.lng) : null;
 
   return {

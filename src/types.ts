@@ -116,7 +116,17 @@ export interface ReportItem {
   };
   reporterName: string;
   reporterPhone?: string;
+  reporterPhoneMasked?: string;
+  hasReporterPhone?: boolean;
+  reporterId?: string | null;
   isAnonymous: boolean;
+  identityMode?: IdentityMode;
+  contactVerificationStatus?: ContactVerificationStatus;
+  contactVerifiedAt?: string;
+  whatsappUpdatesConsent?: boolean;
+  whatsappUpdatesConsentAt?: string;
+  submissionSource?: string;
+  hasTrackingToken?: boolean;
   photoUrl: string; // Primary photo URL (empty string if no photo attached)
   photos?: ReportPhoto[]; // Multiple reporter evidence photos
   resolvedPhotoUrl?: string;
@@ -130,13 +140,211 @@ export interface ReportItem {
   delayReason?: string;
   rejectionReason?: string;
   assignedDepartment?: string;
+  assignedStaffId?: string;
+  assignedStaffName?: string;
   officerName?: string; // Publicly displayable officer/coordinator name if available
   adminNotes?: string; // Public-facing status progress note
   internalNotes?: string; // Internal officer/audit notes (never exposed publicly)
   timeline: ReportTimelineStep[];
   feedback?: UserFeedback;
   upvotes: number;
+  hasSupported?: boolean;
   verification?: FakeReportVerification;
+}
+
+export type StaffRole =
+  | 'SUPER_ADMIN'
+  | 'ADMIN_POSKO'
+  | 'VERIFIKATOR'
+  | 'PETUGAS_LAPANGAN';
+
+export type StaffSection =
+  | 'dashboard'
+  | 'pengaduan_semua'
+  | 'pengaduan_baru'
+  | 'pengaduan_verifikasi'
+  | 'pengaduan_karantina'
+  | 'penanganan_disposisi'
+  | 'penanganan_proses'
+  | 'penanganan_menunggu'
+  | 'penanganan_terlambat'
+  | 'penanganan_selesai'
+  | 'pelapor_daftar'
+  | 'pelapor_riwayat'
+  | 'peta'
+  | 'statistik'
+  | 'notifikasi'
+  | 'admin_petugas'
+  | 'admin_role'
+  | 'admin_audit'
+  | 'admin_pengaturan';
+
+export interface StaffUser {
+  id: string;
+  username: string;
+  fullName: string;
+  role: StaffRole;
+  department?: string;
+  isActive: boolean;
+  isPinSession?: boolean;
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt?: string;
+}
+
+export type IdentityMode = 'identified' | 'anonymous_public' | 'fully_anonymous';
+
+export type ContactVerificationStatus =
+  | 'none'
+  | 'unverified'
+  | 'whatsapp_otp_verified';
+
+export interface CitizenReporterSummary {
+  id_pelapor: string;
+  nama_pelapor: string;
+  is_anonymous_profile: boolean;
+  no_telepon_masked: string | null;
+  has_phone: boolean;
+  phone_verified_at: string | null;
+  contact_verification_status: ContactVerificationStatus;
+  jumlah_laporan: number;
+  laporan_terakhir_id: string | null;
+  laporan_terakhir_judul: string | null;
+  laporan_terakhir_at: string | null;
+  laporan_terakhir_iso: string | null;
+  kelurahan_list: KelurahanCiputat[];
+  kategori_list: ReportCategory[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CitizenReporterDetail extends CitizenReporterSummary {
+  reports: ReportItem[];
+}
+
+export interface WhatsAppOtpClientStatus {
+  mode: 'real_whatsapp' | 'dev_mock' | 'unconfigured_blocked';
+  provider: 'meta_cloud_api' | 'mock_dev';
+  isProduction: boolean;
+  isSimulation: boolean;
+  realWhatsAppReady: boolean;
+  persistentDbReady: boolean;
+  templateApproved: boolean;
+  templateNameConfigured: boolean;
+  templateLanguage: string;
+  ttlSeconds: number;
+  resendCooldownSeconds: number;
+  maxAttempts: number;
+  maxSendsPerWindow: number;
+  missingRequirements: string[];
+  statusMessage: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  createdAtIso: string;
+  actorId: string;
+  actorName: string;
+  actorRole: StaffRole | 'SYSTEM_OTP';
+  action: string;
+  targetType: 'report' | 'reporter' | 'staff' | 'system' | 'session' | 'otp';
+  targetId?: string;
+  details: string;
+  ip?: string;
+}
+
+export interface SystemSettings {
+  serviceAreaName: string;
+  autoQuarantineThreshold: number;
+  defaultSlaDays: number;
+  allowAnonymousContact: boolean;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface StorageStatusInfo {
+  databaseEngine: 'local_json' | 'vercel_ephemeral_tmp' | 'postgres';
+  photoStorage: 'local_disk' | 'vercel_ephemeral_tmp' | 'vercel_blob_private' | 's3_private';
+  isPersistentOnVercel: boolean;
+  dataDirLabel: string;
+  note: string;
+}
+
+export type PreflightItemStatus = 'READY' | 'NOT CONFIGURED' | 'INVALID' | 'NEEDS REVIEW';
+
+export interface PreflightCheckItem {
+  id:
+    | 'postgresql_connection'
+    | 'database_schema'
+    | 'migration_status'
+    | 'legacy_data_integrity'
+    | 'photo_storage'
+    | 'whatsapp_provider'
+    | 'system_user_token'
+    | 'phone_number_id'
+    | 'authentication_template'
+    | 'otp_hash_secret'
+    | 'phone_encryption_key'
+    | 'webhook_verification'
+    | 'rate_limit_storage';
+  order: number;
+  label: string;
+  category: 'database' | 'media' | 'whatsapp' | 'security';
+  status: PreflightItemStatus;
+  summary: string;
+  actionHint?: string;
+  meta?: Record<string, string | number | boolean | null>;
+}
+
+export interface ProductionPreflightReport {
+  checkedAt: string;
+  environment: 'production' | 'development';
+  isVercel: boolean;
+  overall: {
+    databaseReady: boolean;
+    mediaReady: boolean;
+    whatsappOtpProductionReady: boolean;
+    canCutoverProduction: boolean;
+    readyCount: number;
+    totalCount: number;
+    countsByStatus: Record<PreflightItemStatus, number>;
+  };
+  items: PreflightCheckItem[];
+  requiredEnvChecklist: Array<{
+    name: string;
+    group: 'database' | 'media' | 'whatsapp' | 'security';
+    configured: boolean;
+    requiredForProduction: boolean;
+    purpose: string;
+  }>;
+}
+
+export interface StaffDashboardSummary {
+  counts: {
+    total: number;
+    baru: number;
+    menungguVerifikasi: number;
+    disposisiDinas: number;
+    dalamPenanganan: number;
+    menungguTindakLanjut: number;
+    terlambat: number;
+    selesai: number;
+    karantina: number;
+    unreadNotifications: number;
+    totalPelaporTerdaftar: number;
+    totalLaporanAnonimTanpaIdentitas: number;
+  };
+  monthlyStats: { month: string; label: string; count: number; resolved: number }[];
+  categoryStats: { category: ReportCategory; label: string; count: number }[];
+  kelurahanStats: { kelurahan: KelurahanCiputat; count: number; resolved: number }[];
+  averageResolutionHours: number | null;
+  recentReports: ReportItem[];
+  verificationQueue: ReportItem[];
+  overdueReports: ReportItem[];
+  recentActivities: AuditLogEntry[];
+  storageStatus: StorageStatusInfo;
+  generatedAt: string;
 }
 
 export type ThemeAccent = 'emerald' | 'blue' | 'amber' | 'violet';

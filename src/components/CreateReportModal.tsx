@@ -4,52 +4,54 @@ import confetti from 'canvas-confetti';
 import { 
   X, 
   Upload, 
-  MapPin, 
   Camera, 
-  CameraOff,
   AlertTriangle, 
   CheckCircle2, 
   Send, 
   ShieldAlert, 
   Image as ImageIcon,
-  Compass,
   FileText,
   User,
-  Phone,
   EyeOff,
-  Hammer,
   Trash2,
-  Waves,
   Building2,
   Users,
   ShieldCheck,
   Info,
-  HelpCircle,
-  Lock,
   FlipHorizontal,
   RefreshCw,
   AlertCircle,
   Check,
   Layers,
-  Lightbulb
+  Lightbulb,
+  Copy,
+  KeyRound,
+  ExternalLink,
+  Lock
 } from 'lucide-react';
-import { ReportItem, ReportCategory, KelurahanCiputat, ThemeAccent, ReportPhoto } from '../types';
-import { REPORT_CATEGORIES_HIERARCHY } from '../data/cigapConstants';
-import { verifyReportAuthenticity } from '../utils/fakeReportVerifier';
-import { uploadReportPhoto, CreateReportPayload } from '../utils/cigapApi';
+import { ReportItem, ReportCategory, KelurahanCiputat, ThemeAccent, ReportPhoto, IdentityMode } from '../types';
+import { REPORT_CATEGORIES_HIERARCHY, STATUS_LABELS } from '../data/cigapConstants';
+import { uploadReportPhoto, CreateReportPayload, CreateReportResponse } from '../utils/cigapApi';
 import { formatWibNow } from '../utils/reportHelpers';
 import { AntiFraudInfoModal } from './AntiFraudInfoModal';
 import { CiputatLiveLocationPicker } from './CiputatLiveLocationPicker';
+import { ReporterIdentitySection, VerifiedPhoneState } from './ReporterIdentitySection';
 import { getThemeColors } from '../utils/themeColors';
+import {
+  CIPUTAT_DISTRICT_CENTER,
+  detectKelurahanInPolygon,
+  SERVICE_AREA_OUTSIDE_MESSAGE,
+  validateCiputatCoordinate,
+} from '../utils/ciputatGeo';
 
 interface CreateReportModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSubmitReport: (newReport: CreateReportPayload) => Promise<ReportItem>;
+  onSubmitReport: (newReport: CreateReportPayload) => Promise<CreateReportResponse>;
+  onTrackSubmittedReport?: (reportId: string) => void;
   initialCategory?: ReportCategory;
   initialSubtype?: string;
   elderlyMode?: boolean;
-  existingReports?: ReportItem[];
   accent?: ThemeAccent;
 }
 
@@ -57,10 +59,10 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
   isOpen,
   onClose,
   onSubmitReport,
+  onTrackSubmittedReport,
   initialCategory,
   initialSubtype,
   elderlyMode,
-  existingReports = [],
   accent = 'blue',
 }) => {
   const themeColors = getThemeColors(accent);
@@ -68,11 +70,17 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
   const [subtype, setSubtype] = useState<string>(initialSubtype || '');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [kelurahan, setKelurahan] = useState<KelurahanCiputat>('Ciputat');
+  const [kelurahan, setKelurahan] = useState<KelurahanCiputat>(
+    () =>
+      detectKelurahanInPolygon(CIPUTAT_DISTRICT_CENTER.lat, CIPUTAT_DISTRICT_CENTER.lng) ||
+      'Ciputat'
+  );
   const [locationName, setLocationName] = useState('');
   const [reporterName, setReporterName] = useState('');
   const [reporterPhone, setReporterPhone] = useState('');
-  const [isAnonymous, setIsAnonymous] = useState(false);
+  const [identityMode, setIdentityMode] = useState<IdentityMode>('identified');
+  const [verifiedPhone, setVerifiedPhone] = useState<VerifiedPhoneState | null>(null);
+  const [whatsappUpdatesConsent, setWhatsappUpdatesConsent] = useState(false);
   
   // Multi-photo states (stored on backend /uploads/)
   const [photos, setPhotos] = useState<ReportPhoto[]>([]);
@@ -80,7 +88,6 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
   const [isUploading, setIsUploading] = useState(false);
   const [photoError, setPhotoError] = useState<string | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
-  const photoUrl = photos[0]?.url || '';
 
   // Live Camera states
   const [isCameraActive, setIsCameraActive] = useState(false);
@@ -92,22 +99,41 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const submissionKeyRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `sub-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  );
 
   const [isHonestyChecked, setIsHonestyChecked] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submittedReceipt, setSubmittedReceipt] = useState<{
+    report: ReportItem;
+    trackingToken?: string;
+  } | null>(null);
+  const [copiedField, setCopiedField] = useState<'ticket' | 'token' | null>(null);
   const [isAntiFraudModalOpen, setIsAntiFraudModalOpen] = useState(false);
   const [isChangingCategory, setIsChangingCategory] = useState<boolean>(!initialCategory);
   const [selectedCoords, setSelectedCoords] = useState<{ lat: number; lng: number }>({
-    lat: -6.3115,
-    lng: 106.7452,
+    lat: CIPUTAT_DISTRICT_CENTER.lat,
+    lng: CIPUTAT_DISTRICT_CENTER.lng,
   });
+
+  const locationValidation = validateCiputatCoordinate(selectedCoords.lat, selectedCoords.lng);
+  const isLocationOutsideServiceArea = locationValidation.status === 'outside';
 
   // Sync initialCategory & initialSubtype when modal opens or props change
   useEffect(() => {
     if (isOpen) {
       setSubmitError(null);
       setIsSubmitting(false);
+      setSubmittedReceipt(null);
+      setCopiedField(null);
+      submissionKeyRef.current =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `sub-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       if (initialCategory) {
         setCategory(initialCategory);
         setIsChangingCategory(false);
@@ -310,20 +336,6 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
     }
   };
 
-  const liveVerification = React.useMemo(() => {
-    return verifyReportAuthenticity({
-      title,
-      description,
-      category,
-      kelurahan,
-      coordinates: selectedCoords,
-      photoUrl,
-      reporterPhone,
-      isAnonymous,
-      existingReports,
-    });
-  }, [title, description, category, kelurahan, selectedCoords, photoUrl, reporterPhone, isAnonymous, existingReports]);
-
   if (!isOpen) return null;
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -418,6 +430,11 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
       return;
     }
 
+    if (isLocationOutsideServiceArea) {
+      setSubmitError(SERVICE_AREA_OUTSIDE_MESSAGE);
+      return;
+    }
+
     if (!isHonestyChecked) {
       setPhotoError('Mohon centang pernyataan komitmen kebenaran laporan sebelum mengirim.');
       return;
@@ -425,50 +442,38 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
 
     const finalPhotos = photos;
     const finalPrimaryPhoto = finalPhotos[0]?.url || '';
-    const isFlagged = liveVerification.isSuspectedFake;
-    const nowWib = formatWibNow();
-    const nowIso = new Date().toISOString();
+
+    const effectiveIsAnonymous =
+      identityMode === 'anonymous_public' || identityMode === 'fully_anonymous';
+    const trimmedPhone = identityMode === 'fully_anonymous' ? '' : reporterPhone.trim();
+    const activeVerificationGrant =
+      verifiedPhone && trimmedPhone && verifiedPhone.phoneInput === trimmedPhone
+        ? verifiedPhone.grant
+        : undefined;
 
     const reportPayload: CreateReportPayload = {
       title: title.trim(),
       description:
         description.trim() ||
-        `Laporan keluhan warga terkait masalah ${category.replace('_', ' ')} (${subtype || 'Umum'}) di wilayah ${locationName}, Ciputat.`,
+        `Laporan keluhan warga terkait masalah ${category.replace(/_/g, ' ')} (${subtype || 'Umum'}) di wilayah ${locationName}, Ciputat.`,
       category,
       subtype: subtype.trim() || undefined,
-      status: isFlagged ? 'ditolak' : 'diterima',
       kelurahan,
       locationName: locationName.trim(),
       coordinates: selectedCoords,
-      reporterName: isAnonymous ? 'Warga Anonim' : (reporterName.trim() || 'Warga Ciputat'),
-      reporterPhone: isAnonymous ? undefined : reporterPhone.trim() || undefined,
-      isAnonymous,
+      reporterName:
+        identityMode === 'fully_anonymous'
+          ? 'Warga Anonim'
+          : reporterName.trim() || (effectiveIsAnonymous ? 'Warga Anonim' : 'Warga Ciputat'),
+      reporterPhone: trimmedPhone || undefined,
+      isAnonymous: effectiveIsAnonymous,
+      identityMode,
+      whatsappVerificationGrant: activeVerificationGrant,
+      whatsappUpdatesConsent: Boolean(trimmedPhone) && whatsappUpdatesConsent,
       photoUrl: finalPrimaryPhoto,
       photos: finalPhotos,
-      createdAt: nowWib,
-      createdAtIso: nowIso,
-      updatedAt: nowWib,
-      estimatedCompletion: isFlagged ? 'Dibatalkan (Karantina Hoaks)' : undefined,
-      rejectionReason: isFlagged ? liveVerification.reasons.join('; ') : undefined,
-      assignedDepartment: isFlagged ? 'Tim Audit Anti-Fraud Posko CIGAP' : 'Posko Pelayanan Cepat Tanggap Ciputat',
-      adminNotes: isFlagged
-        ? `PERINGATAN SISTEM: Terdeteksi skor validitas rendah (${liveVerification.trustScore}%). Laporan dikarantina untuk audit posko. Alasan: ${liveVerification.reasons.join('; ')}`
-        : `Laporan baru diterima dari kanal warga. Terverifikasi sistem validitas awal (Skor Keaslian: ${liveVerification.trustScore}%).`,
-      upvotes: 1,
-      verification: liveVerification,
-      timeline: [
-        {
-          id: 't-init-' + Date.now(),
-          status: isFlagged ? 'ditolak' : 'diterima',
-          title: isFlagged ? 'Laporan Ditolak (Karantina Audit)' : 'Laporan Diterima',
-          description: isFlagged
-            ? 'Laporan dikarantina karena indikasi ketidaksesuaian data (Skor Validitas: ' + liveVerification.trustScore + '%).'
-            : 'Laporan Anda sedang didaftarkan ke basis data CIGAP dengan nomor tiket resmi dari server.',
-          timestamp: nowWib,
-          createdAtIso: nowIso,
-          actor: 'Sistem Portal CIGAP',
-        },
-      ],
+      honestyDeclared: isHonestyChecked,
+      clientSubmissionKey: submissionKeyRef.current,
     };
 
     setIsSubmitting(true);
@@ -476,7 +481,7 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
     setPhotoError(null);
 
     try {
-      await onSubmitReport(reportPayload);
+      const response = await onSubmitReport(reportPayload);
 
       // Confetti effect only after server confirms official report ID
       try {
@@ -490,11 +495,20 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
         // ignore in environments without canvas
       }
 
+      stopCameraStream();
+      setSubmittedReceipt({
+        report: response.report,
+        trackingToken: response.trackingToken,
+      });
       setPhotos([]);
       setTitle('');
       setDescription('');
       setLocationName('');
-      onClose();
+      setReporterName('');
+      setReporterPhone('');
+      setIdentityMode('identified');
+      setVerifiedPhone(null);
+      setWhatsappUpdatesConsent(false);
     } catch (err) {
       const msg =
         err instanceof Error && err.message
@@ -505,6 +519,16 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
       );
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handleCopyText = async (value: string, field: 'ticket' | 'token') => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedField(field);
+      setTimeout(() => setCopiedField((prev) => (prev === field ? null : prev)), 2000);
+    } catch {
+      // ignore clipboard errors
     }
   };
 
@@ -525,17 +549,19 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
         <div className="p-4 sm:p-6 bg-gradient-to-r from-slate-900 via-blue-900 to-sky-800 text-white flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2.5 sm:gap-3">
             <div className="p-2.5 sm:p-3 rounded-2xl bg-white/20 backdrop-blur-md text-white border border-white/30 shrink-0">
-              <Camera size={22} className="sm:w-6 sm:h-6" />
+              {submittedReceipt ? <CheckCircle2 size={22} className="sm:w-6 sm:h-6 text-emerald-300" /> : <Camera size={22} className="sm:w-6 sm:h-6" />}
             </div>
             <div>
               <span className="text-[10px] sm:text-[11px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-full bg-amber-400/25 text-amber-300 border border-amber-400/40">
-                Tanpa Perlu Login
+                {submittedReceipt ? 'Tiket Resmi Terbit' : 'Tanpa Perlu Login'}
               </span>
               <h2 className={`${elderlyMode ? 'text-xl sm:text-2xl' : 'text-base sm:text-xl'} font-bold text-white leading-tight`}>
-                Buat Laporan Pengaduan Baru
+                {submittedReceipt ? 'Laporan berhasil dikirim!' : 'Buat Laporan Pengaduan Baru'}
               </h2>
               <p className="text-[11px] sm:text-xs text-white/80 line-clamp-1">
-                Sampaikan masalah fasilitas lingkungan di Ciputat secara langsung
+                {submittedReceipt
+                  ? 'Simpan nomor tiket dan token pelacakan rahasia Anda di bawah ini'
+                  : 'Sampaikan masalah fasilitas lingkungan di Ciputat secara langsung'}
               </p>
             </div>
           </div>
@@ -547,7 +573,128 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
           </button>
         </div>
 
-        {/* Form Container */}
+        {/* Post-Submit Confirmation Screen (Guest Reporting Receipt + Secret Tracking Token) */}
+        {submittedReceipt ? (
+          <div className="p-5 sm:p-6 space-y-5 overflow-y-auto flex-1">
+            <div className="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 flex items-start gap-3">
+              <CheckCircle2 size={22} className="text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <h3 className="text-base font-extrabold text-emerald-900 dark:text-emerald-200">
+                  Laporan berhasil dikirim!
+                </h3>
+                <p className="text-xs text-emerald-800 dark:text-emerald-300 leading-relaxed">
+                  Pengaduan Anda telah tercatat pada basis data Posko CiGap Kecamatan Ciputat. Gunakan nomor tiket atau token pelacakan rahasia untuk memantau perkembangan penanganan.
+                </p>
+              </div>
+            </div>
+
+            {/* Official Ticket ID & Secret Tracking Token */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Nomor Tiket Resmi
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-lg font-black font-mono text-slate-900 dark:text-white tracking-tight">
+                    {submittedReceipt.report.id}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyText(submittedReceipt.report.id, 'ticket')}
+                    className="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedField === 'ticket' ? <Check size={13} className="text-emerald-600" /> : <Copy size={13} />}
+                    <span>{copiedField === 'ticket' ? 'Tersalin' : 'Salin'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {submittedReceipt.trackingToken && (
+                <div className="p-4 rounded-2xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 space-y-2">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300 flex items-center gap-1">
+                    <KeyRound size={12} />
+                    <span>Token Pelacakan Rahasia (Tampil 1x)</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs sm:text-sm font-black font-mono text-amber-950 dark:text-amber-100 break-all">
+                      {submittedReceipt.trackingToken}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyText(submittedReceipt.trackingToken!, 'token')}
+                      className="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                    >
+                      {copiedField === 'token' ? <Check size={13} className="text-emerald-600" /> : <Copy size={13} />}
+                      <span>{copiedField === 'token' ? 'Tersalin' : 'Salin'}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {submittedReceipt.trackingToken && (
+              <div className="p-3.5 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 text-xs text-sky-900 dark:text-sky-200 flex items-start gap-2">
+                <Lock size={15} className="shrink-0 mt-0.5 text-sky-600 dark:text-sky-400" />
+                <p className="leading-relaxed">
+                  <strong>Penting:</strong> Salin atau tangkap layar <strong>Token Pelacakan Rahasia</strong> ini sekarang. Demi keamanan, token ini hanya ditampilkan satu kali dan tidak dikirim otomatis melalui pesan WhatsApp.
+                </p>
+              </div>
+            )}
+
+            {/* Report Summary */}
+            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
+              <div className="font-bold uppercase tracking-wider text-slate-400 text-[11px]">
+                Ringkasan Laporan
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <span className="text-slate-500 block">Judul Laporan</span>
+                  <span className="font-bold text-slate-900 dark:text-white">{submittedReceipt.report.title}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Tanggal & Waktu Kirim</span>
+                  <span className="font-bold text-slate-900 dark:text-white">{submittedReceipt.report.createdAt}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Lokasi / Wilayah</span>
+                  <span className="font-bold text-slate-900 dark:text-white">
+                    {submittedReceipt.report.locationName} (Kel. {submittedReceipt.report.kelurahan})
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Status Awal</span>
+                  <span className="font-bold text-sky-700 dark:text-sky-400">
+                    {STATUS_LABELS[submittedReceipt.report.status]?.label || submittedReceipt.report.status}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Next Actions */}
+            <div className="pt-2 flex flex-col sm:flex-row items-center justify-end gap-2.5 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={handleCloseModal}
+                className="w-full sm:w-auto px-5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                Tutup
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = submittedReceipt.report.id;
+                  handleCloseModal();
+                  onTrackSubmittedReport?.(id);
+                }}
+                className={`w-full sm:w-auto px-6 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold ${themeColors.primaryBtn} text-white shadow-md inline-flex items-center justify-center gap-2 cursor-pointer`}
+              >
+                <ExternalLink size={15} />
+                <span>Lacak Laporan Sekarang</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+        /* Form Container */
         <form onSubmit={handleSubmit} className="p-4 sm:p-6 space-y-4 sm:space-y-5 overflow-y-auto flex-1">
           {/* 1. Pilih Kategori Masalah (Supertype: Kategori Laporan) */}
           <div className="space-y-3 p-3.5 sm:p-4 rounded-2xl bg-slate-50/80 dark:bg-slate-800/40 border border-slate-200/80 dark:border-slate-800">
@@ -1006,176 +1153,61 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
             />
           </div>
 
-          {/* 5. Identitas Pelapor (Bisa Anonim - Tanpa Login!) */}
-          <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <User size={16} className="text-sky-600" />
-                <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                  5. Identitas Pelapor (Opsional)
-                </span>
-              </div>
+          {/* 5. Identitas Pelapor (3 Mode Transparan + Verifikasi WhatsApp OTP Opsional) */}
+          <ReporterIdentitySection
+            identityMode={identityMode}
+            onIdentityModeChange={setIdentityMode}
+            reporterName={reporterName}
+            onReporterNameChange={setReporterName}
+            reporterPhone={reporterPhone}
+            onReporterPhoneChange={setReporterPhone}
+            verifiedPhone={verifiedPhone}
+            onVerifiedPhoneChange={setVerifiedPhone}
+            whatsappUpdatesConsent={whatsappUpdatesConsent}
+            onWhatsappUpdatesConsentChange={setWhatsappUpdatesConsent}
+            elderlyMode={elderlyMode}
+          />
 
-              {/* Anonymous Toggle */}
-              <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={isAnonymous}
-                  onChange={(e) => setIsAnonymous(e.target.checked)}
-                  className="rounded text-sky-600 focus:ring-sky-500"
-                />
-                <EyeOff size={14} className="text-slate-500" />
-                <span>Lapor Secara Anonim</span>
-              </label>
+          {/* 6. Pernyataan Pelapor */}
+          <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 space-y-2.5">
+            <div className="flex items-center gap-2">
+              <ShieldCheck size={16} className="text-sky-600 shrink-0" />
+              <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                Pernyataan Pelapor
+              </span>
+              <span className="text-rose-500 text-xs font-bold">*</span>
             </div>
 
-            {!isAnonymous ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                <div>
-                  <input
-                    type="text"
-                    value={reporterName}
-                    onChange={(e) => setReporterName(e.target.value)}
-                    placeholder="Nama Lengkap Anda"
-                    className="w-full px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-xs focus:ring-2 focus:ring-sky-500 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <input
-                    type="tel"
-                    value={reporterPhone}
-                    onChange={(e) => setReporterPhone(e.target.value)}
-                    placeholder="No. WhatsApp / HP (Opsional)"
-                    className="w-full px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-xs focus:ring-2 focus:ring-sky-500 focus:outline-none"
-                  />
-                </div>
-              </div>
-            ) : (
-              <p className="text-xs text-sky-700 dark:text-sky-400 font-medium">
-                🔒 Mode Anonim Aktif: Nama dan nomor Anda tidak akan ditampilkan ke publik atau pihak mana pun.
-              </p>
-            )}
-          </div>
-
-          {/* 6. Sistem Verifikasi Keaslian & Anti-Laporan Palsu CIGAP */}
-          <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <div className="p-1.5 rounded-lg bg-sky-600 text-white">
-                  <ShieldCheck size={16} />
-                </div>
-                <div>
-                  <span className="text-xs font-bold text-slate-800 dark:text-slate-200 block leading-tight">
-                    Indikator Skor Keaslian (Trust Index CIGAP)
-                  </span>
-                  <span className="text-[10px] text-slate-500">
-                    Sistem otomatis memverifikasi GPS, integritas foto, dan anti-spam
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <span className={`text-xs font-black px-2.5 py-1 rounded-xl border ${
-                  liveVerification.trustScore >= 80
-                    ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-300 dark:border-sky-800'
-                    : liveVerification.trustScore >= 50
-                    ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-800'
-                    : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-800'
-                }`}>
-                  {liveVerification.trustScore}% • {liveVerification.trustScore >= 80 ? 'Sangat Kredibel' : liveVerification.trustScore >= 50 ? 'Cukup Kredibel' : 'Peringatan Hoaks'}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setIsAntiFraudModalOpen(true)}
-                  className="p-1 rounded-lg text-slate-400 hover:text-sky-600 hover:bg-white dark:hover:bg-slate-800 transition-colors"
-                  title="Pelajari Protokol Anti-Laporan Palsu"
-                >
-                  <HelpCircle size={16} />
-                </button>
-              </div>
-            </div>
-
-            {/* Progress bar */}
-            <div className="w-full bg-slate-200 dark:bg-slate-700 h-2 rounded-full overflow-hidden">
-              <div
-                className={`h-full transition-all duration-300 ${
-                  liveVerification.trustScore >= 80
-                    ? 'bg-gradient-to-r from-blue-700 to-sky-500'
-                    : liveVerification.trustScore >= 50
-                    ? 'bg-amber-500'
-                    : 'bg-rose-600'
-                }`}
-                style={{ width: `${liveVerification.trustScore}%` }}
-              />
-            </div>
-
-            {/* Micro checks pills */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[10px]">
-              <div className={`p-1.5 rounded-lg border flex items-center gap-1 font-semibold ${
-                liveVerification.checks.gpsRadiusValid
-                  ? themeColors.badge
-                  : 'bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 border-rose-200'
-              }`}>
-                {liveVerification.checks.gpsRadiusValid ? '✓' : '✗'} GPS Ciputat
-              </div>
-
-              <div className={`p-1.5 rounded-lg border flex items-center gap-1 font-semibold ${
-                liveVerification.checks.photoAuthenticity
-                  ? themeColors.badge
-                  : 'bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 border-amber-200'
-              }`}>
-                {liveVerification.checks.photoAuthenticity ? '✓' : '!'} Bukti Foto
-              </div>
-
-              <div className={`p-1.5 rounded-lg border flex items-center gap-1 font-semibold ${
-                liveVerification.checks.antiSpamScore >= 60
-                  ? themeColors.badge
-                  : 'bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 border-rose-200'
-              }`}>
-                {liveVerification.checks.antiSpamScore >= 60 ? '✓' : '✗'} Kualitas Narasi
-              </div>
-
-              <div className={`p-1.5 rounded-lg border flex items-center gap-1 font-semibold ${
-                liveVerification.checks.duplicateClusterRisk === 'rendah'
-                  ? themeColors.badge
-                  : 'bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 border-amber-200'
-              }`}>
-                {liveVerification.checks.duplicateClusterRisk === 'rendah' ? '✓' : '⚠'} Duplikasi
-              </div>
-            </div>
-
-            {/* Warning / Notice when duplicate or low score */}
-            {liveVerification.checks.duplicateClusterRisk !== 'rendah' && liveVerification.duplicateClusterReportId && (
-              <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
-                <AlertTriangle size={15} className="shrink-0 mt-0.5 text-amber-600" />
-                <span>
-                  <strong>Deteksi Duplikasi Cerdas:</strong> Ada laporan sejenis di radius dekat (#{liveVerification.duplicateClusterReportId}). Pengaduan Anda akan otomatis digabung sebagai penguat prioritas penanganan dinas!
-                </span>
-              </div>
-            )}
-
-            {liveVerification.isSuspectedFake && (
-              <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-200 flex items-start gap-2">
-                <ShieldAlert size={15} className="shrink-0 mt-0.5 text-rose-600" />
-                <span>
-                  <strong>Peringatan Verifikasi:</strong> Skor validitas berada di bawah 50%. Laporan dengan data tidak sinkron akan otomatis masuk ke karantina audit anti-hoaks sebelum ditindaklanjuti.
-                </span>
-              </div>
-            )}
-
-            {/* Checkbox Deklarasi Kejujuran */}
-            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex items-start gap-2.5">
+            <div className="flex items-start gap-2.5">
               <input
                 type="checkbox"
                 id="honesty-declaration"
                 checked={isHonestyChecked}
-                onChange={(e) => setIsHonestyChecked(e.target.checked)}
-                className="mt-0.5 rounded w-4 h-4 cursor-pointer"
+                onChange={(e) => {
+                  setIsHonestyChecked(e.target.checked);
+                  if (e.target.checked && photoError?.includes('pernyataan komitmen')) {
+                    setPhotoError(null);
+                  }
+                }}
+                className="mt-0.5 rounded w-4 h-4 text-sky-600 focus:ring-sky-500 cursor-pointer shrink-0"
               />
-              <label htmlFor="honesty-declaration" className="text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none leading-relaxed">
+              <label
+                htmlFor="honesty-declaration"
+                className="text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none leading-relaxed"
+              >
                 Saya menyatakan bahwa laporan ini adalah <strong>kejadian nyata di Ciputat</strong> dan bersedia mematuhi Perda Ketertiban Umum & UU ITE (Bebas Laporan Palsu / Hoaks).
               </label>
             </div>
+
+            {!isHonestyChecked && (
+              <div
+                role="alert"
+                className="text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1.5 pt-0.5"
+              >
+                <AlertCircle size={14} className="shrink-0" />
+                <span>Mohon centang pernyataan komitmen kebenaran laporan sebelum mengirim.</span>
+              </div>
+            )}
           </div>
 
           {/* Submission Error Alert with Retry */}
@@ -1206,17 +1238,17 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
           )}
 
           {/* Action Buttons */}
-          <div className="pt-2 flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-3 border-t border-slate-100 dark:border-slate-800">
+          <div className="pt-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-t border-slate-100 dark:border-slate-800">
             <button
               type="button"
               onClick={() => setIsAntiFraudModalOpen(true)}
               className={`text-xs ${themeColors.textAccent} hover:underline flex items-center justify-center sm:justify-start gap-1 font-semibold py-1`}
             >
               <Info size={13} />
-              Bagaimana CIGAP mencegah laporan palsu?
+              Bagaimana CiGap mencegah laporan palsu?
             </button>
 
-            <div className="flex flex-col-reverse sm:flex-row items-center gap-2 sm:gap-3 w-full sm:w-auto">
+            <div className="flex flex-col sm:flex-row items-center gap-2 sm:gap-3 w-full sm:w-auto">
               <button
                 type="button"
                 disabled={isSubmitting}
@@ -1226,12 +1258,12 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
                 Batal
               </button>
               <motion.button
-                whileHover={{ scale: isSubmitting ? 1 : 1.03 }}
-                whileTap={{ scale: isSubmitting ? 1 : 0.97 }}
+                whileHover={{ scale: isSubmitting || isLocationOutsideServiceArea ? 1 : 1.03 }}
+                whileTap={{ scale: isSubmitting || isLocationOutsideServiceArea ? 1 : 0.97 }}
                 type="submit"
-                disabled={!isHonestyChecked || isSubmitting}
+                disabled={!isHonestyChecked || isSubmitting || isLocationOutsideServiceArea}
                 className={`w-full sm:w-auto px-6 py-3 rounded-2xl text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 transition-all min-h-[44px] ${
-                  isHonestyChecked && !isSubmitting
+                  isHonestyChecked && !isSubmitting && !isLocationOutsideServiceArea
                     ? `${themeColors.primaryBtn} text-white shadow-lg cursor-pointer`
                     : 'bg-slate-300 dark:bg-slate-700 text-slate-500 cursor-not-allowed'
                 }`}
@@ -1244,13 +1276,14 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
                 ) : (
                   <>
                     <Send size={16} />
-                    <span>Kirim Laporan ke Posko CIGAP</span>
+                    <span>Kirim Laporan ke Posko CiGap</span>
                   </>
                 )}
               </motion.button>
             </div>
           </div>
         </form>
+        )}
       </motion.div>
 
       {/* Modal Edukasi Anti-Fraud */}
