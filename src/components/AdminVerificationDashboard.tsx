@@ -1235,6 +1235,22 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                           onChange={(e) => {
                             const file = e.target.files?.[0];
                             if (file) {
+                              if (!file.type.startsWith('image/')) {
+                                setResolvedUploadError('File yang dipilih harus berupa gambar (JPG, PNG, WEBP, atau GIF).');
+                                return;
+                              }
+                              if (file.size === 0) {
+                                setResolvedUploadError('File foto kosong atau rusak. Silakan pilih foto yang valid.');
+                                return;
+                              }
+                              if (file.size > 3 * 1024 * 1024) {
+                                setResolvedUploadError(
+                                  `Ukuran foto hasil terlalu besar (${(file.size / (1024 * 1024)).toFixed(
+                                    2
+                                  )} MB). Batas maksimal adalah 3 MB per foto agar aman diproses di server.`
+                                );
+                                return;
+                              }
                               setResolvedUploadError('');
                               const reader = new FileReader();
                               reader.onload = async () => {

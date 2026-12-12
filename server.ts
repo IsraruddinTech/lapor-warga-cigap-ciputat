@@ -61,10 +61,16 @@ import {
 } from './server/postgresRepo.ts';
 import {
   decodeAndValidateDataUrl,
+  deletePrivateMediaObject,
   extractMediaIdFromUrl,
   getMediaStorageStatus,
+  MAX_IMAGE_MB,
+  MediaStorageUnavailableError,
+  MediaValidationError,
+  processPendingMediaCleanups,
   readPrivateMediaObject,
   storePrivateMediaBuffer,
+  type PendingMediaCleanupRecord,
 } from './server/mediaStorage.ts';
 import { runProductionPreflightCheck } from './server/preflightChecker.ts';
 import { isHardenedCloudRuntime } from './server/runtimeEnv.ts';
@@ -142,6 +148,7 @@ interface CigapDatabase {
   idempotencyRecords?: IdempotencyRecord[];
   otpChallenges?: StoredOtpChallenge[];
   mediaObjects?: PgMediaObjectRecord[];
+  pendingMediaCleanups?: PendingMediaCleanupRecord[];
   webhookEventKeys?: string[];
   lastSequenceByYear?: Record<string, number>;
   lastReporterSeqByYear?: Record<string, number>;
@@ -261,6 +268,8 @@ const UPVOTE_RATE_LIMIT_MAX = 30;
 const UPVOTE_RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 menit
 const TRACKING_RATE_LIMIT_MAX = 30;
 const TRACKING_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000; // 5 menit
+const UPLOAD_RATE_LIMIT_MAX = 15;
+const UPLOAD_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000; // 10 menit
 const IDEMPOTENCY_TTL_MS = 10 * 60 * 1000; // 10 menit
 const MAX_AUDIT_LOGS = 2000;
 
@@ -1035,6 +1044,11 @@ function getAllowedOrigins(req: Request): Set<string> {
 }
 
 function isAllowedOrigin(req: Request): boolean {
+  const secFetchSite = (req.header('sec-fetch-site') || '').trim().toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    return false;
+  }
+
   const allowedOrigins = getAllowedOrigins(req);
   const originHeader = req.header('origin');
   if (typeof originHeader === 'string' && originHeader.trim() !== '') {
@@ -1277,6 +1291,9 @@ function loadDatabase(): CigapDatabase {
         )
       : [];
     const mediaObjects = Array.isArray(parsed.mediaObjects) ? parsed.mediaObjects : [];
+    const pendingMediaCleanups = Array.isArray(parsed.pendingMediaCleanups)
+      ? parsed.pendingMediaCleanups.slice(-500)
+      : [];
     const webhookEventKeys = Array.isArray(parsed.webhookEventKeys)
       ? parsed.webhookEventKeys.filter((k): k is string => typeof k === 'string').slice(-2000)
       : [];
@@ -1292,6 +1309,7 @@ function loadDatabase(): CigapDatabase {
       idempotencyRecords,
       otpChallenges,
       mediaObjects,
+      pendingMediaCleanups,
       webhookEventKeys,
       lastSequenceByYear,
       lastReporterSeqByYear: parsed.lastReporterSeqByYear || {},
@@ -1358,6 +1376,9 @@ function saveDatabase(database: CigapDatabase): void {
   database.mediaObjects = Array.isArray(database.mediaObjects)
     ? database.mediaObjects.slice(-2000)
     : [];
+  database.pendingMediaCleanups = Array.isArray(database.pendingMediaCleanups)
+    ? database.pendingMediaCleanups.slice(-500)
+    : [];
   database.webhookEventKeys = Array.isArray(database.webhookEventKeys)
     ? database.webhookEventKeys.slice(-2000)
     : [];
@@ -1411,7 +1432,7 @@ async function loadDatabaseUnified(): Promise<CigapDatabase> {
 
 async function saveDatabaseUnified(
   database: CigapDatabase,
-  options?: { deletedReportId?: string }
+  options?: { deletedReportId?: string; deletedMediaIds?: string[] }
 ): Promise<void> {
   if (isPostgresDriverEnabled()) {
     const pgSnapshot: PgDatabaseSnapshot = {
@@ -1478,6 +1499,9 @@ async function persistInlineDataUrlUnified(
   try {
     validated = decodeAndValidateDataUrl(dataUrl);
   } catch (valErr) {
+    if (valErr instanceof MediaValidationError) {
+      throw new InlineMediaStorageError(valErr.message, valErr.statusCode);
+    }
     throw new InlineMediaStorageError(
       valErr instanceof Error
         ? valErr.message
@@ -1504,6 +1528,12 @@ async function persistInlineDataUrlUnified(
       mediaRecord: stored.record,
     };
   } catch (err) {
+    if (err instanceof MediaValidationError) {
+      throw new InlineMediaStorageError(err.message, err.statusCode);
+    }
+    if (err instanceof MediaStorageUnavailableError) {
+      throw new InlineMediaStorageError(err.message, 503);
+    }
     const message =
       err instanceof Error
         ? err.message
@@ -1705,6 +1735,7 @@ export function createCigapServerApp(): express.Express {
   const loginAttempts = new Map<string, LoginAttemptRecord>();
   const upvoteRateLimits = new Map<string, UpvoteRateRecord>();
   const trackingRateLimits = new Map<string, UpvoteRateRecord>();
+  const uploadRateLimits = new Map<string, UpvoteRateRecord>();
 
   // Periodic cleanup of expired sessions & stale rate-limit records (long-running server only)
   if (!IS_VERCEL) {
@@ -1737,6 +1768,11 @@ export function createCigapServerApp(): express.Express {
       for (const [key, rec] of trackingRateLimits.entries()) {
         if (now - rec.windowStartMs > TRACKING_RATE_LIMIT_WINDOW_MS) {
           trackingRateLimits.delete(key);
+        }
+      }
+      for (const [key, rec] of uploadRateLimits.entries()) {
+        if (now - rec.windowStartMs > UPLOAD_RATE_LIMIT_WINDOW_MS) {
+          uploadRateLimits.delete(key);
         }
       }
     }, 10 * 60 * 1000).unref();
@@ -2400,20 +2436,82 @@ export function createCigapServerApp(): express.Express {
     });
   };
 
+  const checkGuestUploadRateLimit = async (
+    clientIp: string
+  ): Promise<{ allowed: boolean; retryAfterSeconds: number }> => {
+    const rawOverride = Number(process.env.CIGAP_UPLOAD_RATE_LIMIT_MAX || '');
+    const maxAllowed =
+      Number.isInteger(rawOverride) && rawOverride >= 1 && rawOverride <= 200
+        ? rawOverride
+        : UPLOAD_RATE_LIMIT_MAX;
+
+    if (isPostgresDriverEnabled()) {
+      const pgResult = await checkAndConsumePgRateLimit({
+        rateKey: `upload_ip:${clientIp}`,
+        windowMs: UPLOAD_RATE_LIMIT_WINDOW_MS,
+        maxRequests: maxAllowed,
+      });
+      return {
+        allowed: pgResult.allowed,
+        retryAfterSeconds: Math.max(1, pgResult.retryAfterSeconds || 60),
+      };
+    }
+
+    const nowMs = Date.now();
+    const existing = uploadRateLimits.get(clientIp);
+    if (!existing || nowMs - existing.windowStartMs >= UPLOAD_RATE_LIMIT_WINDOW_MS) {
+      uploadRateLimits.set(clientIp, { count: 1, windowStartMs: nowMs });
+      return { allowed: true, retryAfterSeconds: 0 };
+    }
+    if (existing.count >= maxAllowed) {
+      const remainingMs = Math.max(1000, UPLOAD_RATE_LIMIT_WINDOW_MS - (nowMs - existing.windowStartMs));
+      return { allowed: false, retryAfterSeconds: Math.ceil(remainingMs / 1000) };
+    }
+    existing.count += 1;
+    uploadRateLimits.set(clientIp, existing);
+    return { allowed: true, retryAfterSeconds: 0 };
+  };
+
   // Upload image file for citizen report evidence (public guest reporting -> private storage + signed preview URL)
   app.post('/api/uploads', async (req: Request, res: Response) => {
     try {
-      const { dataUrl, caption } = req.body as { dataUrl?: string; caption?: string };
+      if (!isAllowedOrigin(req)) {
+        res.status(403).json({ error: 'Origin permintaan unggahan foto tidak diizinkan.' });
+        return;
+      }
+
+      const rateStatus = await checkGuestUploadRateLimit(getClientIp(req));
+      if (!rateStatus.allowed) {
+        res.setHeader('Retry-After', String(rateStatus.retryAfterSeconds));
+        res.status(429).json({
+          error:
+            'Terlalu banyak permintaan unggahan foto dalam waktu singkat. Silakan tunggu beberapa menit sebelum mencoba lagi.',
+        });
+        return;
+      }
+
+      if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+        res.status(400).json({ error: 'Payload unggahan foto tidak valid.' });
+        return;
+      }
+
+      const { dataUrl, caption } = req.body as { dataUrl?: unknown; caption?: unknown };
       if (!dataUrl || typeof dataUrl !== 'string') {
         res.status(400).json({ error: 'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.' });
         return;
       }
+      if (caption !== undefined && typeof caption !== 'string') {
+        res.status(400).json({ error: 'Keterangan foto (caption) harus berupa teks.' });
+        return;
+      }
+      const safeCaption = typeof caption === 'string' ? caption.trim().slice(0, 300) || undefined : undefined;
 
       let validated: ReturnType<typeof decodeAndValidateDataUrl>;
       try {
         validated = decodeAndValidateDataUrl(dataUrl);
       } catch (valErr) {
-        res.status(400).json({
+        const statusCode = valErr instanceof MediaValidationError ? valErr.statusCode : 400;
+        res.status(statusCode).json({
           error:
             valErr instanceof Error
               ? valErr.message
@@ -2432,23 +2530,42 @@ export function createCigapServerApp(): express.Express {
         uploadsDir: getUploadsDir(),
         uploadedBy: 'citizen-guest',
       });
-      await persistMediaMetadata(stored.record);
+
+      try {
+        await persistMediaMetadata(stored.record);
+      } catch (metaErr) {
+        // Prevent half-written/orphaned object if metadata persistence fails
+        await deletePrivateMediaObject(stored.record, getUploadsDir(), {
+          maxRetries: 1,
+          retryDelayMs: 50,
+        }).catch(() => {});
+        console.error('Upload metadata persistence error:', metaErr);
+        res.status(503).json({
+          error: 'Gagal menyimpan metadata foto ke server. Unggahan dibatalkan, silakan coba kembali.',
+        });
+        return;
+      }
 
       res.status(201).json({
         id: stored.record.id,
         url: stored.proxyUrl,
-        caption: caption?.trim() || undefined,
+        caption: safeCaption,
         uploadedAt: formatWibNow(),
         storageProvider: stored.record.storageProvider,
         isPrivate: true,
       });
     } catch (err) {
+      if (err instanceof MediaValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      if (err instanceof MediaStorageUnavailableError) {
+        res.status(503).json({ error: err.message });
+        return;
+      }
       console.error('Upload error:', err);
-      res.status(500).json({
-        error:
-          err instanceof Error && err.message.includes('BLOB_READ_WRITE_TOKEN')
-            ? err.message
-            : 'Gagal menyimpan foto bukti ke penyimpanan server.',
+      res.status(503).json({
+        error: 'Layanan penyimpanan foto bukti sedang tidak tersedia. Silakan coba kembali.',
       });
     }
   });
@@ -2457,21 +2574,31 @@ export function createCigapServerApp(): express.Express {
   app.post('/api/admin/uploads', requireAdminAuth, async (req: Request, res: Response) => {
     try {
       const session = (req as Request & { staffSession?: StoredAdminSession }).staffSession;
+      if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+        res.status(400).json({ error: 'Payload unggahan foto petugas tidak valid.' });
+        return;
+      }
       const { dataUrl, caption, reportId } = req.body as {
-        dataUrl?: string;
-        caption?: string;
-        reportId?: string;
+        dataUrl?: unknown;
+        caption?: unknown;
+        reportId?: unknown;
       };
       if (!dataUrl || typeof dataUrl !== 'string') {
         res.status(400).json({ error: 'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.' });
         return;
       }
+      if (caption !== undefined && typeof caption !== 'string') {
+        res.status(400).json({ error: 'Keterangan foto harus berupa teks.' });
+        return;
+      }
+      const safeCaption = typeof caption === 'string' ? caption.trim().slice(0, 300) || undefined : undefined;
 
       let validated: ReturnType<typeof decodeAndValidateDataUrl>;
       try {
         validated = decodeAndValidateDataUrl(dataUrl);
       } catch (valErr) {
-        res.status(400).json({
+        const statusCode = valErr instanceof MediaValidationError ? valErr.statusCode : 400;
+        res.status(statusCode).json({
           error:
             valErr instanceof Error
               ? valErr.message
@@ -2491,19 +2618,40 @@ export function createCigapServerApp(): express.Express {
         reportId: typeof reportId === 'string' && reportId.trim() ? reportId.trim() : null,
         uploadedBy: session?.staffId || 'staff',
       });
-      await persistMediaMetadata(stored.record);
+
+      try {
+        await persistMediaMetadata(stored.record);
+      } catch (metaErr) {
+        await deletePrivateMediaObject(stored.record, getUploadsDir(), {
+          maxRetries: 1,
+          retryDelayMs: 50,
+        }).catch(() => {});
+        console.error('Admin upload metadata persistence error:', metaErr);
+        res.status(503).json({
+          error: 'Gagal menyimpan metadata foto petugas. Unggahan dibatalkan.',
+        });
+        return;
+      }
 
       res.status(201).json({
         id: stored.record.id,
         url: stored.proxyUrl,
-        caption: caption?.trim() || undefined,
+        caption: safeCaption,
         uploadedAt: formatWibNow(),
         storageProvider: stored.record.storageProvider,
         isPrivate: true,
       });
     } catch (err) {
+      if (err instanceof MediaValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      if (err instanceof MediaStorageUnavailableError) {
+        res.status(503).json({ error: err.message });
+        return;
+      }
       console.error('Admin upload error:', err);
-      res.status(500).json({ error: 'Gagal menyimpan foto hasil petugas ke penyimpanan server.' });
+      res.status(503).json({ error: 'Layanan penyimpanan foto hasil petugas sedang tidak tersedia.' });
     }
   });
 
@@ -2587,6 +2735,10 @@ export function createCigapServerApp(): express.Express {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.status(200).send(loaded.buffer);
     } catch (err) {
+      if (err instanceof MediaStorageUnavailableError) {
+        res.status(503).json({ error: err.message });
+        return;
+      }
       console.error('Media proxy error:', err);
       res.status(500).json({ error: 'Gagal memuat media dari penyimpanan privat.' });
     }
@@ -5249,20 +5401,72 @@ export function createCigapServerApp(): express.Express {
     }
   });
 
-  // Delete report (SUPER_ADMIN only + audit log)
+  // Delete report (SUPER_ADMIN only + audit log + safe post-commit single-object Blob cleanup)
   app.delete('/api/reports/:id', requireStaffAuth('canDeleteReport'), async (req: Request, res: Response) => {
     try {
       const session = (req as Request & { staffSession: StoredAdminSession }).staffSession;
       const reportId = req.params.id;
-      const found = await withDatabaseWriteLock(async () => {
-        const currentDb = await loadDatabaseUnified();
-        const beforeLen = currentDb.reports.length;
-        currentDb.reports = currentDb.reports.filter((r) => r.id !== reportId);
-        if (currentDb.reports.length === beforeLen) {
-          return false;
+
+      const collectReportMediaIds = (r: StoredReportItem): string[] => {
+        const ids: string[] = [];
+        const pMid = extractMediaIdFromUrl(r.photoUrl);
+        if (pMid) ids.push(pMid);
+        const rMid = extractMediaIdFromUrl(r.resolvedPhotoUrl);
+        if (rMid) ids.push(rMid);
+        for (const p of r.photos || []) {
+          const mid = extractMediaIdFromUrl(p?.url);
+          if (mid) ids.push(mid);
         }
+        for (const step of r.timeline || []) {
+          const mid = extractMediaIdFromUrl(step?.photoUrl);
+          if (mid) ids.push(mid);
+        }
+        return ids;
+      };
+
+      const outcome = await withDatabaseWriteLock(async () => {
+        const currentDb = await loadDatabaseUnified();
+        const targetReport = currentDb.reports.find((r) => r.id === reportId);
+        if (!targetReport) {
+          return { found: false as const, unreferencedMedia: [] as PgMediaObjectRecord[] };
+        }
+
+        const remainingReports = currentDb.reports.filter((r) => r.id !== reportId);
+
+        // 1. Identify media IDs owned/referenced by targetReport
+        const targetMediaIds = new Set<string>(collectReportMediaIds(targetReport));
+        for (const m of currentDb.mediaObjects || []) {
+          if (m.reportId === reportId) {
+            targetMediaIds.add(m.id);
+          }
+        }
+
+        // 2. Cross-reference ALL remaining reports so shared media is NEVER deleted
+        const referencedByOtherReports = new Set<string>();
+        for (const other of remainingReports) {
+          for (const mid of collectReportMediaIds(other)) {
+            referencedByOtherReports.add(mid);
+          }
+        }
+
+        // 3. Only delete metadata & physical objects strictly unreferenced by any other report
+        const unreferencedMedia = (currentDb.mediaObjects || []).filter(
+          (m) =>
+            targetMediaIds.has(m.id) &&
+            !referencedByOtherReports.has(m.id) &&
+            m.storageProvider !== 'static_asset'
+        );
+        const deletedMediaIdSet = new Set(unreferencedMedia.map((m) => m.id));
+        const deletedMediaIds = Array.from(deletedMediaIdSet);
+
+        // 4. Commit database mutation FIRST before touching external object storage
+        currentDb.reports = remainingReports;
         currentDb.notifications = currentDb.notifications.filter((n) => n.reportId !== reportId);
         currentDb.supports = (currentDb.supports || []).filter((s) => s.reportId !== reportId);
+        currentDb.mediaObjects = (currentDb.mediaObjects || [])
+          .filter((m) => !deletedMediaIdSet.has(m.id))
+          .map((m) => (m.reportId === reportId ? { ...m, reportId: null } : m));
+
         appendAuditLog(currentDb, {
           actorId: session.staffId,
           actorName: session.fullName,
@@ -5270,21 +5474,111 @@ export function createCigapServerApp(): express.Express {
           action: 'REPORT_DELETED',
           targetType: 'report',
           targetId: reportId,
-          details: `Menghapus laporan #${reportId}.`,
+          details: `Menghapus laporan #${reportId}${
+            deletedMediaIds.length > 0
+              ? ` (${deletedMediaIds.length} objek media terkait dijadwalkan bersih)`
+              : ''
+          }.`,
           ip: getClientIp(req),
         });
-        await saveDatabaseUnified(currentDb, { deletedReportId: reportId });
+
+        await saveDatabaseUnified(currentDb, {
+          deletedReportId: reportId,
+          deletedMediaIds,
+        });
         db = currentDb;
-        return true;
+        return { found: true as const, unreferencedMedia };
       });
 
-      if (!found) {
+      if (!outcome.found) {
         res.status(404).json({ error: `Laporan #${reportId} tidak ditemukan.` });
         return;
       }
 
+      // 5. Post-commit physical single-object cleanup (external failures NEVER break report deletion)
+      let deletedCount = 0;
+      const retryQueueAdditions: PendingMediaCleanupRecord[] = [];
+      const uploadsDir = getUploadsDir();
+
+      for (const mediaRec of outcome.unreferencedMedia) {
+        const cleanupRes = await deletePrivateMediaObject(mediaRec, uploadsDir, {
+          maxRetries: 2,
+          retryDelayMs: 100,
+        });
+        if (cleanupRes.deleted) {
+          deletedCount += 1;
+        } else if (cleanupRes.retryable && mediaRec.storageProvider !== 'static_asset') {
+          const target =
+            mediaRec.storageProvider === 'vercel_blob'
+              ? mediaRec.originalUrl || mediaRec.blobPathname
+              : mediaRec.blobPathname;
+          retryQueueAdditions.push({
+            id: mediaRec.id,
+            storageProvider: mediaRec.storageProvider,
+            target,
+            reportId,
+            attempts: cleanupRes.attempts,
+            maxAttempts: 5,
+            lastError: cleanupRes.error || 'Gagal menghapus objek eksternal.',
+            queuedAt: new Date().toISOString(),
+            nextRetryAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+          });
+        }
+      }
+
+      // Persist failed external cleanups into retry queue (and opportunistically drain due retries)
+      if (retryQueueAdditions.length > 0) {
+        console.warn(
+          `[MediaCleanup] ${retryQueueAdditions.length} objek media dari laporan #${reportId} dijadwalkan untuk percobaan ulang penghapusan.`
+        );
+        if (!isPostgresDriverEnabled()) {
+          await withDatabaseWriteLock(async () => {
+            const latestDb = await loadDatabaseUnified();
+            const existingQueue = Array.isArray(latestDb.pendingMediaCleanups)
+              ? [...latestDb.pendingMediaCleanups]
+              : [];
+            const existingIds = new Set(existingQueue.map((q) => q.id));
+            for (const entry of retryQueueAdditions) {
+              if (!existingIds.has(entry.id)) {
+                existingQueue.push(entry);
+                existingIds.add(entry.id);
+              }
+            }
+            latestDb.pendingMediaCleanups = existingQueue;
+            await saveDatabaseUnified(latestDb);
+            db = latestDb;
+          }).catch(() => {});
+        }
+      } else if (!isPostgresDriverEnabled()) {
+        // Opportunistically process any previously queued due cleanups (non-blocking)
+        void withDatabaseWriteLock(async () => {
+          const latestDb = await loadDatabaseUnified();
+          if (!latestDb.pendingMediaCleanups || latestDb.pendingMediaCleanups.length === 0) {
+            return;
+          }
+          const processed = await processPendingMediaCleanups(
+            latestDb.pendingMediaCleanups,
+            uploadsDir,
+            { maxBatch: 5, retryDelayMs: 50 }
+          );
+          if (processed.succeededIds.length > 0 || processed.failedIds.length > 0) {
+            latestDb.pendingMediaCleanups = processed.remaining;
+            await saveDatabaseUnified(latestDb);
+            db = latestDb;
+          }
+        }).catch(() => {});
+      }
+
       broadcastEvent('report_deleted', { reportId });
-      res.json({ ok: true, reportId });
+      res.json({
+        ok: true,
+        reportId,
+        mediaCleanup: {
+          attempted: outcome.unreferencedMedia.length,
+          deleted: deletedCount,
+          queuedForRetry: retryQueueAdditions.length,
+        },
+      });
     } catch (err) {
       console.error('Delete report error:', err);
       res.status(500).json({ error: 'Gagal menghapus laporan.' });
@@ -5587,7 +5881,9 @@ export function createCigapServerApp(): express.Express {
       return;
     }
     if ((err as { type?: string })?.type === 'entity.too.large') {
-      res.status(413).json({ error: 'Ukuran payload melebihi batas server.' });
+      res.status(413).json({
+        error: `Ukuran file atau payload melebihi batas server (maksimal ${MAX_IMAGE_MB} MB per foto). Silakan kompres atau pilih foto yang lebih kecil.`,
+      });
       return;
     }
     console.error('Unhandled API error:', err);

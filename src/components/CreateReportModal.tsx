@@ -320,16 +320,12 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
       try {
         const uploaded = await uploadReportPhoto(dataUrl, 'Foto langsung dari kamera pelapor');
         setPhotos((prev) => [...prev, uploaded]);
-      } catch {
-        setPhotos((prev) => [
-          ...prev,
-          {
-            id: `ph-cam-${Date.now()}`,
-            url: dataUrl,
-            caption: 'Foto langsung dari kamera pelapor',
-            uploadedAt: formatWibNow(),
-          },
-        ]);
+      } catch (err) {
+        setPhotoError(
+          err instanceof Error
+            ? err.message
+            : 'Gagal mengunggah foto kamera ke server. Pastikan ukuran foto tidak melebihi 3 MB.'
+        );
       } finally {
         setIsUploading(false);
       }
@@ -360,8 +356,17 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
       return;
     }
 
-    if (file.size > 12 * 1024 * 1024) {
-      setPhotoError('Ukuran file foto maksimal 12MB. Silakan pilih foto dengan ukuran lebih kecil.');
+    if (file.size === 0) {
+      setPhotoError('File foto kosong atau rusak. Silakan pilih file gambar yang valid.');
+      return;
+    }
+
+    if (file.size > 3 * 1024 * 1024) {
+      setPhotoError(
+        `Ukuran file foto terlalu besar (${(file.size / (1024 * 1024)).toFixed(
+          2
+        )} MB). Batas maksimal adalah 3 MB per foto agar aman diproses di server. Silakan kompres atau pilih foto yang lebih kecil.`
+      );
       return;
     }
 
@@ -373,15 +378,12 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
       try {
         const uploaded = await uploadReportPhoto(dataUrl);
         setPhotos((prev) => [...prev.slice(0, 4), uploaded]);
-      } catch {
-        setPhotos((prev) => [
-          ...prev.slice(0, 4),
-          {
-            id: `ph-local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            url: dataUrl,
-            uploadedAt: formatWibNow(),
-          },
-        ]);
+      } catch (err) {
+        setPhotoError(
+          err instanceof Error
+            ? err.message
+            : 'Gagal mengunggah foto bukti ke server. Silakan coba kembali.'
+        );
       } finally {
         setIsUploading(false);
       }
@@ -1007,7 +1009,7 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
                         </div>
 
                         <div className="text-[11px] text-slate-400 pt-1">
-                          Format didukung: JPG, JPEG, PNG, WEBP (Maksimal 12MB/foto, hingga 5 foto)
+                          Format didukung: JPG, JPEG, PNG, WEBP, GIF (Maksimal 3 MB/foto, hingga 5 foto)
                         </div>
                       </div>
                     )}

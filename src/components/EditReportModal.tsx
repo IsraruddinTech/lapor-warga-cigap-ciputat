@@ -82,6 +82,22 @@ export const EditReportModal: React.FC<EditReportModalProps> = ({
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setUploadError('File yang dipilih harus berupa gambar (JPG, PNG, WEBP, atau GIF).');
+      return;
+    }
+    if (file.size === 0) {
+      setUploadError('File foto kosong atau rusak. Silakan pilih file gambar yang valid.');
+      return;
+    }
+    if (file.size > 3 * 1024 * 1024) {
+      setUploadError(
+        `Ukuran file foto terlalu besar (${(file.size / (1024 * 1024)).toFixed(
+          2
+        )} MB). Batas maksimal adalah 3 MB per foto agar aman diproses di server.`
+      );
+      return;
+    }
     setIsUploading(true);
     setUploadError('');
     try {

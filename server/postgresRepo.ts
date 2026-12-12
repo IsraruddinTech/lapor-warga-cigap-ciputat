@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'async_hooks';
 import crypto from 'crypto';
 import pg from 'pg';
 import type { Pool, PoolClient, QueryResultRow } from 'pg';
+import { resolveConfiguredMediaDriver } from './mediaStorage.ts';
 import type {
   AuditLogEntry,
   ContactVerificationStatus,
@@ -432,20 +433,9 @@ export function resolvePhotoStorageMetadata(
 }
 
 function getFallbackMediaDriverFromEnv(): 'local_disk' | 'vercel_blob' | 's3' {
-  const raw = (process.env.CIGAP_MEDIA_DRIVER || '').trim().toLowerCase();
-  if (raw === 'vercel_blob' || raw === 's3' || raw === 'local_disk') {
-    return raw;
-  }
-  if (process.env.BLOB_READ_WRITE_TOKEN?.trim()) return 'vercel_blob';
-  if (
-    process.env.S3_ENDPOINT?.trim() &&
-    process.env.S3_BUCKET?.trim() &&
-    process.env.S3_ACCESS_KEY_ID?.trim() &&
-    process.env.S3_SECRET_ACCESS_KEY?.trim()
-  ) {
-    return 's3';
-  }
-  return 'local_disk';
+  // Single authoritative driver rule shared with server/mediaStorage.ts:
+  // Vercel Blob or S3 is ONLY active when explicitly set in CIGAP_MEDIA_DRIVER.
+  return resolveConfiguredMediaDriver(process.env);
 }
 
 /**
@@ -990,7 +980,11 @@ export async function loadSnapshotFromPostgres(
 export async function syncSnapshotToPostgresTx(
   client: PoolClient,
   snapshot: PgDatabaseSnapshot,
-  options: { deletedReportId?: string; idempotentMigrationMode?: boolean } = {}
+  options: {
+    deletedReportId?: string;
+    deletedMediaIds?: string[];
+    idempotentMigrationMode?: boolean;
+  } = {}
 ): Promise<void> {
   const onConflictMode = options.idempotentMigrationMode ? 'DO NOTHING' : 'DO UPDATE';
 
@@ -1426,6 +1420,15 @@ export async function syncSnapshotToPostgresTx(
   }
 
   // 11. media_objects
+  if (
+    Array.isArray(options.deletedMediaIds) &&
+    options.deletedMediaIds.length > 0 &&
+    !options.idempotentMigrationMode
+  ) {
+    await client.query('DELETE FROM media_objects WHERE id = ANY($1::text[])', [
+      options.deletedMediaIds,
+    ]);
+  }
   for (const m of snapshot.mediaObjects || []) {
     const safeRepId = m.reportId && validReportIds.has(m.reportId) ? m.reportId : null;
     await client.query(

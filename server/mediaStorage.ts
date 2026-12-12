@@ -2,9 +2,10 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import {
+  del as delVercelBlob,
   get as getVercelBlob,
-  put as putVercelBlob,
   list as listVercelBlob,
+  put as putVercelBlob,
 } from '@vercel/blob';
 import type { PgMediaObjectRecord } from './postgresRepo.ts';
 
@@ -26,7 +27,87 @@ export interface StoredMediaUploadResult {
   proxyUrl: string;
 }
 
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
+export interface PendingMediaCleanupRecord {
+  id: string;
+  storageProvider: 'local_disk' | 'vercel_blob' | 's3';
+  target: string;
+  reportId?: string | null;
+  attempts: number;
+  maxAttempts: number;
+  lastError: string;
+  queuedAt: string;
+  nextRetryAt: string;
+}
+
+export interface MediaCleanupResult {
+  deleted: boolean;
+  skipped?: boolean;
+  retryable?: boolean;
+  attempts: number;
+  error?: string;
+}
+
+export interface VercelBlobClientAdapter {
+  put: typeof putVercelBlob;
+  get: typeof getVercelBlob;
+  list: typeof listVercelBlob;
+  del: typeof delVercelBlob;
+}
+
+const defaultVercelBlobClient: VercelBlobClientAdapter = {
+  put: putVercelBlob,
+  get: getVercelBlob,
+  list: listVercelBlob,
+  del: delVercelBlob,
+};
+
+let activeVercelBlobClient: VercelBlobClientAdapter = defaultVercelBlobClient;
+
+/**
+ * Allows isolated unit tests to stub/mock Vercel Blob SDK calls without ever
+ * opening a real network connection to Vercel Blob. Pass `null` to restore.
+ */
+export function setVercelBlobClientForTesting(
+  adapter: Partial<VercelBlobClientAdapter> | null
+): void {
+  if (!adapter) {
+    activeVercelBlobClient = defaultVercelBlobClient;
+    return;
+  }
+  activeVercelBlobClient = {
+    ...defaultVercelBlobClient,
+    ...adapter,
+  };
+}
+
+/**
+ * Conservative image size limit aligned across client and server for Vercel Serverless safety:
+ * - Vercel Serverless HTTP request body limit is ~4.5 MB.
+ * - Base64 encoding adds ~33.3% overhead (3 MB binary -> ~4.0 MB base64 + JSON envelope < 4.5 MB).
+ */
+export const MAX_IMAGE_MB = 3;
+export const MAX_IMAGE_BYTES = MAX_IMAGE_MB * 1024 * 1024; // 3,145,728 bytes
+export const MIN_IMAGE_BYTES = 16; // Minimum valid image buffer size (1x1 PNG is ~67 bytes)
+export const MAX_IMAGE_DATA_URL_LENGTH = Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 512;
+
+export class MediaValidationError extends Error {
+  readonly statusCode: 400 | 413;
+
+  constructor(message: string, statusCode: 400 | 413 = 400) {
+    super(message);
+    this.name = 'MediaValidationError';
+    this.statusCode = statusCode;
+  }
+}
+
+export class MediaStorageUnavailableError extends Error {
+  readonly statusCode = 503;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'MediaStorageUnavailableError';
+  }
+}
 
 const MIME_TO_EXT: Record<string, string> = {
   'image/jpeg': 'jpg',
@@ -36,42 +117,53 @@ const MIME_TO_EXT: Record<string, string> = {
   'image/gif': 'gif',
 };
 
-function getS3Config() {
-  const endpoint = process.env.S3_ENDPOINT?.trim() || '';
-  const bucket = process.env.S3_BUCKET?.trim() || '';
-  const region = process.env.S3_REGION?.trim() || 'auto';
-  const accessKeyId = process.env.S3_ACCESS_KEY_ID?.trim() || '';
-  const secretAccessKey = process.env.S3_SECRET_ACCESS_KEY?.trim() || '';
+function getS3Config(env: NodeJS.ProcessEnv = process.env) {
+  const endpoint = env.S3_ENDPOINT?.trim() || '';
+  const bucket = env.S3_BUCKET?.trim() || '';
+  const region = env.S3_REGION?.trim() || 'auto';
+  const accessKeyId = env.S3_ACCESS_KEY_ID?.trim() || '';
+  const secretAccessKey = env.S3_SECRET_ACCESS_KEY?.trim() || '';
   const configured = Boolean(endpoint && bucket && accessKeyId && secretAccessKey);
   return { endpoint, bucket, region, accessKeyId, secretAccessKey, configured };
 }
 
-export function getMediaStorageStatus(): MediaStorageStatus {
-  const isVercel = Boolean(process.env.VERCEL);
-  const rawDriver = (process.env.CIGAP_MEDIA_DRIVER || '').trim().toLowerCase();
-  const blobToken = process.env.BLOB_READ_WRITE_TOKEN?.trim() || '';
-  const s3 = getS3Config();
-
-  let driver: MediaDriver = 'local_disk';
+/**
+ * Single authoritative media driver resolver shared by server/mediaStorage.ts and server/postgresRepo.ts.
+ *
+ * SECURITY RULE (Strict Environment Isolation):
+ * - Vercel Blob is ONLY activated when CIGAP_MEDIA_DRIVER is explicitly set to "vercel_blob".
+ * - Presence of BLOB_READ_WRITE_TOKEN alone MUST NEVER auto-activate Vercel Blob
+ *   (prevents other Preview branches or unintended environments from writing to staging Blob).
+ * - S3 is ONLY activated when CIGAP_MEDIA_DRIVER is explicitly set to "s3".
+ * - Otherwise resolves to "local_disk" (which fails closed on Vercel Serverless and stays compatible in local dev).
+ */
+export function resolveConfiguredMediaDriver(
+  env: NodeJS.ProcessEnv = process.env
+): MediaDriver {
+  const rawDriver = (env.CIGAP_MEDIA_DRIVER || '').trim().toLowerCase();
   if (rawDriver === 'vercel_blob') {
-    driver = 'vercel_blob';
-  } else if (rawDriver === 's3') {
-    driver = 's3';
-  } else if (rawDriver === 'local_disk') {
-    driver = 'local_disk';
-  } else if (blobToken) {
-    driver = 'vercel_blob';
-  } else if (s3.configured) {
-    driver = 's3';
-  } else {
-    driver = 'local_disk';
+    return 'vercel_blob';
   }
+  if (rawDriver === 's3') {
+    return 's3';
+  }
+  return 'local_disk';
+}
+
+export function getMediaStorageStatus(
+  env: NodeJS.ProcessEnv = process.env
+): MediaStorageStatus {
+  const isVercel = Boolean(env.VERCEL);
+  const rawDriver = (env.CIGAP_MEDIA_DRIVER || '').trim().toLowerCase();
+  const blobToken = env.BLOB_READ_WRITE_TOKEN?.trim() || '';
+  const s3 = getS3Config(env);
+  const driver = resolveConfiguredMediaDriver(env);
 
   if (driver === 'vercel_blob') {
     const ready = Boolean(blobToken);
     return {
       driver,
-      configuredDriverRaw: rawDriver || 'auto(vercel_blob)',
+      configuredDriverRaw: 'vercel_blob',
       isPrivateByDefault: true,
       isPersistentOnVercel: ready,
       readyForProduction: ready,
@@ -79,14 +171,14 @@ export function getMediaStorageStatus(): MediaStorageStatus {
       s3Configured: s3.configured,
       statusMessage: ready
         ? 'Vercel Blob Private Storage aktif. Foto disimpan privat dan dilayani melalui proxy backend terotorisasi (/api/media/:id).'
-        : 'CIGAP_MEDIA_DRIVER=vercel_blob diset tetapi BLOB_READ_WRITE_TOKEN belum dikonfigurasi.',
+        : 'CIGAP_MEDIA_DRIVER=vercel_blob diset tetapi BLOB_READ_WRITE_TOKEN belum dikonfigurasi. Unggahan dinonaktifkan hingga token tersedia.',
     };
   }
 
   if (driver === 's3') {
     return {
       driver,
-      configuredDriverRaw: rawDriver || 'auto(s3)',
+      configuredDriverRaw: 's3',
       isPrivateByDefault: true,
       isPersistentOnVercel: s3.configured,
       readyForProduction: s3.configured,
@@ -107,8 +199,8 @@ export function getMediaStorageStatus(): MediaStorageStatus {
     vercelBlobConfigured: Boolean(blobToken),
     s3Configured: s3.configured,
     statusMessage: isVercel
-      ? 'Penyimpanan foto masih mengarah ke filesystem sementara Vercel (/tmp) yang TIDAK permanen. Konfigurasikan CIGAP_MEDIA_DRIVER=vercel_blob dan BLOB_READ_WRITE_TOKEN.'
-      : 'Penyimpanan foto menggunakan disk lokal pengembangan (data/uploads). Untuk Production Vercel, aktifkan Vercel Blob Private Storage atau S3 Private Bucket.',
+      ? 'Driver media privat belum diaktifkan secara eksplisit (CIGAP_MEDIA_DRIVER belum diset ke "vercel_blob" atau "s3"). Penulisan ke filesystem sementara Vercel (/tmp) diblokir (fail-closed).'
+      : 'Penyimpanan foto menggunakan disk lokal pengembangan (data/uploads). Untuk lingkungan Vercel, set CIGAP_MEDIA_DRIVER=vercel_blob beserta BLOB_READ_WRITE_TOKEN.',
   };
 }
 
@@ -146,22 +238,68 @@ export function decodeAndValidateDataUrl(dataUrl: string): {
   ext: string;
   sha256: string;
 } {
-  const match = dataUrl.match(/^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i);
-  if (!match) {
-    throw new Error('Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.');
+  if (typeof dataUrl !== 'string' || !dataUrl.trim()) {
+    throw new MediaValidationError(
+      'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.',
+      400
+    );
   }
 
-  const rawMime = match[1].toLowerCase();
+  const headerMatch = dataUrl.match(/^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,/i);
+  if (!headerMatch) {
+    throw new MediaValidationError(
+      'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.',
+      400
+    );
+  }
+
+  const rawBase64 = dataUrl.slice(headerMatch[0].length).replace(/\s+/g, '');
+  if (!rawBase64 || !/^[A-Za-z0-9+/=]+$/.test(rawBase64)) {
+    throw new MediaValidationError(
+      'Data base64 gambar tidak valid atau rusak. Silakan pilih ulang foto Anda.',
+      400
+    );
+  }
+
+  // Fast pre-decode payload size guard (protects memory and returns 413 cleanly)
+  const estimatedDecodedBytes = Math.floor((rawBase64.length * 3) / 4);
+  if (
+    dataUrl.length > MAX_IMAGE_DATA_URL_LENGTH ||
+    estimatedDecodedBytes > MAX_IMAGE_BYTES + 4
+  ) {
+    throw new MediaValidationError(
+      `Ukuran file foto terlalu besar (maksimal ${MAX_IMAGE_MB} MB agar aman diproses pada server). Silakan kompres atau pilih foto yang lebih kecil.`,
+      413
+    );
+  }
+
+  const rawMime = headerMatch[1].toLowerCase();
   const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
   const ext = MIME_TO_EXT[mimeType] || 'jpg';
-  const buffer = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+  const buffer = Buffer.from(rawBase64, 'base64');
 
-  if (buffer.length === 0 || buffer.length > MAX_IMAGE_BYTES) {
-    throw new Error('Ukuran gambar tidak valid atau melebihi batas maksimal 10 MB.');
+  if (buffer.length > MAX_IMAGE_BYTES) {
+    throw new MediaValidationError(
+      `Ukuran file foto melebihi batas maksimal ${MAX_IMAGE_MB} MB (${(
+        buffer.length /
+        (1024 * 1024)
+      ).toFixed(2)} MB). Silakan kompres atau pilih foto yang lebih kecil.`,
+      413
+    );
+  }
+
+  if (buffer.length < MIN_IMAGE_BYTES) {
+    throw new MediaValidationError(
+      'Ukuran file foto terlalu kecil atau kosong. Pastikan gambar bukti valid.',
+      400
+    );
   }
 
   if (!validateImageMagicBytes(buffer, mimeType)) {
-    throw new Error('Konten berkas gambar tidak cocok dengan tipe MIME yang dideklarasikan.');
+    throw new MediaValidationError(
+      'Konten berkas gambar tidak cocok dengan tipe MIME yang dideklarasikan.',
+      400
+    );
   }
 
   const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
@@ -179,14 +317,14 @@ function sha256Hex(data: Buffer | string): string {
 }
 
 function buildS3SignedHeaders(params: {
-  method: 'PUT' | 'GET' | 'HEAD';
+  method: 'PUT' | 'GET' | 'HEAD' | 'DELETE';
   objectKey: string;
   body: Buffer | string;
   contentType?: string;
 }): { url: string; headers: Record<string, string> } {
   const s3 = getS3Config();
   if (!s3.configured) {
-    throw new Error('Konfigurasi S3 private bucket belum lengkap.');
+    throw new MediaStorageUnavailableError('Konfigurasi S3 private bucket belum lengkap.');
   }
 
   const base = s3.endpoint.replace(/\/+$/, '');
@@ -236,7 +374,10 @@ function buildS3SignedHeaders(params: {
   const kRegion = hmacSha256(kDate, s3.region);
   const kService = hmacSha256(kRegion, 's3');
   const kSigning = hmacSha256(kService, 'aws4_request');
-  const signature = crypto.createHmac('sha256', kSigning).update(stringToSign, 'utf8').digest('hex');
+  const signature = crypto
+    .createHmac('sha256', kSigning)
+    .update(stringToSign, 'utf8')
+    .digest('hex');
 
   const headers: Record<string, string> = {
     'x-amz-content-sha256': payloadHash,
@@ -251,8 +392,9 @@ function buildS3SignedHeaders(params: {
 }
 
 /**
- * Stores a validated image buffer into the configured storage driver (Private Vercel Blob, Private S3, or Local Disk).
- * Never silently writes permanent Production uploads to ephemeral Vercel /tmp when Blob/S3 is configured.
+ * Stores a validated image buffer into the explicitly configured storage driver
+ * (Private Vercel Blob, Private S3, or Local Disk in dev).
+ * Fails closed on Vercel Serverless when private object storage is not explicitly enabled.
  */
 export async function storePrivateMediaBuffer(params: {
   buffer: Buffer;
@@ -265,6 +407,16 @@ export async function storePrivateMediaBuffer(params: {
   reportId?: string | null;
   uploadedBy?: string | null;
 }): Promise<StoredMediaUploadResult> {
+  if (params.buffer.length > MAX_IMAGE_BYTES) {
+    throw new MediaValidationError(
+      `Ukuran file foto melebihi batas maksimal ${MAX_IMAGE_MB} MB.`,
+      413
+    );
+  }
+  if (params.buffer.length < MIN_IMAGE_BYTES) {
+    throw new MediaValidationError('Ukuran file foto terlalu kecil atau kosong.', 400);
+  }
+
   const status = getMediaStorageStatus();
   const isVercel = Boolean(process.env.VERCEL);
   const now = new Date();
@@ -283,16 +435,30 @@ export async function storePrivateMediaBuffer(params: {
   if (status.driver === 'vercel_blob') {
     const token = process.env.BLOB_READ_WRITE_TOKEN?.trim();
     if (!token) {
-      throw new Error(
-        'BLOB_READ_WRITE_TOKEN belum dikonfigurasi untuk CIGAP_MEDIA_DRIVER=vercel_blob.'
+      throw new MediaStorageUnavailableError(
+        'Konfigurasi Vercel Blob belum lengkap: BLOB_READ_WRITE_TOKEN belum tersedia untuk CIGAP_MEDIA_DRIVER=vercel_blob.'
       );
     }
-    const putResult = await putVercelBlob(pathname, params.buffer, {
-      access: 'private',
-      contentType: params.mimeType,
-      addRandomSuffix: false,
-      token,
-    });
+    let putResult: Awaited<ReturnType<typeof putVercelBlob>>;
+    try {
+      putResult = await activeVercelBlobClient.put(pathname, params.buffer, {
+        access: 'private',
+        contentType: params.mimeType,
+        addRandomSuffix: false,
+        token,
+      });
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'BlobStoreSuspendedError') {
+        throw new MediaStorageUnavailableError(
+          'Layanan penyimpanan foto privat sedang ditangguhkan sementara.'
+        );
+      }
+      throw new MediaStorageUnavailableError(
+        'Layanan penyimpanan foto privat (Vercel Blob) sedang tidak tersedia. Silakan coba beberapa saat lagi.'
+      );
+    }
+
     const record: PgMediaObjectRecord = {
       id: mediaId,
       storageProvider: 'vercel_blob',
@@ -316,7 +482,9 @@ export async function storePrivateMediaBuffer(params: {
 
   if (status.driver === 's3') {
     if (!status.s3Configured) {
-      throw new Error('Konfigurasi S3 Private Bucket belum lengkap untuk CIGAP_MEDIA_DRIVER=s3.');
+      throw new MediaStorageUnavailableError(
+        'Konfigurasi S3 Private Bucket belum lengkap untuk CIGAP_MEDIA_DRIVER=s3.'
+      );
     }
     const { url, headers } = buildS3SignedHeaders({
       method: 'PUT',
@@ -324,14 +492,23 @@ export async function storePrivateMediaBuffer(params: {
       body: params.buffer,
       contentType: params.mimeType,
     });
-    const res = await fetch(url, {
-      method: 'PUT',
-      headers,
-      body: new Uint8Array(params.buffer),
-      signal: AbortSignal.timeout(15_000),
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'PUT',
+        headers,
+        body: new Uint8Array(params.buffer),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      throw new MediaStorageUnavailableError(
+        'Layanan penyimpanan foto privat (S3) tidak dapat dijangkau saat ini.'
+      );
+    }
     if (!res.ok) {
-      throw new Error(`Gagal mengunggah objek media ke S3 private bucket (HTTP ${res.status}).`);
+      throw new MediaStorageUnavailableError(
+        `Gagal mengunggah objek media ke S3 private bucket (HTTP ${res.status}).`
+      );
     }
     const record: PgMediaObjectRecord = {
       id: mediaId,
@@ -353,10 +530,10 @@ export async function storePrivateMediaBuffer(params: {
     };
   }
 
-  // Block permanent Production uploads onto Vercel ephemeral /tmp when explicitly in Production without private object storage
+  // Fail-closed on Vercel Serverless when CIGAP_MEDIA_DRIVER is not explicitly set to vercel_blob or s3
   if (isVercel && process.env.CIGAP_ALLOW_EPHEMERAL_UPLOADS !== 'true') {
-    throw new Error(
-      'Penyimpanan foto permanen (Vercel Blob Private Storage atau S3 Private Bucket) belum dikonfigurasi pada Vercel. Unggahan ke filesystem sementara (/tmp) dinonaktifkan.'
+    throw new MediaStorageUnavailableError(
+      'Penyimpanan foto permanen (CIGAP_MEDIA_DRIVER=vercel_blob atau s3) belum diaktifkan pada Vercel. Unggahan ke filesystem sementara (/tmp) dinonaktifkan.'
     );
   }
 
@@ -367,7 +544,7 @@ export async function storePrivateMediaBuffer(params: {
   const resolvedBase = path.resolve(params.uploadsDir);
   const resolvedTarget = path.resolve(resolvedBase, fileName);
   if (!resolvedTarget.startsWith(resolvedBase + path.sep)) {
-    throw new Error('Path berkas unggahan tidak valid.');
+    throw new MediaValidationError('Path berkas unggahan tidak valid.', 400);
   }
   fs.writeFileSync(resolvedTarget, params.buffer);
 
@@ -395,6 +572,8 @@ export async function storePrivateMediaBuffer(params: {
 
 /**
  * Reads a stored private media object from Vercel Blob, S3, or Local Disk for authorized backend proxy streaming.
+ * - Returns `null` when the object genuinely does not exist (maps to HTTP 404).
+ * - Throws `MediaStorageUnavailableError` when storage credentials/upstream are unavailable (maps to HTTP 503).
  */
 export async function readPrivateMediaObject(
   record: PgMediaObjectRecord,
@@ -402,14 +581,34 @@ export async function readPrivateMediaObject(
 ): Promise<{ buffer: Buffer; mimeType: string } | null> {
   if (record.storageProvider === 'vercel_blob') {
     const token = process.env.BLOB_READ_WRITE_TOKEN?.trim();
-    if (!token) return null;
+    if (!token) {
+      throw new MediaStorageUnavailableError(
+        'Layanan penyimpanan foto privat belum tersedia untuk membaca objek Vercel Blob.'
+      );
+    }
     const target = record.originalUrl || record.blobPathname;
-    const blobResult = await getVercelBlob(target, {
-      access: 'private',
-      token,
-    });
-    if (!blobResult || blobResult.statusCode !== 200 || !blobResult.stream) {
+    let blobResult: Awaited<ReturnType<typeof getVercelBlob>>;
+    try {
+      blobResult = await activeVercelBlobClient.get(target, {
+        access: 'private',
+        token,
+      });
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'BlobNotFoundError') {
+        return null;
+      }
+      throw new MediaStorageUnavailableError(
+        'Gagal menjangkau layanan Vercel Blob Private saat memuat foto.'
+      );
+    }
+    if (!blobResult) {
       return null;
+    }
+    if (blobResult.statusCode !== 200 || !blobResult.stream) {
+      throw new MediaStorageUnavailableError(
+        'Layanan Vercel Blob Private mengembalikan respons yang tidak dapat dibaca.'
+      );
     }
     const chunks: Uint8Array[] = [];
     const reader = blobResult.stream.getReader();
@@ -430,12 +629,24 @@ export async function readPrivateMediaObject(
       objectKey: record.blobPathname,
       body: '',
     });
-    const res = await fetch(url, {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!res.ok) return null;
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      throw new MediaStorageUnavailableError(
+        'Gagal menjangkau layanan S3 Private Bucket saat memuat foto.'
+      );
+    }
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      throw new MediaStorageUnavailableError(
+        `Layanan S3 Private Bucket mengembalikan HTTP ${res.status}.`
+      );
+    }
     const ab = await res.arrayBuffer();
     return {
       buffer: Buffer.from(ab),
@@ -457,6 +668,240 @@ export async function readPrivateMediaObject(
   }
 
   return null;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function sanitizeCleanupError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Unknown cleanup error');
+  // Never leak tokens or query credentials in error logs/retry records
+  return raw
+    .replace(/vercel_blob_rw_[A-Za-z0-9_-]+/gi, '[REDACTED_BLOB_TOKEN]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .slice(0, 200);
+}
+
+/**
+ * Safely deletes ONE explicitly verified, unreferenced private media object.
+ * - NEVER deletes static_asset files.
+ * - NEVER performs bulk prefix deletion.
+ * - Retries transient external failures cleanly; returns retryable metadata on exhaustion
+ *   so callers can queue a retry without breaking database consistency.
+ */
+export async function deletePrivateMediaObject(
+  record: Pick<PgMediaObjectRecord, 'id' | 'storageProvider' | 'blobPathname' | 'originalUrl'>,
+  uploadsDir: string,
+  options: { maxRetries?: number; retryDelayMs?: number } = {}
+): Promise<MediaCleanupResult> {
+  if (record.storageProvider === 'static_asset') {
+    return { deleted: false, skipped: true, attempts: 0 };
+  }
+
+  const maxRetries = Math.max(0, Math.min(options.maxRetries ?? 2, 5));
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? 150);
+
+  if (record.storageProvider === 'vercel_blob') {
+    const target = (record.originalUrl || record.blobPathname || '').trim();
+    if (!target) {
+      return {
+        deleted: false,
+        skipped: true,
+        attempts: 0,
+        error: 'Target objek Vercel Blob kosong.',
+      };
+    }
+    const token = process.env.BLOB_READ_WRITE_TOKEN?.trim();
+    if (!token) {
+      return {
+        deleted: false,
+        retryable: true,
+        attempts: 0,
+        error: 'BLOB_READ_WRITE_TOKEN tidak tersedia saat pembersihan objek Blob.',
+      };
+    }
+
+    let lastError = '';
+    for (let attempt = 1; attempt <= maxRetries + 1; attempt += 1) {
+      try {
+        await activeVercelBlobClient.del(target, { token });
+        return { deleted: true, attempts: attempt };
+      } catch (err) {
+        const name = err instanceof Error ? err.name : '';
+        if (name === 'BlobNotFoundError') {
+          return { deleted: true, attempts: attempt };
+        }
+        lastError = sanitizeCleanupError(err);
+        if (attempt <= maxRetries) {
+          await sleepMs(retryDelayMs * attempt);
+        }
+      }
+    }
+
+    return {
+      deleted: false,
+      retryable: true,
+      attempts: maxRetries + 1,
+      error: lastError || 'Gagal menghapus objek pada Vercel Blob.',
+    };
+  }
+
+  if (record.storageProvider === 's3') {
+    const objectKey = (record.blobPathname || '').trim();
+    if (!objectKey) {
+      return { deleted: false, skipped: true, attempts: 0 };
+    }
+    const s3 = getS3Config();
+    if (!s3.configured) {
+      return {
+        deleted: false,
+        retryable: true,
+        attempts: 0,
+        error: 'Konfigurasi S3 tidak lengkap saat pembersihan objek.',
+      };
+    }
+
+    let lastError = '';
+    for (let attempt = 1; attempt <= maxRetries + 1; attempt += 1) {
+      try {
+        const { url, headers } = buildS3SignedHeaders({
+          method: 'DELETE',
+          objectKey,
+          body: '',
+        });
+        const res = await fetch(url, {
+          method: 'DELETE',
+          headers,
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (res.ok || res.status === 404 || res.status === 204) {
+          return { deleted: true, attempts: attempt };
+        }
+        lastError = `HTTP ${res.status}`;
+      } catch (err) {
+        lastError = sanitizeCleanupError(err);
+      }
+      if (attempt <= maxRetries) {
+        await sleepMs(retryDelayMs * attempt);
+      }
+    }
+
+    return {
+      deleted: false,
+      retryable: true,
+      attempts: maxRetries + 1,
+      error: lastError || 'Gagal menghapus objek pada S3 Private Bucket.',
+    };
+  }
+
+  if (record.storageProvider === 'local_disk') {
+    const resolvedBase = path.resolve(uploadsDir);
+    const safeFile = path.basename(record.blobPathname || '');
+    if (!safeFile) {
+      return { deleted: false, skipped: true, attempts: 0 };
+    }
+    const resolvedPath = path.resolve(resolvedBase, safeFile);
+    if (!resolvedPath.startsWith(resolvedBase + path.sep)) {
+      return {
+        deleted: false,
+        skipped: true,
+        attempts: 0,
+        error: 'Path berkas lokal di luar direktori unggahan.',
+      };
+    }
+    if (!fs.existsSync(resolvedPath)) {
+      return { deleted: true, attempts: 1 };
+    }
+    try {
+      fs.unlinkSync(resolvedPath);
+      return { deleted: true, attempts: 1 };
+    } catch (err) {
+      return {
+        deleted: false,
+        retryable: true,
+        attempts: 1,
+        error: sanitizeCleanupError(err),
+      };
+    }
+  }
+
+  return { deleted: false, skipped: true, attempts: 0 };
+}
+
+/**
+ * Processes due entries from the pending media cleanup retry queue (single-object deletion only).
+ * Never throws; returns updated remaining queue and execution counts.
+ */
+export async function processPendingMediaCleanups(
+  queue: PendingMediaCleanupRecord[],
+  uploadsDir: string,
+  options: { nowMs?: number; maxBatch?: number; retryDelayMs?: number } = {}
+): Promise<{
+  remaining: PendingMediaCleanupRecord[];
+  succeededIds: string[];
+  failedIds: string[];
+  exhaustedIds: string[];
+}> {
+  const nowMs = options.nowMs ?? Date.now();
+  const maxBatch = Math.max(1, Math.min(options.maxBatch ?? 10, 50));
+  const retryDelayMs = options.retryDelayMs ?? 100;
+
+  const remaining: PendingMediaCleanupRecord[] = [];
+  const succeededIds: string[] = [];
+  const failedIds: string[] = [];
+  const exhaustedIds: string[] = [];
+  let processedCount = 0;
+
+  for (const item of queue) {
+    const dueMs = Date.parse(item.nextRetryAt || '');
+    const isDue = !Number.isFinite(dueMs) || dueMs <= nowMs;
+    if (!isDue || processedCount >= maxBatch) {
+      remaining.push(item);
+      continue;
+    }
+
+    processedCount += 1;
+    const result = await deletePrivateMediaObject(
+      {
+        id: item.id,
+        storageProvider: item.storageProvider,
+        blobPathname: item.target,
+        originalUrl: item.storageProvider === 'vercel_blob' ? item.target : undefined,
+      },
+      uploadsDir,
+      { maxRetries: 1, retryDelayMs }
+    );
+
+    if (result.deleted || result.skipped) {
+      succeededIds.push(item.id);
+      continue;
+    }
+
+    const nextAttempts = item.attempts + Math.max(1, result.attempts);
+    if (nextAttempts >= item.maxAttempts) {
+      exhaustedIds.push(item.id);
+      // Retain record with exhausted status for operator inspection instead of silently losing audit trail
+      remaining.push({
+        ...item,
+        attempts: nextAttempts,
+        lastError: result.error || item.lastError,
+        nextRetryAt: new Date(nowMs + 24 * 60 * 60 * 1000).toISOString(),
+      });
+    } else {
+      failedIds.push(item.id);
+      const backoffMs = Math.min(60 * 60 * 1000, 5 * 60 * 1000 * nextAttempts);
+      remaining.push({
+        ...item,
+        attempts: nextAttempts,
+        lastError: result.error || item.lastError,
+        nextRetryAt: new Date(nowMs + backoffMs).toISOString(),
+      });
+    }
+  }
+
+  return { remaining, succeededIds, failedIds, exhaustedIds };
 }
 
 /**
@@ -481,7 +926,7 @@ export async function probeMediaStorageConnectivity(): Promise<{
     }
     try {
       // Live non-mutating store query: confirms token authorization and active Blob store connectivity
-      await listVercelBlob({ limit: 1, token });
+      await activeVercelBlobClient.list({ limit: 1, token });
       return { ok: true, detail: 'Vercel Blob Private Storage terhubung dan kredensial terverifikasi.' };
     } catch (err) {
       const name = err instanceof Error ? err.name : '';
