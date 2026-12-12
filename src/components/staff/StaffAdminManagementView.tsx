@@ -1257,11 +1257,52 @@ export const StaffAdminManagementView: React.FC<StaffAdminManagementViewProps> =
               </div>
             )}
 
-            <div className="text-[11px] text-slate-400 flex flex-wrap items-center justify-between gap-2 pt-1">
-              <span>
-                Pemeriksaan terakhir: {new Date(preflight.checkedAt).toLocaleString('id-ID')} •
-                Lingkungan: <code className="font-mono">{preflight.environment}</code>
-              </span>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>
+                  Pemeriksaan terakhir: {new Date(preflight.checkedAt).toLocaleString('id-ID')}
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  Lingkungan:
+                  <code
+                    className={`font-mono font-bold px-1.5 py-0.5 rounded border ${
+                      preflight.environment === 'production'
+                        ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                        : preflight.environment === 'preview'
+                        ? 'bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800'
+                        : preflight.environment === 'unknown'
+                        ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {preflight.environment.toUpperCase()}
+                  </code>
+                </span>
+                {preflight.deploymentInfo?.gitBranch && (
+                  <span>
+                    Branch:{' '}
+                    <code className="font-mono text-slate-700 dark:text-slate-200">
+                      {preflight.deploymentInfo.gitBranch}
+                    </code>
+                  </span>
+                )}
+                {preflight.deploymentInfo?.vercelEnv && (
+                  <span>
+                    Vercel Environment:{' '}
+                    <code className="font-mono text-slate-700 dark:text-slate-200">
+                      {preflight.deploymentInfo.vercelEnv}
+                    </code>
+                  </span>
+                )}
+                {preflight.deploymentInfo?.nodeEnv && (
+                  <span>
+                    NODE_ENV:{' '}
+                    <code className="font-mono text-slate-700 dark:text-slate-200">
+                      {preflight.deploymentInfo.nodeEnv}
+                    </code>
+                  </span>
+                )}
+              </div>
               <span>
                 CLI: <code className="font-mono">npm run preflight:cli</code>
               </span>

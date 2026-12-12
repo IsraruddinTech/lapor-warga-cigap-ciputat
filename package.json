@@ -19,7 +19,8 @@
     "preflight:cli": "tsx scripts/preflight-check.ts",
     "verify:staging": "tsx scripts/verify-staging.ts",
     "test:pg-audit": "tsx scripts/test-postgres-audit-fixes.ts",
-    "test:migration-guard": "tsx scripts/test-migration-guard.ts"
+    "test:migration-guard": "tsx scripts/test-migration-guard.ts",
+    "test:env-detection": "tsx scripts/test-environment-detection.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

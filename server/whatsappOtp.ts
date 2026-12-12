@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { isHardenedCloudRuntime } from './runtimeEnv.ts';
 
 export type OtpPurpose = 'report_submission' | 'contact_verification';
 
@@ -94,7 +95,7 @@ interface DevSimulationPreview {
 const devSimulationInbox = new Map<string, DevSimulationPreview>();
 
 export function isProductionRuntime(): boolean {
-  return process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+  return isHardenedCloudRuntime();
 }
 
 export function getOtpConfigValues() {

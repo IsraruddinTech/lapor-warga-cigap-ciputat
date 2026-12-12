@@ -1344,10 +1344,52 @@ function maskPhoneNumber(rawPhone) {
 
 // server/whatsappOtp.ts
 import crypto from "crypto";
+
+// server/runtimeEnv.ts
+function isVercelRuntime(env = process.env) {
+  const raw = (env.VERCEL || "").trim().toLowerCase();
+  return Boolean(raw && raw !== "0" && raw !== "false");
+}
+function resolveDeploymentEnvironment(env = process.env) {
+  const rawVercelEnv = (env.VERCEL_ENV || "").trim().toLowerCase();
+  const onVercel = isVercelRuntime(env);
+  if (rawVercelEnv === "production") return "production";
+  if (rawVercelEnv === "preview") return "preview";
+  if (rawVercelEnv === "development") return "development";
+  if (onVercel) {
+    return "unknown";
+  }
+  if (rawVercelEnv !== "") {
+    return "unknown";
+  }
+  const rawNodeEnv = (env.NODE_ENV || "").trim().toLowerCase();
+  return rawNodeEnv === "production" ? "production" : "development";
+}
+function isHardenedCloudRuntime(env = process.env) {
+  const rawNodeEnv = (env.NODE_ENV || "").trim().toLowerCase();
+  return rawNodeEnv === "production" || isVercelRuntime(env);
+}
+function getDeploymentEnvironmentDetails(env = process.env) {
+  const onVercel = isVercelRuntime(env);
+  const environment = resolveDeploymentEnvironment(env);
+  const vercelEnv = (env.VERCEL_ENV || "").trim() || null;
+  const nodeEnv = (env.NODE_ENV || "").trim() || null;
+  const gitBranch = (env.VERCEL_GIT_COMMIT_REF || "").trim() || null;
+  return {
+    environment,
+    isVercel: onVercel,
+    isHardenedCloudRuntime: isHardenedCloudRuntime(env),
+    vercelEnv,
+    nodeEnv,
+    gitBranch
+  };
+}
+
+// server/whatsappOtp.ts
 var EPHEMERAL_DEV_SECRET = crypto.randomBytes(32).toString("hex");
 var devSimulationInbox = /* @__PURE__ */ new Map();
 function isProductionRuntime() {
-  return process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
+  return isHardenedCloudRuntime();
 }
 function getOtpConfigValues() {
   const ttlSeconds = Math.min(900, Math.max(60, Number(process.env.OTP_TTL_SECONDS) || 300));
@@ -3866,8 +3908,9 @@ function inspectLegacyPostgresIntegrity(pgHealth, rootDir) {
 }
 async function runProductionPreflightCheck(options = {}) {
   const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
-  const isProd = isProductionRuntime();
-  const isVercel = Boolean(process.env.VERCEL);
+  const envDetails = getDeploymentEnvironmentDetails();
+  const isHardenedRuntime = isHardenedCloudRuntime();
+  const isVercel = envDetails.isVercel;
   const rootDir = options.rootDir || process.cwd();
   const dataDir = options.dataDir || process.env.CIGAP_DATA_DIR?.trim() || (isVercel ? path2.join("/tmp", "cigap-data") : path2.join(rootDir, "data"));
   const [pgHealth, mediaProbe, metaLive] = await Promise.all([
@@ -4038,8 +4081,8 @@ async function runProductionPreflightCheck(options = {}) {
     let summary = "";
     let actionHint;
     if (configuredProvider !== "meta_cloud_api") {
-      status = isProd ? "INVALID" : "NEEDS REVIEW";
-      summary = `WHATSAPP_PROVIDER="${configuredProvider}". Production mewajibkan WHATSAPP_PROVIDER=meta_cloud_api.`;
+      status = isHardenedRuntime ? "INVALID" : "NEEDS REVIEW";
+      summary = `WHATSAPP_PROVIDER="${configuredProvider}". Lingkungan cloud (Preview/Production) mewajibkan WHATSAPP_PROVIDER=meta_cloud_api.`;
       actionHint = "Set WHATSAPP_PROVIDER=meta_cloud_api untuk lingkungan Staging/Production.";
     } else if (!pgActive) {
       status = "NEEDS REVIEW";
@@ -4373,8 +4416,17 @@ async function runProductionPreflightCheck(options = {}) {
   ];
   return {
     checkedAt,
-    environment: isProd ? "production" : "development",
+    environment: envDetails.environment,
     isVercel,
+    runtimeHardening: {
+      isHardenedCloudRuntime: isHardenedRuntime,
+      label: isHardenedRuntime ? "hardened_cloud" : "local_development"
+    },
+    deploymentInfo: {
+      vercelEnv: envDetails.vercelEnv,
+      nodeEnv: envDetails.nodeEnv,
+      gitBranch: envDetails.gitBranch
+    },
     overall: {
       databaseReady,
       mediaReady,
@@ -8440,9 +8492,9 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
   });
   app2.post("/api/reports/reset", requireStaffAuth("canResetData"), async (req, res) => {
     const session = req.staffSession;
-    const isProductionEnv = IS_VERCEL || process.env.NODE_ENV === "production";
+    const isHardenedEnv = isHardenedCloudRuntime();
     const allowResetFlag = process.env.CIGAP_ALLOW_SAMPLE_RESET === "true";
-    if (isProductionEnv || !allowResetFlag) {
+    if (isHardenedEnv || !allowResetFlag) {
       await withDatabaseWriteLock(async () => {
         const currentDb = await loadDatabaseUnified();
         appendAuditLog(currentDb, {

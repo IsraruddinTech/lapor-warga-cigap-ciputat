@@ -15,11 +15,15 @@ import {
 } from './mediaStorage.ts';
 import {
   getWhatsAppOtpRuntimeStatus,
-  isProductionRuntime,
   verifyMetaCredentialsAndTemplateLive,
   verifyMetaWebhookSignature,
   type MetaLiveVerificationResult,
 } from './whatsappOtp.ts';
+import {
+  getDeploymentEnvironmentDetails,
+  isHardenedCloudRuntime,
+  type DeploymentEnvironment,
+} from './runtimeEnv.ts';
 import { INITIAL_REPORTS } from '../src/data/mockReports.ts';
 
 export type PreflightItemStatus = 'READY' | 'NOT CONFIGURED' | 'INVALID' | 'NEEDS REVIEW';
@@ -50,8 +54,17 @@ export interface PreflightCheckItem {
 
 export interface ProductionPreflightReport {
   checkedAt: string;
-  environment: 'production' | 'development';
+  environment: DeploymentEnvironment;
   isVercel: boolean;
+  runtimeHardening: {
+    isHardenedCloudRuntime: boolean;
+    label: 'hardened_cloud' | 'local_development';
+  };
+  deploymentInfo: {
+    vercelEnv: string | null;
+    nodeEnv: string | null;
+    gitBranch: string | null;
+  };
   overall: {
     databaseReady: boolean;
     mediaReady: boolean;
@@ -278,8 +291,10 @@ export async function runProductionPreflightCheck(options: {
   fetchImpl?: typeof fetch;
 } = {}): Promise<ProductionPreflightReport> {
   const checkedAt = new Date().toISOString();
-  const isProd = isProductionRuntime();
-  const isVercel = Boolean(process.env.VERCEL);
+  // Explicitly separate deployment environment label from runtime security hardening
+  const envDetails = getDeploymentEnvironmentDetails();
+  const isHardenedRuntime = isHardenedCloudRuntime();
+  const isVercel = envDetails.isVercel;
   const rootDir = options.rootDir || process.cwd();
   const dataDir =
     options.dataDir ||
@@ -500,8 +515,9 @@ export async function runProductionPreflightCheck(options: {
     let actionHint: string | undefined;
 
     if (configuredProvider !== 'meta_cloud_api') {
-      status = isProd ? 'INVALID' : 'NEEDS REVIEW';
-      summary = `WHATSAPP_PROVIDER="${configuredProvider}". Production mewajibkan WHATSAPP_PROVIDER=meta_cloud_api.`;
+      // Hardened cloud runtimes (both Vercel Production AND Vercel Preview) enforce strict INVALID
+      status = isHardenedRuntime ? 'INVALID' : 'NEEDS REVIEW';
+      summary = `WHATSAPP_PROVIDER="${configuredProvider}". Lingkungan cloud (Preview/Production) mewajibkan WHATSAPP_PROVIDER=meta_cloud_api.`;
       actionHint = 'Set WHATSAPP_PROVIDER=meta_cloud_api untuk lingkungan Staging/Production.';
     } else if (!pgActive) {
       status = 'NEEDS REVIEW';
@@ -920,8 +936,17 @@ export async function runProductionPreflightCheck(options: {
 
   return {
     checkedAt,
-    environment: isProd ? 'production' : 'development',
+    environment: envDetails.environment,
     isVercel,
+    runtimeHardening: {
+      isHardenedCloudRuntime: isHardenedRuntime,
+      label: isHardenedRuntime ? 'hardened_cloud' : 'local_development',
+    },
+    deploymentInfo: {
+      vercelEnv: envDetails.vercelEnv,
+      nodeEnv: envDetails.nodeEnv,
+      gitBranch: envDetails.gitBranch,
+    },
     overall: {
       databaseReady,
       mediaReady,

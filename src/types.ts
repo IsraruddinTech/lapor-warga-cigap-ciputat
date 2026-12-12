@@ -297,10 +297,21 @@ export interface PreflightCheckItem {
   meta?: Record<string, string | number | boolean | null>;
 }
 
+export type DeploymentEnvironment = 'production' | 'preview' | 'development' | 'unknown';
+
 export interface ProductionPreflightReport {
   checkedAt: string;
-  environment: 'production' | 'development';
+  environment: DeploymentEnvironment;
   isVercel: boolean;
+  runtimeHardening?: {
+    isHardenedCloudRuntime: boolean;
+    label: 'hardened_cloud' | 'local_development';
+  };
+  deploymentInfo?: {
+    vercelEnv: string | null;
+    nodeEnv: string | null;
+    gitBranch: string | null;
+  };
   overall: {
     databaseReady: boolean;
     mediaReady: boolean;

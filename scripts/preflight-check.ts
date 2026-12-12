@@ -10,7 +10,18 @@ async function main() {
   const report = await runProductionPreflightCheck({ forceRefreshMeta: true });
   console.log('==============================================================');
   console.log(`CIGAP PRODUCTION PREFLIGHT CHECK (${report.checkedAt})`);
-  console.log(`Environment: ${report.environment.toUpperCase()} | Vercel: ${report.isVercel ? 'YES' : 'NO'}`);
+  console.log(
+    `Lingkungan: ${report.environment.toUpperCase()} | Vercel: ${report.isVercel ? 'YES' : 'NO'} | Hardening: ${report.runtimeHardening.label}`
+  );
+  if (
+    report.deploymentInfo.vercelEnv ||
+    report.deploymentInfo.gitBranch ||
+    report.deploymentInfo.nodeEnv
+  ) {
+    console.log(
+      `Vercel Env: ${report.deploymentInfo.vercelEnv || '-'} | Branch: ${report.deploymentInfo.gitBranch || '-'} | NODE_ENV: ${report.deploymentInfo.nodeEnv || '-'}`
+    );
+  }
   console.log('==============================================================');
   for (const item of report.items) {
     console.log(

@@ -67,6 +67,7 @@ import {
   storePrivateMediaBuffer,
 } from './server/mediaStorage.ts';
 import { runProductionPreflightCheck } from './server/preflightChecker.ts';
+import { isHardenedCloudRuntime } from './server/runtimeEnv.ts';
 import type {
   AuditLogEntry,
   CitizenReporterDetail,
@@ -5445,10 +5446,10 @@ export function createCigapServerApp(): express.Express {
   // Reset reports to initial seed data — STRICTLY BLOCKED in Production/Vercel and disabled by default
   app.post('/api/reports/reset', requireStaffAuth('canResetData'), async (req: Request, res: Response) => {
     const session = (req as Request & { staffSession: StoredAdminSession }).staffSession;
-    const isProductionEnv = IS_VERCEL || process.env.NODE_ENV === 'production';
+    const isHardenedEnv = isHardenedCloudRuntime();
     const allowResetFlag = process.env.CIGAP_ALLOW_SAMPLE_RESET === 'true';
 
-    if (isProductionEnv || !allowResetFlag) {
+    if (isHardenedEnv || !allowResetFlag) {
       await withDatabaseWriteLock(async () => {
         const currentDb = await loadDatabaseUnified();
         appendAuditLog(currentDb, {

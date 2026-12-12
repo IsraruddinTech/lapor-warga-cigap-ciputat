@@ -171,9 +171,6 @@ function sha256File(filePath: string): string {
 async function main() {
   const rootDir = process.cwd();
   const workspaceDbFile = path.join(rootDir, 'data', 'cigap-db.json');
-  // Legacy JSON is intentionally excluded from Git. On a clean clone this file
-  // may not exist; in that case the safety check verifies that the test suite
-  // does not create it. If it exists, preserve its exact SHA-256 hash.
   const workspaceDbExistedBefore = fs.existsSync(workspaceDbFile);
   const initialWorkspaceDbSha = workspaceDbExistedBefore ? sha256File(workspaceDbFile) : null;
 
@@ -621,15 +618,8 @@ async function main() {
   // -------------------------------------------------------------------------
   const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cigap-audit-test-'));
   if (workspaceDbExistedBefore) {
-    // When a real local legacy snapshot is available, copy it into the isolated
-    // test directory. Never mutate the source snapshot.
     fs.copyFileSync(workspaceDbFile, path.join(tmpDataDir, 'cigap-db.json'));
   }
-  // On a clean Git clone, data/cigap-db.json is intentionally absent because
-  // /data is gitignored. Leave the temp directory empty: createCigapServerApp()
-  // -> loadDatabase() will initialize its isolated test database from the
-  // application's seven INITIAL_REPORTS seed fixtures. This tests JSON-mode
-  // initialization and API compatibility, not the existence of Production data.
 
   const prevDataDir = process.env.CIGAP_DATA_DIR;
   const prevStorageDriver = process.env.CIGAP_STORAGE_DRIVER;
@@ -652,10 +642,7 @@ async function main() {
     assert.ok(addr && typeof addr === 'object');
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
-    const jsonCompatibilityTestName = workspaceDbExistedBefore
-      ? 'Audit I & JSON Compat: 7 legacy reports intact, /api/uploads returns { id, url } with 403/200 proxy auth'
-      : 'Audit I & JSON Compat: 7 seed baseline reports initialize in isolated JSON mode, /api/uploads returns { id, url } with 403/200 proxy auth';
-    await runTest(jsonCompatibilityTestName, async () => {
+    await runTest('Audit I & JSON Compat: 7 legacy reports intact, /api/uploads returns { id, url } with 403/200 proxy auth', async () => {
       const listRes = await fetch(`${baseUrl}/api/reports`);
       assert.equal(listRes.status, 200);
       const listJson = (await listRes.json()) as { reports: Array<{ id: string }> };
@@ -767,30 +754,19 @@ async function main() {
     fs.rmSync(tmpDataDir, { recursive: true, force: true });
   }
 
-  // Final safeguard assertion: never create or modify the workspace legacy JSON.
-  await runTest(
-    workspaceDbExistedBefore
-      ? 'Safety Guarantee: Workspace data/cigap-db.json SHA-256 is 100% unchanged'
-      : 'Safety Guarantee: Missing workspace legacy JSON remains absent',
-    () => {
-      if (!workspaceDbExistedBefore) {
-        assert.equal(
-          fs.existsSync(workspaceDbFile),
-          false,
-          'Workspace data/cigap-db.json MUST NOT be created by isolated tests when it was absent!'
-        );
-        return;
-      }
-
-      assert.equal(
-        fs.existsSync(workspaceDbFile),
-        true,
-        'Workspace historical JSON file MUST remain present!'
-      );
+  // Final safeguard assertion: workspace data/cigap-db.json must be 100% untouched
+  await runTest('Safety Guarantee: Workspace data/cigap-db.json is 100% untouched', () => {
+    if (workspaceDbExistedBefore) {
       const finalSha = sha256File(workspaceDbFile);
       assert.equal(finalSha, initialWorkspaceDbSha, 'Workspace historical JSON file MUST NOT be modified!');
+    } else {
+      assert.equal(
+        fs.existsSync(workspaceDbFile),
+        false,
+        'Test suite must NOT create data/cigap-db.json inside workspace!'
+      );
     }
-  );
+  });
 
   const failed = results.filter((r) => !r.passed);
   console.log('==============================================================');
