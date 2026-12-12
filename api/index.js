@@ -3814,9 +3814,13 @@ function inspectLegacyPostgresIntegrity(pgHealth, rootDir) {
     };
   }
   if (!pgHealth.schemaValid) {
+    const presentTablesCount = Math.max(
+      0,
+      REQUIRED_POSTGRES_TABLES.length - pgHealth.missingTables.length
+    );
     return {
       status: "NEEDS REVIEW",
-      summary: `Skema PostgreSQL belum lengkap (${pgHealth.existingTables.length}/${pgHealth.requiredTables.length} tabel), sehingga baseline CPT-2026-001..007 belum dapat diverifikasi.`,
+      summary: `Skema PostgreSQL belum lengkap (${presentTablesCount}/${REQUIRED_POSTGRES_TABLES.length} tabel), sehingga baseline CPT-2026-001..007 belum dapat diverifikasi.`,
       actionHint: "Jalankan migrasi skema & data (npm run migrate:staging) menggunakan DATABASE_URL_UNPOOLED.",
       meta: {
         source: "postgresql",
@@ -4550,11 +4554,12 @@ async function generateUniqueReportIdUnified(database, now = /* @__PURE__ */ new
     return generateUniqueReportId(database, now);
   }
   const year = getWibYear(now);
+  const yearNum = Number(year);
   const seqMap = computeMaxSequenceByYear(database.reports, database.lastSequenceByYear);
   const existingIds = new Set(database.reports.map((r) => r.id));
   const activeClient = getActivePgTxClient();
-  const allocated = activeClient ? await allocateUniqueTicketIdTx(activeClient, year, existingIds, seqMap[year] || 0) : await withPgTransaction(
-    (client) => allocateUniqueTicketIdTx(client, year, existingIds, seqMap[year] || 0)
+  const allocated = activeClient ? await allocateUniqueTicketIdTx(activeClient, yearNum, existingIds, seqMap[year] || 0) : await withPgTransaction(
+    (client) => allocateUniqueTicketIdTx(client, yearNum, existingIds, seqMap[year] || 0)
   );
   database.lastSequenceByYear = {
     ...seqMap,
@@ -4697,12 +4702,13 @@ async function generateUniqueReporterIdUnified(database, now = /* @__PURE__ */ n
     return generateUniqueReporterId(database, now);
   }
   const year = getWibYear(now);
+  const yearNum = Number(year);
   const reporters = Array.isArray(database.reporters) ? database.reporters : [];
   const seqMap = computeMaxReporterSeqByYear(reporters, database.lastReporterSeqByYear);
   const existingIds = new Set(reporters.map((r) => r.id_pelapor));
   const activeClient = getActivePgTxClient();
-  const allocated = activeClient ? await allocateUniqueReporterIdTx(activeClient, year, existingIds, seqMap[year] || 0) : await withPgTransaction(
-    (client) => allocateUniqueReporterIdTx(client, year, existingIds, seqMap[year] || 0)
+  const allocated = activeClient ? await allocateUniqueReporterIdTx(activeClient, yearNum, existingIds, seqMap[year] || 0) : await withPgTransaction(
+    (client) => allocateUniqueReporterIdTx(client, yearNum, existingIds, seqMap[year] || 0)
   );
   database.lastReporterSeqByYear = {
     ...seqMap,
