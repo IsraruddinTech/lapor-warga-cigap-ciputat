@@ -27,7 +27,8 @@
     "test:env-detection": "tsx scripts/test-environment-detection.ts",
     "test:blob-hardening": "tsx scripts/test-blob-security-hardening.ts",
     "test:preflight-static-assets": "tsx scripts/test-preflight-static-assets.ts",
-    "test:public-serializer": "tsx scripts/test-public-report-serializer.ts"
+    "test:public-serializer": "tsx scripts/test-public-report-serializer.ts",
+    "test:whatsapp-share": "tsx scripts/test-whatsapp-share.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

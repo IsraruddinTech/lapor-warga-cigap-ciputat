@@ -131,9 +131,10 @@ export const ReportTrackingView: React.FC<ReportTrackingProps> = ({
     return matchesSearch && matchesStatus && matchesKelurahan;
   });
 
+  const liveActiveReport = activeReportId ? reports.find((r) => r.id === activeReportId) || null : null;
   const activeReport =
+    liveActiveReport ||
     (verifiedTokenReport && verifiedTokenReport.id === activeReportId ? verifiedTokenReport : null) ||
-    reports.find((r) => r.id === activeReportId) ||
     filteredReports[0] ||
     reports[0];
 

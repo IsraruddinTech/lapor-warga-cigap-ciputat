@@ -38,8 +38,13 @@ export const TicketLookupWidget: React.FC<TicketLookupWidgetProps> = ({
 }) => {
   const themeColors = getThemeColors(accent);
   const [ticketQuery, setTicketQuery] = useState('');
-  const [searchedReport, setSearchedReport] = useState<ReportItem | null>(null);
+  const [searchedReportId, setSearchedReportId] = useState<string | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
+
+  // Always derive the searched report from the latest `reports` array so status changes reflect immediately
+  const searchedReport = searchedReportId
+    ? reports.find((r) => r.id === searchedReportId) || null
+    : null;
 
   const handleSearch = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -52,20 +57,20 @@ export const TicketLookupWidget: React.FC<TicketLookupWidgetProps> = ({
       return idLower === cleanQuery || idLower.endsWith(cleanQuery) || idLower.includes(cleanQuery);
     });
 
-    setSearchedReport(match || null);
+    setSearchedReportId(match ? match.id : null);
     setHasSearched(true);
   };
 
   const handleQuickSample = (id: string) => {
     setTicketQuery(id);
     const match = reports.find((r) => r.id === id);
-    setSearchedReport(match || null);
+    setSearchedReportId(match ? match.id : null);
     setHasSearched(true);
   };
 
   const clearSearch = () => {
     setTicketQuery('');
-    setSearchedReport(null);
+    setSearchedReportId(null);
     setHasSearched(false);
   };
 

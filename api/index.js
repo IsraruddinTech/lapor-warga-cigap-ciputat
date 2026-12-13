@@ -4209,7 +4209,7 @@ import path2 from "path";
 var STATIC_ASSETS_MANIFEST = {
   version: 1,
   generated: true,
-  generatedAt: "2026-12-13T05:45:58.184Z",
+  generatedAt: "2026-12-13T07:31:25.378Z",
   sourceDir: "dist/assets/images",
   entries: [
     {
