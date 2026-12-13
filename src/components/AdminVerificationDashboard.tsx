@@ -177,6 +177,7 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
   const [priorityReason, setPriorityReason] = useState('');
   const [resolvedPhotoUrl, setResolvedPhotoUrl] = useState('');
   const [resolvedUploadError, setResolvedUploadError] = useState('');
+  const [isUploadingResolvedPhoto, setIsUploadingResolvedPhoto] = useState(false);
   const [statusFilter, setStatusFilter] = useState<string>(
     mapSectionToFilter(externalSectionFilter)
   );
@@ -324,12 +325,26 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
       return;
     }
 
+    const isInternalResolvedUrl = (url: string) =>
+      url.startsWith('/api/media/') ||
+      url.startsWith('/assets/images/') ||
+      url.startsWith('/uploads/') ||
+      url.startsWith('data:image/');
+
+    const resolvedPhotoPayload = !canUploadFieldPhoto
+      ? undefined
+      : resolvedPhotoUrl === '' && activeReport.resolvedPhotoUrl
+      ? ''
+      : resolvedPhotoUrl && isInternalResolvedUrl(resolvedPhotoUrl)
+      ? resolvedPhotoUrl
+      : undefined;
+
     onUpdateStatus(
       activeReport.id,
       targetStatus,
       adminNote.trim() || `Status diperbarui menjadi ${STATUS_LABELS[targetStatus]?.label || targetStatus} oleh Petugas Posko CIGAP.`,
       canAssignDept ? assignedDept : undefined,
-      canUploadFieldPhoto ? (resolvedPhotoUrl || undefined) : undefined,
+      resolvedPhotoPayload,
       {
         officerName: canAssignDept ? (officerName.trim() || undefined) : undefined,
         assignedStaffId: canAssignDept ? (assignedStaffId || null) : undefined,
@@ -1224,13 +1239,20 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                       )}
                     </div>
 
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <label className="flex-1 px-3 py-2 rounded-xl border border-dashed border-emerald-400 dark:border-emerald-700 bg-white dark:bg-slate-900 text-xs text-slate-600 dark:text-slate-300 flex items-center justify-center gap-2 cursor-pointer hover:bg-emerald-50/50 transition-colors">
+                    <div className="flex flex-col gap-2">
+                      <label className="w-full px-3.5 py-2.5 rounded-xl border border-dashed border-emerald-400 dark:border-emerald-700 bg-white dark:bg-slate-900 text-xs text-slate-700 dark:text-slate-200 font-semibold flex items-center justify-center gap-2 cursor-pointer hover:bg-emerald-50/70 dark:hover:bg-emerald-950/40 transition-colors">
                         <Upload size={14} className="text-emerald-600" />
-                        <span>{resolvedPhotoUrl ? 'Ganti Foto dari Perangkat' : 'Unggah Foto Hasil Perbaikan'}</span>
+                        <span>
+                          {isUploadingResolvedPhoto
+                            ? 'Mengunggah Foto ke Penyimpanan Internal...'
+                            : resolvedPhotoUrl
+                            ? 'Ganti Foto Hasil dari Perangkat'
+                            : 'Unggah Foto Hasil Perbaikan dari Perangkat'}
+                        </span>
                         <input
                           type="file"
                           accept="image/*"
+                          disabled={isUploadingResolvedPhoto}
                           className="hidden"
                           onChange={(e) => {
                             const file = e.target.files?.[0];
@@ -1252,13 +1274,15 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                                 return;
                               }
                               setResolvedUploadError('');
+                              setIsUploadingResolvedPhoto(true);
                               const reader = new FileReader();
                               reader.onload = async () => {
                                 if (typeof reader.result === 'string') {
                                   try {
                                     const uploaded = await uploadAdminPhoto(
                                       reader.result,
-                                      'Bukti penyelesaian petugas'
+                                      'Bukti penyelesaian petugas',
+                                      activeReport.id
                                     );
                                     setResolvedPhotoUrl(uploaded.url);
                                   } catch (err) {
@@ -1270,22 +1294,26 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                                     if (isAdminAuthError(err)) {
                                       onAuthError?.(msg);
                                     }
+                                  } finally {
+                                    setIsUploadingResolvedPhoto(false);
                                   }
+                                } else {
+                                  setIsUploadingResolvedPhoto(false);
                                 }
+                              };
+                              reader.onerror = () => {
+                                setResolvedUploadError('Gagal membaca file gambar dari perangkat.');
+                                setIsUploadingResolvedPhoto(false);
                               };
                               reader.readAsDataURL(file);
                             }
+                            e.target.value = '';
                           }}
                         />
                       </label>
-
-                      <input
-                        type="text"
-                        value={resolvedPhotoUrl}
-                        onChange={(e) => setResolvedPhotoUrl(e.target.value)}
-                        placeholder="Atau tempel tautan/URL foto..."
-                        className="flex-1 px-3 py-2 rounded-xl border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 text-xs"
-                      />
+                      <p className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 leading-relaxed">
+                        Unggah foto dokumentasi lapangan asli (JPG/PNG/WEBP/GIF, maks. 3 MB). Foto disimpan ke penyimpanan internal CiGap dan otomatis tampil pada perbandingan Sebelum & Sesudah di Mode Warga.
+                      </p>
                     </div>
 
                     {resolvedUploadError && (
@@ -1294,40 +1322,16 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                       </p>
                     )}
 
-                    {/* Quick presets for common CIPUTAT categories */}
-                    <div className="flex items-center gap-1.5 flex-wrap pt-1">
-                      <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400">
-                        Foto Sampel Selesai:
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setResolvedPhotoUrl('https://images.unsplash.com/photo-1515263487990-61b07816b324?auto=format&fit=crop&w=800&q=80')}
-                        className="px-2 py-1 rounded-lg text-[10px] font-bold bg-emerald-100 hover:bg-emerald-200 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200"
-                      >
-                        Aspal Mulus
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setResolvedPhotoUrl('https://images.unsplash.com/photo-1517457373958-b7bdd4587205?auto=format&fit=crop&w=800&q=80')}
-                        className="px-2 py-1 rounded-lg text-[10px] font-bold bg-emerald-100 hover:bg-emerald-200 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200"
-                      >
-                        PJU Menyala
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setResolvedPhotoUrl('https://images.unsplash.com/photo-1532996122724-e3c354a0b15b?auto=format&fit=crop&w=800&q=80')}
-                        className="px-2 py-1 rounded-lg text-[10px] font-bold bg-emerald-100 hover:bg-emerald-200 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200"
-                      >
-                        TPS Bersih
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setResolvedPhotoUrl('https://images.unsplash.com/photo-1509114397022-ed747cca3f65?auto=format&fit=crop&w=800&q=80')}
-                        className="px-2 py-1 rounded-lg text-[10px] font-bold bg-emerald-100 hover:bg-emerald-200 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200"
-                      >
-                        Saluran Normal
-                      </button>
-                    </div>
+                    {resolvedPhotoUrl &&
+                      !(
+                        resolvedPhotoUrl.startsWith('/api/media/') ||
+                        resolvedPhotoUrl.startsWith('/assets/images/') ||
+                        resolvedPhotoUrl.startsWith('/uploads/')
+                      ) && (
+                        <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-200 font-medium">
+                          Foto hasil saat ini memakai tautan eksternal sehingga tidak ditampilkan di Mode Warga demi keamanan. Unggah foto dokumentasi asli dari perangkat melalui tombol di atas agar tampil untuk warga.
+                        </div>
+                      )}
 
                     {resolvedPhotoUrl && (
                       <div className="relative rounded-xl overflow-hidden h-28 w-full border border-emerald-300 dark:border-emerald-700 bg-slate-100">

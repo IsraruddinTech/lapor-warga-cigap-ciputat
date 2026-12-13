@@ -107,7 +107,7 @@ export const EditReportModal: React.FC<EditReportModalProps> = ({
         reader.onerror = () => reject(new Error('Gagal membaca file gambar'));
         reader.readAsDataURL(file);
       });
-      const uploaded = await uploadAdminPhoto(dataUrl, `Foto diperbarui (${file.name})`);
+      const uploaded = await uploadAdminPhoto(dataUrl, `Foto diperbarui (${file.name})`, report.id);
       setPhotoUrl(uploaded.url);
       setPhotos((prev) => [uploaded, ...prev.slice(1)]);
     } catch (err) {

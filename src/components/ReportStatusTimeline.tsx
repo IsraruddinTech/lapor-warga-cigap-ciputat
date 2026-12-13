@@ -171,11 +171,12 @@ export const ReportStatusTimeline: React.FC<ReportStatusTimelineProps> = ({
                   <div className="text-[10px] font-semibold text-sky-600 dark:text-sky-400">
                     Oleh: {step.actor}
                   </div>
-                  {step.photoUrl && (
+                  {!isRejected && !report.verification?.isSuspectedFake && step.photoUrl && (
                     <div className="mt-1.5 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 max-w-[200px]">
                       <img
                         src={step.photoUrl}
                         alt="Lampiran tindak lanjut"
+                        referrerPolicy="no-referrer"
                         className="w-full h-24 object-cover"
                       />
                     </div>

@@ -4209,7 +4209,7 @@ import path2 from "path";
 var STATIC_ASSETS_MANIFEST = {
   version: 1,
   generated: true,
-  generatedAt: "2026-12-13T07:31:25.378Z",
+  generatedAt: "2026-12-13T08:40:00.596Z",
   sourceDir: "dist/assets/images",
   entries: [
     {
@@ -5282,12 +5282,15 @@ function sanitizePublicTimelineActor(actor, assignedDepartment, status) {
   }
   return "Posko Terpadu CiGap";
 }
-function sanitizePublicPhotoUrl(rawUrl) {
-  if (!rawUrl || typeof rawUrl !== "string") return void 0;
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return void 0;
+function sanitizeRelativeInternalPhotoPath(rawPath) {
+  if (!rawPath || typeof rawPath !== "string") return void 0;
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes("\\") || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return void 0;
+  }
   if (trimmed.startsWith("/assets/images/")) {
-    const rest = trimmed.slice("/assets/images/".length);
+    const pathOnly = trimmed.split("?")[0].split("#")[0];
+    const rest = pathOnly.slice("/assets/images/".length);
     if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(rest) && !rest.includes("..")) {
       return `/assets/images/${rest}`;
     }
@@ -5302,11 +5305,50 @@ function sanitizePublicPhotoUrl(rawUrl) {
     return void 0;
   }
   if (trimmed.startsWith("/uploads/")) {
-    const rest = trimmed.slice("/uploads/".length);
+    const pathOnly = trimmed.split("?")[0].split("#")[0];
+    const rest = pathOnly.slice("/uploads/".length);
     if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(rest) && !rest.includes("..")) {
       return `/uploads/${rest}`;
     }
     return void 0;
+  }
+  return void 0;
+}
+function sanitizePublicPhotoUrl(rawUrl, options) {
+  if (!rawUrl || typeof rawUrl !== "string") return void 0;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.includes("\\") || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return void 0;
+  }
+  if (trimmed.startsWith("//")) {
+    return void 0;
+  }
+  const relativeResult = sanitizeRelativeInternalPhotoPath(trimmed);
+  if (relativeResult) {
+    return relativeResult;
+  }
+  if (options?.allowedOrigins && (trimmed.startsWith("https://") || trimmed.startsWith("http://"))) {
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return void 0;
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:" || parsed.username || parsed.password) {
+      return void 0;
+    }
+    const normalizedAllowed = /* @__PURE__ */ new Set();
+    for (const candidate of options.allowedOrigins) {
+      if (typeof candidate !== "string" || !candidate.trim()) continue;
+      try {
+        normalizedAllowed.add(new URL(candidate.trim()).origin);
+      } catch {
+      }
+    }
+    if (normalizedAllowed.size === 0 || !normalizedAllowed.has(parsed.origin)) {
+      return void 0;
+    }
+    return sanitizeRelativeInternalPhotoPath(parsed.pathname);
   }
   return void 0;
 }
@@ -5380,14 +5422,14 @@ function classifyMediaVisibility(record, linkedReports) {
     reason: "Foto bukti/penanganan terhubung pada laporan aktif yang dipublikasikan."
   };
 }
-function sanitizePublicPhotos(r, hideMedia) {
+function sanitizePublicPhotos(r, hideMedia, photoOptions) {
   if (hideMedia) {
     return { photoUrl: "", photos: [], resolvedPhotoUrl: void 0 };
   }
   const photos = [];
   if (Array.isArray(r.photos)) {
     for (const p of r.photos) {
-      const safeUrl = sanitizePublicPhotoUrl(p?.url);
+      const safeUrl = sanitizePublicPhotoUrl(p?.url, photoOptions);
       if (!safeUrl) continue;
       const item = {
         id: typeof p.id === "string" && p.id.trim() ? p.id.trim() : `ph-${photos.length + 1}`,
@@ -5403,11 +5445,11 @@ function sanitizePublicPhotos(r, hideMedia) {
       photos.push(item);
     }
   }
-  const primaryUrl = sanitizePublicPhotoUrl(r.photoUrl) || photos[0]?.url || "";
-  const resolvedPhotoUrl = sanitizePublicPhotoUrl(r.resolvedPhotoUrl);
+  const primaryUrl = sanitizePublicPhotoUrl(r.photoUrl, photoOptions) || photos[0]?.url || "";
+  const resolvedPhotoUrl = sanitizePublicPhotoUrl(r.resolvedPhotoUrl, photoOptions);
   return { photoUrl: primaryUrl, photos, resolvedPhotoUrl };
 }
-function sanitizePublicTimeline(r, hideMedia) {
+function sanitizePublicTimeline(r, hideMedia, photoOptions) {
   if (!Array.isArray(r.timeline)) return [];
   const staffNamesToRedact = [r.assignedStaffName, r.officerName];
   const steps = [];
@@ -5427,7 +5469,7 @@ function sanitizePublicTimeline(r, hideMedia) {
       out.createdAtIso = step.createdAtIso;
     }
     if (!hideMedia) {
-      const safeStepPhoto = sanitizePublicPhotoUrl(step.photoUrl);
+      const safeStepPhoto = sanitizePublicPhotoUrl(step.photoUrl, photoOptions);
       if (safeStepPhoto) {
         out.photoUrl = safeStepPhoto;
       }
@@ -5455,7 +5497,8 @@ function buildPublicReportCore(r, options = {}) {
   const isAnonymousPublic = effectiveMode === "anonymous_public" || effectiveMode === "fully_anonymous" || Boolean(r.isAnonymous);
   const staffNamesToRedact = [r.assignedStaffName, r.officerName];
   const hideMedia = Boolean(options.hideMedia ?? isReportQuarantinedOrRejected(r));
-  const { photoUrl, photos, resolvedPhotoUrl } = sanitizePublicPhotos(r, hideMedia);
+  const photoOptions = options.allowedOrigins ? { allowedOrigins: options.allowedOrigins } : void 0;
+  const { photoUrl, photos, resolvedPhotoUrl } = sanitizePublicPhotos(r, hideMedia, photoOptions);
   const publicStatusNote = sanitizePublicStatusNote(
     r.publicStatusNote,
     r.status,
@@ -5476,7 +5519,7 @@ function buildPublicReportCore(r, options = {}) {
     photoUrl,
     photos,
     createdAt: r.createdAt,
-    timeline: sanitizePublicTimeline(r, hideMedia),
+    timeline: sanitizePublicTimeline(r, hideMedia, photoOptions),
     upvotes: Number.isFinite(Number(r.upvotes)) ? Number(r.upvotes) : 0
   };
   if (r.subtype) dto.subtype = r.subtype;
@@ -5498,12 +5541,14 @@ function buildPublicReportCore(r, options = {}) {
 function serializePublicReport(r, options = {}) {
   return buildPublicReportCore(r, {
     hasSupported: options.hasSupported,
-    hideMedia: isReportQuarantinedOrRejected(r)
+    hideMedia: isReportQuarantinedOrRejected(r),
+    allowedOrigins: options.allowedOrigins
   });
 }
-function serializeTrackingReport(r) {
+function serializeTrackingReport(r, options = {}) {
   const base = buildPublicReportCore(r, {
-    hideMedia: isReportQuarantinedOrRejected(r)
+    hideMedia: isReportQuarantinedOrRejected(r),
+    allowedOrigins: options.allowedOrigins
   });
   const trackingDto = { ...base };
   const safeRejection = buildSafePublicRejectionSummary(r);
@@ -6324,8 +6369,8 @@ function sanitizeStaffReport(r, options = {}) {
     includeInternalNotes: options.includeInternalNotes !== false
   });
 }
-function sanitizeTrackingReport(r) {
-  return serializeTrackingReport(r);
+function sanitizeTrackingReport(r, options = {}) {
+  return serializeTrackingReport(r, options);
 }
 function filterPublicNotifications(notifications, reports) {
   const quarantinedIds = new Set(
@@ -7572,79 +7617,111 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       });
     }
   });
-  app2.post("/api/admin/uploads", requireAdminAuth, async (req, res) => {
-    try {
-      const session = req.staffSession;
-      if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
-        res.status(400).json({ error: "Payload unggahan foto petugas tidak valid." });
-        return;
-      }
-      const { dataUrl, caption, reportId } = req.body;
-      if (!dataUrl || typeof dataUrl !== "string") {
-        res.status(400).json({ error: "Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF." });
-        return;
-      }
-      if (caption !== void 0 && typeof caption !== "string") {
-        res.status(400).json({ error: "Keterangan foto harus berupa teks." });
-        return;
-      }
-      const safeCaption = typeof caption === "string" ? caption.trim().slice(0, 300) || void 0 : void 0;
-      let validated;
+  app2.post(
+    "/api/admin/uploads",
+    requireStaffAuth("canUploadFieldPhoto"),
+    async (req, res) => {
       try {
-        validated = decodeAndValidateDataUrl(dataUrl);
-      } catch (valErr) {
-        const statusCode = valErr instanceof MediaValidationError ? valErr.statusCode : 400;
-        res.status(statusCode).json({
-          error: valErr instanceof Error ? valErr.message : "Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF."
+        const session = req.staffSession;
+        if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+          res.status(400).json({ error: "Payload unggahan foto petugas tidak valid." });
+          return;
+        }
+        const { dataUrl, caption, reportId } = req.body;
+        if (!dataUrl || typeof dataUrl !== "string") {
+          res.status(400).json({ error: "Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF." });
+          return;
+        }
+        if (caption !== void 0 && typeof caption !== "string") {
+          res.status(400).json({ error: "Keterangan foto harus berupa teks." });
+          return;
+        }
+        if (reportId !== void 0 && reportId !== null && typeof reportId !== "string") {
+          res.status(400).json({ error: "ID laporan tidak valid." });
+          return;
+        }
+        const safeCaption = typeof caption === "string" ? caption.trim().slice(0, 300) || void 0 : void 0;
+        const normalizedReportId = typeof reportId === "string" && reportId.trim() ? reportId.trim() : null;
+        if (hasStaffPermission(session.role, "onlyAssignedReports") && !normalizedReportId) {
+          res.status(400).json({
+            error: "Nomor tiket laporan wajib disertakan saat petugas lapangan mengunggah foto hasil."
+          });
+          return;
+        }
+        if (normalizedReportId) {
+          const currentDb = await loadDatabaseUnified();
+          const targetReport = currentDb.reports.find((r) => r.id === normalizedReportId);
+          if (!targetReport) {
+            res.status(404).json({ error: `Laporan #${normalizedReportId} tidak ditemukan.` });
+            return;
+          }
+          if (hasStaffPermission(session.role, "onlyAssignedReports") && !isReportAssignedToStaff(targetReport, session)) {
+            res.status(403).json({
+              error: "Akses ditolak. Petugas lapangan hanya dapat mengunggah foto pada laporan yang ditugaskan kepada Anda."
+            });
+            return;
+          }
+        }
+        let validated;
+        try {
+          validated = decodeAndValidateDataUrl(dataUrl);
+        } catch (valErr) {
+          const statusCode = valErr instanceof MediaValidationError ? valErr.statusCode : 400;
+          res.status(statusCode).json({
+            error: valErr instanceof Error ? valErr.message : "Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF."
+          });
+          return;
+        }
+        const stored = await storePrivateMediaBuffer({
+          buffer: validated.buffer,
+          mimeType: validated.mimeType,
+          ext: validated.ext,
+          sha256: validated.sha256,
+          kind: "hasil_penanganan",
+          prefix: "officer-resolved",
+          uploadsDir: getUploadsDir(),
+          reportId: normalizedReportId,
+          uploadedBy: session.staffId || "staff"
         });
-        return;
-      }
-      const stored = await storePrivateMediaBuffer({
-        buffer: validated.buffer,
-        mimeType: validated.mimeType,
-        ext: validated.ext,
-        sha256: validated.sha256,
-        kind: "hasil_penanganan",
-        prefix: "officer-resolved",
-        uploadsDir: getUploadsDir(),
-        reportId: typeof reportId === "string" && reportId.trim() ? reportId.trim() : null,
-        uploadedBy: session?.staffId || "staff"
-      });
-      try {
-        await persistMediaMetadata(stored.record);
-      } catch (metaErr) {
-        await deletePrivateMediaObject(stored.record, getUploadsDir(), {
-          maxRetries: 1,
-          retryDelayMs: 50
-        }).catch(() => {
+        if (normalizedReportId) {
+          stored.record.accessTokenHash = null;
+        }
+        try {
+          await persistMediaMetadata(stored.record);
+        } catch (metaErr) {
+          await deletePrivateMediaObject(stored.record, getUploadsDir(), {
+            maxRetries: 1,
+            retryDelayMs: 50
+          }).catch(() => {
+          });
+          console.error("Admin upload metadata persistence error:", metaErr);
+          res.status(503).json({
+            error: "Gagal menyimpan metadata foto petugas. Unggahan dibatalkan."
+          });
+          return;
+        }
+        res.status(201).json({
+          id: stored.record.id,
+          url: normalizedReportId ? `/api/media/${stored.record.id}` : stored.proxyUrl,
+          caption: safeCaption,
+          uploadedAt: formatWibNow(),
+          storageProvider: stored.record.storageProvider,
+          isPrivate: true
         });
-        console.error("Admin upload metadata persistence error:", metaErr);
-        res.status(503).json({
-          error: "Gagal menyimpan metadata foto petugas. Unggahan dibatalkan."
-        });
-        return;
+      } catch (err) {
+        if (err instanceof MediaValidationError) {
+          res.status(err.statusCode).json({ error: err.message });
+          return;
+        }
+        if (err instanceof MediaStorageUnavailableError) {
+          res.status(503).json({ error: err.message });
+          return;
+        }
+        console.error("Admin upload error:", err);
+        res.status(503).json({ error: "Layanan penyimpanan foto hasil petugas sedang tidak tersedia." });
       }
-      res.status(201).json({
-        id: stored.record.id,
-        url: stored.proxyUrl,
-        caption: safeCaption,
-        uploadedAt: formatWibNow(),
-        storageProvider: stored.record.storageProvider,
-        isPrivate: true
-      });
-    } catch (err) {
-      if (err instanceof MediaValidationError) {
-        res.status(err.statusCode).json({ error: err.message });
-        return;
-      }
-      if (err instanceof MediaStorageUnavailableError) {
-        res.status(503).json({ error: err.message });
-        return;
-      }
-      console.error("Admin upload error:", err);
-      res.status(503).json({ error: "Layanan penyimpanan foto hasil petugas sedang tidak tersedia." });
     }
-  });
+  );
   app2.get("/api/media/:mediaId", async (req, res) => {
     applyNoStoreMediaHeaders(res);
     const mediaId = typeof req.params.mediaId === "string" ? req.params.mediaId.trim() : "";
@@ -8319,7 +8396,10 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       db = await loadDatabaseUnified();
       const supporterHash = getOrCreateSupporterHash(req, res);
       const supportedIds = getSupportedReportIdSet(db.supports, supporterHash);
-      const publicReports = db.reports.filter((r) => !isReportQuarantinedOrRejected(r)).map((r) => sanitizePublicReport(r, { hasSupported: supportedIds.has(r.id) }));
+      const allowedOrigins = getAllowedOrigins(req);
+      const publicReports = db.reports.filter((r) => !isReportQuarantinedOrRejected(r)).map(
+        (r) => sanitizePublicReport(r, { hasSupported: supportedIds.has(r.id), allowedOrigins })
+      );
       res.json({
         reports: publicReports,
         notifications: filterPublicNotifications(db.notifications, db.reports),
@@ -8342,7 +8422,10 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       const supportedIds = getSupportedReportIdSet(db.supports, supporterHash);
       const reportNotifications = db.notifications.filter((n) => n.reportId === report.id);
       res.json({
-        report: sanitizePublicReport(report, { hasSupported: supportedIds.has(report.id) }),
+        report: sanitizePublicReport(report, {
+          hasSupported: supportedIds.has(report.id),
+          allowedOrigins: getAllowedOrigins(req)
+        }),
         notifications: reportNotifications
       });
     } catch (err) {
@@ -8397,7 +8480,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
     );
     res.json({
       verifiedByToken: true,
-      report: sanitizeTrackingReport(report),
+      report: sanitizeTrackingReport(report, { allowedOrigins: getAllowedOrigins(req) }),
       notifications: safeNotifications
     });
   });
@@ -9435,9 +9518,30 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           return;
         }
       }
+      if (resolvedPhotoUrl !== void 0 && !hasStaffPermission(session.role, "canUploadFieldPhoto")) {
+        res.status(403).json({
+          error: "Peran Anda tidak memiliki izin untuk mengunggah atau mengubah foto hasil penanganan."
+        });
+        return;
+      }
+      const trimmedIncomingResolvedPhoto = typeof resolvedPhotoUrl === "string" ? resolvedPhotoUrl.trim() : void 0;
+      const requestAllowedOrigins = getAllowedOrigins(req);
+      let validatedIncomingResolvedPhoto;
+      if (trimmedIncomingResolvedPhoto && !trimmedIncomingResolvedPhoto.startsWith("data:image/")) {
+        const sanitized = sanitizePublicPhotoUrl(trimmedIncomingResolvedPhoto, {
+          allowedOrigins: requestAllowedOrigins
+        });
+        if (!sanitized) {
+          res.status(400).json({
+            error: "URL foto hasil penyelesaian tidak valid. Unggah foto melalui form resmi atau gunakan aset internal CiGap."
+          });
+          return;
+        }
+        validatedIncomingResolvedPhoto = sanitized;
+      }
       let prePersistedResolvedPhoto = null;
-      if (typeof resolvedPhotoUrl === "string" && resolvedPhotoUrl.startsWith("data:image/")) {
-        prePersistedResolvedPhoto = await persistInlineDataUrlUnified(resolvedPhotoUrl, {
+      if (trimmedIncomingResolvedPhoto && trimmedIncomingResolvedPhoto.startsWith("data:image/")) {
+        prePersistedResolvedPhoto = await persistInlineDataUrlUnified(trimmedIncomingResolvedPhoto, {
           prefix: `resolved-${reportId}`,
           kind: "hasil_penanganan",
           uploadedBy: session.staffId || "staff",
@@ -9457,7 +9561,16 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         const now = /* @__PURE__ */ new Date();
         const nowWib = formatWibNow(now);
         const nowIso = now.toISOString();
-        let finalResolvedPhoto = prePersistedResolvedPhoto ? prePersistedResolvedPhoto.url : resolvedPhotoUrl || existing.resolvedPhotoUrl;
+        let finalResolvedPhoto;
+        if (prePersistedResolvedPhoto) {
+          finalResolvedPhoto = `/api/media/${prePersistedResolvedPhoto.mediaRecord.id}`;
+        } else if (validatedIncomingResolvedPhoto) {
+          finalResolvedPhoto = validatedIncomingResolvedPhoto;
+        } else if (trimmedIncomingResolvedPhoto === "") {
+          finalResolvedPhoto = void 0;
+        } else {
+          finalResolvedPhoto = existing.resolvedPhotoUrl;
+        }
         if (prePersistedResolvedPhoto) {
           const existingMedia = Array.isArray(currentDb.mediaObjects) ? [...currentDb.mediaObjects] : [];
           if (!existingMedia.some((m) => m.id === prePersistedResolvedPhoto.mediaRecord.id)) {
@@ -9466,16 +9579,47 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
               reportId,
               accessTokenHash: null
             });
+          } else {
+            for (let mi = 0; mi < existingMedia.length; mi += 1) {
+              if (existingMedia[mi].id === prePersistedResolvedPhoto.mediaRecord.id) {
+                existingMedia[mi] = { ...existingMedia[mi], reportId, accessTokenHash: null };
+              }
+            }
           }
           currentDb.mediaObjects = existingMedia;
-        } else if (finalResolvedPhoto && finalResolvedPhoto.startsWith("/api/media/")) {
-          const cleanMediaId = extractMediaIdFromUrl(finalResolvedPhoto);
-          if (cleanMediaId) {
-            finalResolvedPhoto = `/api/media/${cleanMediaId}`;
-            currentDb.mediaObjects = (currentDb.mediaObjects || []).map(
-              (m) => m.id === cleanMediaId ? { ...m, reportId, accessTokenHash: null } : m
-            );
+        } else if (validatedIncomingResolvedPhoto && validatedIncomingResolvedPhoto.startsWith("/api/media/")) {
+          const cleanMediaId = extractMediaIdFromUrl(validatedIncomingResolvedPhoto);
+          if (!cleanMediaId) {
+            return { status: "invalid_media" };
           }
+          let mediaRecord = (currentDb.mediaObjects || []).find((m) => m.id === cleanMediaId) || null;
+          if (!mediaRecord && isPostgresDriverEnabled()) {
+            const pgCtx = await getMediaAccessContextFromPg(cleanMediaId);
+            mediaRecord = pgCtx.record;
+          }
+          if (!mediaRecord) {
+            return { status: "invalid_media" };
+          }
+          if (mediaRecord.reportId && mediaRecord.reportId !== reportId) {
+            return { status: "forbidden_media_cross_report" };
+          }
+          if (hasStaffPermission(session.role, "onlyAssignedReports") && !mediaRecord.reportId && mediaRecord.uploadedBy && mediaRecord.uploadedBy !== session.staffId) {
+            return { status: "forbidden_media_cross_report" };
+          }
+          finalResolvedPhoto = `/api/media/${cleanMediaId}`;
+          const nextMediaList = Array.isArray(currentDb.mediaObjects) ? [...currentDb.mediaObjects] : [];
+          const existingIdx = nextMediaList.findIndex((m) => m.id === cleanMediaId);
+          const linkedRecord = {
+            ...mediaRecord,
+            reportId,
+            accessTokenHash: null
+          };
+          if (existingIdx >= 0) {
+            nextMediaList[existingIdx] = linkedRecord;
+          } else {
+            nextMediaList.push(linkedRecord);
+          }
+          currentDb.mediaObjects = nextMediaList;
         }
         let nextAssignedStaffId = existing.assignedStaffId;
         let nextAssignedStaffName = existing.assignedStaffName;
@@ -9631,10 +9775,24 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         res.status(400).json({ error: "Petugas yang ditugaskan tidak ditemukan atau tidak aktif." });
         return;
       }
+      if (outcome.status === "invalid_media") {
+        res.status(400).json({
+          error: "Media foto hasil tidak ditemukan pada penyimpanan internal."
+        });
+        return;
+      }
+      if (outcome.status === "forbidden_media_cross_report") {
+        res.status(403).json({
+          error: "Media foto ini sudah terhubung dengan laporan lain dan tidak dapat digunakan ulang."
+        });
+        return;
+      }
       if (isReportQuarantinedOrRejected(outcome.updated)) {
         broadcastEvent("report_deleted", { reportId: outcome.updated.id });
       } else {
-        const publicReport = sanitizePublicReport(outcome.updated);
+        const publicReport = sanitizePublicReport(outcome.updated, {
+          allowedOrigins: requestAllowedOrigins
+        });
         broadcastEvent("report_updated", {
           report: publicReport,
           notifications: outcome.createdNotifications
@@ -9739,6 +9897,20 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         caption: typeof p.caption === "string" && p.caption.trim() ? p.caption.trim() : void 0,
         uploadedAt: typeof p.uploadedAt === "string" && p.uploadedAt.trim() ? p.uploadedAt.trim() : formatWibNow()
       })) : void 0;
+      const putAllowedOrigins = getAllowedOrigins(req);
+      let validatedPutResolvedPhoto;
+      if (typeof body.resolvedPhotoUrl === "string" && body.resolvedPhotoUrl.trim() !== "" && !body.resolvedPhotoUrl.trim().startsWith("data:image/")) {
+        const sanitizedPutResolved = sanitizePublicPhotoUrl(body.resolvedPhotoUrl.trim(), {
+          allowedOrigins: putAllowedOrigins
+        });
+        if (!sanitizedPutResolved) {
+          res.status(400).json({
+            error: "URL foto hasil penyelesaian tidak valid. Unggah foto melalui form resmi atau gunakan aset internal CiGap."
+          });
+          return;
+        }
+        validatedPutResolvedPhoto = sanitizedPutResolved;
+      }
       const hasInlinePhoto = typeof body.photoUrl === "string" && body.photoUrl.startsWith("data:image/") || typeof body.resolvedPhotoUrl === "string" && body.resolvedPhotoUrl.startsWith("data:image/") || Boolean(normalizedIncomingPhotos?.some((p) => p.url.startsWith("data:image/")));
       const prePersistedEditPhotos = hasInlinePhoto ? await persistInlineReportPhotosUnified(
         {
@@ -9756,7 +9928,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         const currentDb = await loadDatabaseUnified();
         const idx = currentDb.reports.findIndex((r) => r.id === reportId);
         if (idx === -1) {
-          return { notFound: true };
+          return { status: "not_found" };
         }
         const existing = currentDb.reports[idx];
         const now = /* @__PURE__ */ new Date();
@@ -9783,7 +9955,8 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         const nextIdentityMode = nextIsAnonymous ? existing.identityMode === "fully_anonymous" ? "fully_anonymous" : "anonymous_public" : "identified";
         const nextPhotoUrl = prePersistedEditPhotos ? prePersistedEditPhotos.photoUrl || existing.photoUrl : typeof body.photoUrl === "string" ? body.photoUrl.trim() : existing.photoUrl;
         const nextPhotos = prePersistedEditPhotos ? prePersistedEditPhotos.photos : normalizedIncomingPhotos ?? existing.photos;
-        const nextResolvedPhotoUrl = prePersistedEditPhotos ? prePersistedEditPhotos.resolvedPhotoUrl ?? existing.resolvedPhotoUrl : typeof body.resolvedPhotoUrl === "string" ? body.resolvedPhotoUrl.trim() || void 0 : existing.resolvedPhotoUrl;
+        const rawNextResolved = prePersistedEditPhotos ? prePersistedEditPhotos.resolvedPhotoUrl ?? existing.resolvedPhotoUrl : validatedPutResolvedPhoto !== void 0 ? validatedPutResolvedPhoto : typeof body.resolvedPhotoUrl === "string" ? body.resolvedPhotoUrl.trim() || void 0 : existing.resolvedPhotoUrl;
+        const nextResolvedPhotoUrl = rawNextResolved && rawNextResolved.startsWith("/api/media/") ? sanitizePublicPhotoUrl(rawNextResolved, { allowedOrigins: putAllowedOrigins }) : rawNextResolved;
         const editStep = {
           id: `t-edit-${Date.now()}-${crypto4.randomUUID().slice(0, 5)}`,
           status: existing.status,
@@ -9867,9 +10040,34 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           if (mid) editMediaIds.add(mid);
         }
         if (editMediaIds.size > 0) {
-          currentDb.mediaObjects = (currentDb.mediaObjects || []).map(
-            (m) => editMediaIds.has(m.id) ? { ...m, reportId, accessTokenHash: null } : m
-          );
+          const nextMediaList = Array.isArray(currentDb.mediaObjects) ? [...currentDb.mediaObjects] : [];
+          for (const mid of editMediaIds) {
+            let mediaRecord = nextMediaList.find((m) => m.id === mid) || null;
+            if (!mediaRecord && isPostgresDriverEnabled()) {
+              const pgCtx = await getMediaAccessContextFromPg(mid);
+              mediaRecord = pgCtx.record;
+            }
+            if (mid === editResolvedMid && validatedPutResolvedPhoto && !mediaRecord) {
+              return { status: "invalid_media" };
+            }
+            if (mediaRecord && mediaRecord.reportId && mediaRecord.reportId !== reportId) {
+              return { status: "forbidden_media_cross_report" };
+            }
+            if (mediaRecord) {
+              const linkedRecord = {
+                ...mediaRecord,
+                reportId,
+                accessTokenHash: null
+              };
+              const existingIdx = nextMediaList.findIndex((m) => m.id === mid);
+              if (existingIdx >= 0) {
+                nextMediaList[existingIdx] = linkedRecord;
+              } else {
+                nextMediaList.push(linkedRecord);
+              }
+            }
+          }
+          currentDb.mediaObjects = nextMediaList;
         }
         currentDb.reports[idx] = prepared;
         appendAuditLog(currentDb, {
@@ -9884,16 +10082,30 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         });
         await saveDatabaseUnified(currentDb);
         db = currentDb;
-        return { notFound: false, prepared };
+        return { status: "ok", prepared };
       });
-      if (outcome.notFound) {
+      if (outcome.status === "not_found") {
         res.status(404).json({ error: `Laporan #${reportId} tidak ditemukan.` });
+        return;
+      }
+      if (outcome.status === "invalid_media") {
+        res.status(400).json({
+          error: "Media foto hasil tidak ditemukan pada penyimpanan internal."
+        });
+        return;
+      }
+      if (outcome.status === "forbidden_media_cross_report") {
+        res.status(403).json({
+          error: "Media foto ini sudah terhubung dengan laporan lain dan tidak dapat digunakan ulang."
+        });
         return;
       }
       if (isReportQuarantinedOrRejected(outcome.prepared)) {
         broadcastEvent("report_deleted", { reportId: outcome.prepared.id });
       } else {
-        const publicReport = sanitizePublicReport(outcome.prepared);
+        const publicReport = sanitizePublicReport(outcome.prepared, {
+          allowedOrigins: putAllowedOrigins
+        });
         broadcastEvent("report_updated", { report: publicReport, notifications: [] });
       }
       res.json({ report: sanitizeStaffReport(outcome.prepared) });

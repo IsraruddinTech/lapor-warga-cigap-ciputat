@@ -330,21 +330,20 @@ export function sanitizePublicTimelineActor(
   return 'Posko Terpadu CiGap';
 }
 
-/**
- * Validates that a photo URL is safe for public responses:
- * - Allows static assets (`/assets/images/<safe>`)
- * - Allows clean backend proxy paths (`/api/media/med-...` WITHOUT `?t=` signed preview token)
- * - Allows legacy `/uploads/<safe>` only if safe basename
- * - NEVER allows private Vercel Blob direct URLs (`*.blob.vercel-storage.com`), S3 direct URLs,
- *   raw data URLs, or preview tokens (`?t=...`).
- */
-export function sanitizePublicPhotoUrl(rawUrl: string | undefined | null): string | undefined {
-  if (!rawUrl || typeof rawUrl !== 'string') return undefined;
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return undefined;
+export interface PublicPhotoSanitizeOptions {
+  allowedOrigins?: Iterable<string>;
+}
+
+function sanitizeRelativeInternalPhotoPath(rawPath: string): string | undefined {
+  if (!rawPath || typeof rawPath !== 'string') return undefined;
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes('\\') || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return undefined;
+  }
 
   if (trimmed.startsWith('/assets/images/')) {
-    const rest = trimmed.slice('/assets/images/'.length);
+    const pathOnly = trimmed.split('?')[0].split('#')[0];
+    const rest = pathOnly.slice('/assets/images/'.length);
     if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(rest) && !rest.includes('..')) {
       return `/assets/images/${rest}`;
     }
@@ -362,11 +361,83 @@ export function sanitizePublicPhotoUrl(rawUrl: string | undefined | null): strin
   }
 
   if (trimmed.startsWith('/uploads/')) {
-    const rest = trimmed.slice('/uploads/'.length);
+    const pathOnly = trimmed.split('?')[0].split('#')[0];
+    const rest = pathOnly.slice('/uploads/'.length);
     if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(rest) && !rest.includes('..')) {
       return `/uploads/${rest}`;
     }
     return undefined;
+  }
+
+  return undefined;
+}
+
+/**
+ * Validates that a photo URL is safe for public responses:
+ * - Allows static assets (`/assets/images/<safe>`)
+ * - Allows clean backend proxy paths (`/api/media/med-...` WITHOUT `?t=` signed preview token)
+ * - Allows legacy `/uploads/<safe>` only if safe basename
+ * - If `options.allowedOrigins` is explicitly provided, accepts an absolute http(s) URL ONLY when
+ *   its exact origin is in `allowedOrigins` and normalizes it to a relative internal path (stripping query/hash).
+ * - NEVER allows arbitrary external domains, private Vercel Blob direct URLs (`*.blob.vercel-storage.com`),
+ *   S3 direct URLs, raw `data:` URLs, `javascript:` URLs, path traversal, or preview tokens (`?t=...`).
+ */
+export function sanitizePublicPhotoUrl(
+  rawUrl: string | undefined | null,
+  options?: PublicPhotoSanitizeOptions
+): string | undefined {
+  if (!rawUrl || typeof rawUrl !== 'string') return undefined;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.includes('\\') || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return undefined;
+  }
+
+  // Reject protocol-relative URLs (`//example.com/...`) immediately
+  if (trimmed.startsWith('//')) {
+    return undefined;
+  }
+
+  const relativeResult = sanitizeRelativeInternalPhotoPath(trimmed);
+  if (relativeResult) {
+    return relativeResult;
+  }
+
+  // Optional strict same-origin absolute URL normalization (explicit allowlist ONLY)
+  if (
+    options?.allowedOrigins &&
+    (trimmed.startsWith('https://') || trimmed.startsWith('http://'))
+  ) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return undefined;
+    }
+
+    if (
+      (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return undefined;
+    }
+
+    const normalizedAllowed = new Set<string>();
+    for (const candidate of options.allowedOrigins) {
+      if (typeof candidate !== 'string' || !candidate.trim()) continue;
+      try {
+        normalizedAllowed.add(new URL(candidate.trim()).origin);
+      } catch {
+        // Ignore malformed allowedOrigins entries
+      }
+    }
+
+    if (normalizedAllowed.size === 0 || !normalizedAllowed.has(parsed.origin)) {
+      return undefined;
+    }
+
+    // Normalize to relative internal path ONLY (never returns origin or query string ?t=...)
+    return sanitizeRelativeInternalPhotoPath(parsed.pathname);
   }
 
   return undefined;
@@ -476,7 +547,8 @@ export function classifyMediaVisibility(
 
 function sanitizePublicPhotos(
   r: StoredReportRecord,
-  hideMedia: boolean
+  hideMedia: boolean,
+  photoOptions?: PublicPhotoSanitizeOptions
 ): { photoUrl: string; photos: PublicReportPhoto[]; resolvedPhotoUrl?: string } {
   if (hideMedia) {
     return { photoUrl: '', photos: [], resolvedPhotoUrl: undefined };
@@ -485,7 +557,7 @@ function sanitizePublicPhotos(
   const photos: PublicReportPhoto[] = [];
   if (Array.isArray(r.photos)) {
     for (const p of r.photos) {
-      const safeUrl = sanitizePublicPhotoUrl(p?.url);
+      const safeUrl = sanitizePublicPhotoUrl(p?.url, photoOptions);
       if (!safeUrl) continue;
       const item: PublicReportPhoto = {
         id: typeof p.id === 'string' && p.id.trim() ? p.id.trim() : `ph-${photos.length + 1}`,
@@ -502,15 +574,16 @@ function sanitizePublicPhotos(
     }
   }
 
-  const primaryUrl = sanitizePublicPhotoUrl(r.photoUrl) || photos[0]?.url || '';
-  const resolvedPhotoUrl = sanitizePublicPhotoUrl(r.resolvedPhotoUrl);
+  const primaryUrl = sanitizePublicPhotoUrl(r.photoUrl, photoOptions) || photos[0]?.url || '';
+  const resolvedPhotoUrl = sanitizePublicPhotoUrl(r.resolvedPhotoUrl, photoOptions);
 
   return { photoUrl: primaryUrl, photos, resolvedPhotoUrl };
 }
 
 function sanitizePublicTimeline(
   r: StoredReportRecord,
-  hideMedia: boolean
+  hideMedia: boolean,
+  photoOptions?: PublicPhotoSanitizeOptions
 ): PublicReportTimelineStep[] {
   if (!Array.isArray(r.timeline)) return [];
   const staffNamesToRedact = [r.assignedStaffName, r.officerName];
@@ -537,7 +610,7 @@ function sanitizePublicTimeline(
       out.createdAtIso = step.createdAtIso;
     }
     if (!hideMedia) {
-      const safeStepPhoto = sanitizePublicPhotoUrl(step.photoUrl);
+      const safeStepPhoto = sanitizePublicPhotoUrl(step.photoUrl, photoOptions);
       if (safeStepPhoto) {
         out.photoUrl = safeStepPhoto;
       }
@@ -571,7 +644,7 @@ function sanitizePublicFeedback(r: StoredReportRecord): UserFeedback | undefined
 
 function buildPublicReportCore(
   r: StoredReportRecord,
-  options: { hasSupported?: boolean; hideMedia?: boolean } = {}
+  options: { hasSupported?: boolean; hideMedia?: boolean; allowedOrigins?: Iterable<string> } = {}
 ): PublicReportItem {
   const effectiveMode = resolveEffectiveIdentityMode(r);
   const isAnonymousPublic =
@@ -581,7 +654,10 @@ function buildPublicReportCore(
 
   const staffNamesToRedact = [r.assignedStaffName, r.officerName];
   const hideMedia = Boolean(options.hideMedia ?? isReportQuarantinedOrRejected(r));
-  const { photoUrl, photos, resolvedPhotoUrl } = sanitizePublicPhotos(r, hideMedia);
+  const photoOptions = options.allowedOrigins
+    ? { allowedOrigins: options.allowedOrigins }
+    : undefined;
+  const { photoUrl, photos, resolvedPhotoUrl } = sanitizePublicPhotos(r, hideMedia, photoOptions);
   // STRICT: Only emit explicitly public `publicStatusNote`; NEVER fall back to legacy `adminNotes`.
   const publicStatusNote = sanitizePublicStatusNote(
     r.publicStatusNote,
@@ -605,7 +681,7 @@ function buildPublicReportCore(
     photoUrl,
     photos,
     createdAt: r.createdAt,
-    timeline: sanitizePublicTimeline(r, hideMedia),
+    timeline: sanitizePublicTimeline(r, hideMedia, photoOptions),
     upvotes: Number.isFinite(Number(r.upvotes)) ? Number(r.upvotes) : 0,
   };
 
@@ -635,11 +711,12 @@ function buildPublicReportCore(
  */
 export function serializePublicReport(
   r: StoredReportRecord,
-  options: { hasSupported?: boolean } = {}
+  options: { hasSupported?: boolean; allowedOrigins?: Iterable<string> } = {}
 ): PublicReportItem {
   return buildPublicReportCore(r, {
     hasSupported: options.hasSupported,
     hideMedia: isReportQuarantinedOrRejected(r),
+    allowedOrigins: options.allowedOrigins,
   });
 }
 
@@ -649,9 +726,13 @@ export function serializePublicReport(
  *
  * Never echoes raw tracking token, trackingTokenHash, internal notes, or raw anti-fraud heuristics.
  */
-export function serializeTrackingReport(r: StoredReportRecord): TrackingReportItem {
+export function serializeTrackingReport(
+  r: StoredReportRecord,
+  options: { allowedOrigins?: Iterable<string> } = {}
+): TrackingReportItem {
   const base = buildPublicReportCore(r, {
     hideMedia: isReportQuarantinedOrRejected(r),
+    allowedOrigins: options.allowedOrigins,
   });
   const trackingDto: TrackingReportItem = { ...base };
   const safeRejection = buildSafePublicRejectionSummary(r);

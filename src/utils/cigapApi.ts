@@ -357,7 +357,8 @@ export async function uploadReportPhoto(
 
 export async function uploadAdminPhoto(
   dataUrl: string,
-  caption?: string
+  caption?: string,
+  reportId?: string
 ): Promise<ReportPhoto> {
   const res = await fetch('/api/admin/uploads', {
     method: 'POST',
@@ -366,7 +367,11 @@ export async function uploadAdminPhoto(
       'Content-Type': 'application/json',
       ...getCsrfHeaders(),
     },
-    body: JSON.stringify({ dataUrl, caption }),
+    body: JSON.stringify({
+      dataUrl,
+      caption,
+      ...(reportId ? { reportId } : {}),
+    }),
   });
   if (!res.ok) {
     throw await parseErrorResponse(res, 'Gagal mengunggah foto hasil petugas ke server.');
@@ -397,6 +402,7 @@ export async function createReportOnServer(
 
 export interface UpdateStatusPayload {
   status: ReportStatus;
+  publicStatusNote?: string;
   adminNote?: string;
   internalNote?: string;
   assignedDepartment?: string;
@@ -433,6 +439,43 @@ export async function updateReportStatusOnServer(
 export async function updateReportOnServer(
   updatedReport: ReportItem
 ): Promise<{ report: ReportItem }> {
+  const payload: Record<string, unknown> = {
+    title: updatedReport.title,
+    description: updatedReport.description,
+    category: updatedReport.category,
+    kelurahan: updatedReport.kelurahan,
+    locationName: updatedReport.locationName,
+    coordinates: updatedReport.coordinates,
+    isAnonymous: updatedReport.isAnonymous,
+  };
+  if (updatedReport.subtype !== undefined) payload.subtype = updatedReport.subtype;
+  if (updatedReport.urgency !== undefined) payload.urgency = updatedReport.urgency;
+  if (updatedReport.reporterName !== undefined) payload.reporterName = updatedReport.reporterName;
+  if (updatedReport.photoUrl !== undefined) payload.photoUrl = updatedReport.photoUrl;
+  if (updatedReport.photos !== undefined) payload.photos = updatedReport.photos;
+  if (updatedReport.resolvedPhotoUrl !== undefined) {
+    payload.resolvedPhotoUrl = updatedReport.resolvedPhotoUrl;
+  }
+  if (updatedReport.publicStatusNote !== undefined) {
+    payload.publicStatusNote = updatedReport.publicStatusNote;
+  } else if (updatedReport.adminNotes !== undefined) {
+    payload.publicStatusNote = updatedReport.adminNotes;
+  }
+  if (updatedReport.internalNotes !== undefined) {
+    payload.internalNotes = updatedReport.internalNotes;
+  }
+  if (updatedReport.assignedDepartment !== undefined) {
+    payload.assignedDepartment = updatedReport.assignedDepartment;
+  }
+  if (updatedReport.officerName !== undefined) {
+    payload.officerName = updatedReport.officerName;
+  }
+  if (updatedReport.estimatedCompletionDate !== undefined) {
+    payload.estimatedCompletionDate = updatedReport.estimatedCompletionDate;
+  }
+  if (updatedReport.isDelayed !== undefined) payload.isDelayed = updatedReport.isDelayed;
+  if (updatedReport.delayReason !== undefined) payload.delayReason = updatedReport.delayReason;
+
   const res = await fetch(`/api/reports/${encodeURIComponent(updatedReport.id)}`, {
     method: 'PUT',
     credentials: 'same-origin',
@@ -440,7 +483,7 @@ export async function updateReportOnServer(
       'Content-Type': 'application/json',
       ...getCsrfHeaders(),
     },
-    body: JSON.stringify(updatedReport),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) {
     throw await parseErrorResponse(res, 'Gagal memperbarui data laporan.');

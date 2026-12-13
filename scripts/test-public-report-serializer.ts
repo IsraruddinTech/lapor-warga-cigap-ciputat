@@ -15,9 +15,12 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import type { PoolClient } from 'pg';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import {
   classifyMediaVisibility,
   isReportQuarantinedOrRejected,
+  sanitizePublicPhotoUrl,
   serializePublicReport,
   serializeStaffReport,
   serializeTrackingReport,
@@ -27,6 +30,8 @@ import {
   syncSnapshotToPostgresTx,
   upsertMediaObjectInPg,
 } from '../server/postgresRepo.ts';
+import { ReportTrackingView } from '../src/components/ReportTrackingView.tsx';
+import type { ReportItem } from '../src/types.ts';
 
 const VALID_1X1_PNG_DATA_URL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -222,7 +227,7 @@ function openSseListener(baseUrl: string): {
 }
 
 async function main(): Promise<void> {
-  console.log('\n=== CIGAP Public API, Data Privacy & Private Media Auth Regression Suite (32 Tests) ===\n');
+  console.log('\n=== CIGAP Public API, Data Privacy, Media Auth & Resolution Photo Regression Suite (44 Tests) ===\n');
 
   const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cigap-public-sec-test-'));
   const prevEnv = {
@@ -1692,6 +1697,695 @@ async function main(): Promise<void> {
 
       const deleteMediaCall = queries.find((q) => q.sql.includes('DELETE FROM media_objects'));
       assert.equal(deleteMediaCall, undefined, 'Detaching laporan_foto must NEVER delete media_objects rows');
+    });
+
+    // =========================================================================
+    // PUBLIC BEFORE/AFTER RESOLUTION PHOTO VISIBILITY & HARDENING TESTS (33–44)
+    // =========================================================================
+
+    // Create a VERIFIKATOR account to test RBAC denial on POST /api/admin/uploads & resolvedPhotoUrl
+    const createVerifikatorRes = await fetch(`${baseUrl}/api/admin/staff`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: superCookie,
+        'X-CSRF-Token': superCsrf,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({
+        username: 'verifikator_photo_test',
+        fullName: 'Verifikator Uji Foto',
+        role: 'VERIFIKATOR',
+        department: 'Posko Verifikasi Ciputat',
+        password: 'VerifPass!2026',
+      }),
+    });
+    assert.equal(createVerifikatorRes.status, 201, 'Create verifikator account must succeed');
+    const verifLoginRes = await fetch(`${baseUrl}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ username: 'verifikator_photo_test', password: 'VerifPass!2026' }),
+    });
+    assert.equal(verifLoginRes.status, 200);
+    const verifCookie = extractCookieHeader(verifLoginRes);
+    const verifCsrf = ((await verifLoginRes.json()) as { csrfToken?: string }).csrfToken || '';
+
+    // Create two clean reports for end-to-end resolution photo & cross-report isolation tests:
+    // Report A: assigned to fieldStaffId, will be completed with an official uploaded resolution photo
+    // Report B: unassigned to fieldStaffId, used to verify RBAC scope & cross-report isolation
+    const beforePhotoA = await uploadImage();
+    const createReportARes = await fetch(`${baseUrl}/api/reports`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Jalan amblas di Jl. Aria Putra Serua Indah',
+        description:
+          'Permukaan aspal di dekat simpang Serua Indah amblas sekitar 30 cm dan perlu segera diaspal ulang oleh tim lapangan.',
+        category: 'infrastruktur_fasilitas',
+        kelurahan: 'Serua Indah',
+        locationName: 'Jl. Aria Putra RT 02 Serua Indah',
+        coordinates: { lat: -6.3182, lng: 106.7294 },
+        reporterName: 'Warga Serua Indah',
+        isAnonymous: false,
+        identityMode: 'identified',
+        photoUrl: beforePhotoA.url,
+        photos: [{ id: beforePhotoA.id, url: beforePhotoA.url, caption: 'Bukti awal aspal amblas' }],
+      }),
+    });
+    assert.equal(createReportARes.status, 201);
+    const createdReportA = (await createReportARes.json()) as {
+      report: { id: string };
+      trackingToken: string;
+    };
+    const reportAId = createdReportA.report.id;
+    const reportAToken = createdReportA.trackingToken;
+
+    const beforePhotoB = await uploadImage();
+    const createReportBRes = await fetch(`${baseUrl}/api/reports`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Saluran drainase tersumbat di Kelurahan Cipayung',
+        description:
+          'Air hujan menggenang di tepi jalan Kelurahan Cipayung karena gorong-gorong tertutup sedimen lumpur dan sampah plastik.',
+        category: 'lingkungan',
+        kelurahan: 'Cipayung',
+        locationName: 'Jl. Citarum 2 Kelurahan Cipayung',
+        coordinates: { lat: -6.3168, lng: 106.7481 },
+        reporterName: 'Warga Cipayung',
+        isAnonymous: false,
+        identityMode: 'identified',
+        photoUrl: beforePhotoB.url,
+        photos: [{ id: beforePhotoB.id, url: beforePhotoB.url, caption: 'Bukti awal drainase' }],
+      }),
+    });
+    assert.equal(createReportBRes.status, 201);
+    const createdReportB = (await createReportBRes.json()) as {
+      report: { id: string };
+      trackingToken: string;
+    };
+    const reportBId = createdReportB.report.id;
+
+    // Assign Report A to fieldStaffId (keep Report B unassigned)
+    const assignReportARes = await fetch(`${baseUrl}/api/reports/${reportAId}/status`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: superCookie,
+        'X-CSRF-Token': superCsrf,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({
+        status: 'diteruskan_ke_dinas',
+        assignedDepartment: 'Satgas Drainase Ciputat',
+        assignedStaffId: fieldStaffId,
+        publicStatusNote: 'Laporan telah diteruskan ke regu lapangan.',
+      }),
+    });
+    assert.equal(assignReportARes.status, 200);
+
+    // TEST 33: Foto hasil internal /api/media/med-... pada laporan selesai dikirim oleh serializePublicReport()
+    await runTest('33. Internal /api/media/med-... resolvedPhotoUrl on selesai report is emitted cleanly by serializePublicReport()', () => {
+      const dto = serializePublicReport({
+        id: 'CPT-2026-901',
+        title: 'Perbaikan Aspal Selesai',
+        description: 'Aspal telah selesai ditambal.',
+        category: 'infrastruktur_fasilitas',
+        status: 'selesai',
+        kelurahan: 'Ciputat',
+        locationName: 'Jl. Ir. H. Juanda',
+        coordinates: { lat: -6.3114, lng: 106.7478 },
+        isAnonymous: false,
+        photoUrl: '/api/media/med-before-901?t=leak-secret',
+        photos: [{ id: 'ph-1', url: '/api/media/med-before-901?t=leak-secret', uploadedAt: 'now' }],
+        resolvedPhotoUrl: '/api/media/med-after-901?t=secret-token',
+        createdAt: 'now',
+        updatedAt: 'now',
+        upvotes: 5,
+        timeline: [
+          {
+            id: 't-done-901',
+            status: 'selesai',
+            title: 'Selesai Ditangani',
+            description: 'Perbaikan tuntas.',
+            timestamp: 'now',
+            actor: 'Posko CiGap',
+            photoUrl: '/api/media/med-after-901?t=secret-token',
+          },
+        ],
+      });
+      assert.equal(dto.photoUrl, '/api/media/med-before-901');
+      assert.equal(dto.resolvedPhotoUrl, '/api/media/med-after-901', 'resolvedPhotoUrl must be emitted without ?t=');
+      assert.equal(dto.timeline[0]?.photoUrl, '/api/media/med-after-901', 'timeline photoUrl must be emitted without ?t=');
+      assert.ok(!JSON.stringify(dto).includes('secret-token'), 'Preview token must never leak');
+    });
+
+    // TEST 34: Foto hasil yang sama dikirim oleh serializeTrackingReport()
+    await runTest('34. Internal /api/media/med-... resolvedPhotoUrl on selesai report is emitted cleanly by serializeTrackingReport()', () => {
+      const dto = serializeTrackingReport({
+        id: 'CPT-2026-902',
+        title: 'Perbaikan PJU Selesai',
+        description: 'Lampu PJU telah menyala kembali.',
+        category: 'infrastruktur_fasilitas',
+        status: 'selesai',
+        kelurahan: 'Sawah',
+        locationName: 'Jl. Cendrawasih Raya',
+        coordinates: { lat: -6.292, lng: 106.7323 },
+        isAnonymous: true,
+        photoUrl: '/api/media/med-before-902',
+        photos: [{ id: 'ph-2', url: '/api/media/med-before-902', uploadedAt: 'now' }],
+        resolvedPhotoUrl: '/api/media/med-after-902?t=tracking-tok',
+        createdAt: 'now',
+        updatedAt: 'now',
+        upvotes: 2,
+        timeline: [
+          {
+            id: 't-done-902',
+            status: 'selesai',
+            title: 'Selesai Ditangani',
+            description: 'Lampu PJU telah diganti.',
+            timestamp: 'now',
+            actor: 'Posko CiGap',
+            photoUrl: '/api/media/med-after-902?t=tracking-tok',
+          },
+        ],
+      });
+      assert.equal(dto.resolvedPhotoUrl, '/api/media/med-after-902');
+      assert.equal(dto.timeline[0]?.photoUrl, '/api/media/med-after-902');
+      assert.ok(!JSON.stringify(dto).includes('tracking-tok'));
+    });
+
+    // TEST 35: Foto hasil /assets/images/... yang sah & normalisasi URL absolut same-origin
+    await runTest('35. Valid /assets/images/... and explicit same-origin internal URLs normalize cleanly while unknown origins are rejected', () => {
+      const dto = serializePublicReport(
+        {
+          id: 'CPT-2026-903',
+          title: 'Uji Aset Lokal & Same-Origin',
+          description: 'Menguji aset statis lokal dan normalisasi same-origin.',
+          category: 'lingkungan',
+          status: 'selesai',
+          kelurahan: 'Jombang',
+          locationName: 'Jl. Jombang Raya',
+          coordinates: { lat: -6.2968, lng: 106.7126 },
+          isAnonymous: false,
+          photoUrl: '/assets/images/pothole.jpg',
+          photos: [{ id: 'ph-3', url: '/assets/images/pothole.jpg', uploadedAt: 'now' }],
+          resolvedPhotoUrl: 'https://cigap.example.test/api/media/med-sameorigin-903?t=stripme',
+          createdAt: 'now',
+          updatedAt: 'now',
+          upvotes: 1,
+          timeline: [],
+        },
+        { allowedOrigins: ['https://cigap.example.test'] }
+      );
+      assert.equal(dto.photoUrl, '/assets/images/pothole.jpg');
+      assert.equal(
+        dto.resolvedPhotoUrl,
+        '/api/media/med-sameorigin-903',
+        'Explicitly allowed same-origin URL must normalize to clean relative path without query'
+      );
+
+      assert.equal(
+        sanitizePublicPhotoUrl('/assets/images/streetlight_pju_evidence_1789879679606.jpg'),
+        '/assets/images/streetlight_pju_evidence_1789879679606.jpg'
+      );
+      assert.equal(
+        sanitizePublicPhotoUrl('https://cigap.example.test/assets/images/pothole.jpg', {
+          allowedOrigins: ['https://cigap.example.test'],
+        }),
+        '/assets/images/pothole.jpg'
+      );
+      assert.equal(
+        sanitizePublicPhotoUrl('https://untrusted.example.test/api/media/med-sameorigin-903', {
+          allowedOrigins: ['https://cigap.example.test'],
+        }),
+        undefined,
+        'Unknown external origin MUST remain rejected even if path looks internal'
+      );
+      assert.equal(
+        sanitizePublicPhotoUrl('https://cigap.example.test/api/media/med-sameorigin-903'),
+        undefined,
+        'Absolute URL without explicit allowedOrigins MUST remain rejected'
+      );
+    });
+
+    // TEST 36: URL eksternal sembarang (termasuk Unsplash) tetap dibuang di serializer & ditolak 400 oleh API
+    await runTest('36. Arbitrary external HTTPS URLs (including Unsplash presets) are stripped by serializer and rejected (400) by PATCH/PUT', async () => {
+      const externalUrls = [
+        'https://images.unsplash.com/photo-1515263487990-61b07816b324?auto=format&fit=crop&w=800&q=80',
+        'https://evil.example.com/photo.jpg',
+        'http://127.0.0.1:9999/api/media/med-ssrf-1',
+        '//images.unsplash.com/photo-1515263487990-61b07816b324',
+      ];
+      for (const badUrl of externalUrls) {
+        assert.equal(
+          sanitizePublicPhotoUrl(badUrl, { allowedOrigins: [baseUrl] }),
+          undefined,
+          `External URL must be rejected: ${badUrl}`
+        );
+      }
+
+      const patchBadRes = await fetch(`${baseUrl}/api/reports/${reportAId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: superCookie,
+          'X-CSRF-Token': superCsrf,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({
+          status: 'selesai',
+          resolvedPhotoUrl:
+            'https://images.unsplash.com/photo-1515263487990-61b07816b324?auto=format&fit=crop&w=800&q=80',
+        }),
+      });
+      assert.equal(patchBadRes.status, 400, 'PATCH must reject external Unsplash URL with 400');
+
+      const putBadRes = await fetch(`${baseUrl}/api/reports/${reportAId}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: superCookie,
+          'X-CSRF-Token': superCsrf,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({
+          resolvedPhotoUrl: 'https://evil.example.com/fake-resolved.jpg',
+        }),
+      });
+      assert.equal(putBadRes.status, 400, 'PUT must reject arbitrary external URL with 400');
+    });
+
+    // TEST 37: URL Vercel Blob langsung & S3 direct URL tetap dibuang
+    await runTest('37. Direct Vercel Blob and S3 URLs are strictly stripped from public/tracking serializers', () => {
+      const directStorageUrls = [
+        'https://abc123.private.blob.vercel-storage.com/cigap-private/med-123.jpg',
+        'https://abc123.public.blob.vercel-storage.com/cigap-private/med-123.jpg',
+        'https://my-bucket.s3.ap-southeast-1.amazonaws.com/cigap/med-123.jpg',
+      ];
+      for (const url of directStorageUrls) {
+        assert.equal(sanitizePublicPhotoUrl(url, { allowedOrigins: [baseUrl] }), undefined);
+        const dto = serializePublicReport(
+          {
+            id: 'CPT-2026-904',
+            title: 'Uji Blob Direct URL',
+            description: 'Deskripsi uji.',
+            category: 'lainnya',
+            status: 'selesai',
+            kelurahan: 'Ciputat',
+            locationName: 'Jl. Uji',
+            coordinates: { lat: -6.31, lng: 106.74 },
+            isAnonymous: true,
+            photoUrl: url,
+            photos: [{ id: 'ph-blob', url, uploadedAt: 'now' }],
+            resolvedPhotoUrl: url,
+            createdAt: 'now',
+            updatedAt: 'now',
+            upvotes: 0,
+            timeline: [],
+          },
+          { allowedOrigins: [baseUrl] }
+        );
+        assert.equal(dto.photoUrl, '');
+        assert.equal(dto.photos.length, 0);
+        assert.equal(dto.resolvedPhotoUrl, undefined);
+      }
+    });
+
+    // TEST 38: data:image, javascript:, dan path traversal tetap dibuang
+    await runTest('38. Raw data:image, javascript:, and path traversal URLs are strictly rejected', () => {
+      const dangerousUrls = [
+        VALID_1X1_PNG_DATA_URL,
+        'javascript:alert(1)',
+        'JAVASCRIPT:alert(document.cookie)',
+        '/assets/images/../../server.ts',
+        '/uploads/../../../etc/passwd',
+        '/api/media/../admin/reports',
+        `${baseUrl}/assets/images/../../secret.txt`,
+      ];
+      for (const url of dangerousUrls) {
+        assert.equal(
+          sanitizePublicPhotoUrl(url, { allowedOrigins: [baseUrl] }),
+          undefined,
+          `Dangerous URL must be rejected: ${url}`
+        );
+      }
+    });
+
+    // TEST 39: Upload foto hasil oleh PETUGAS_LAPANGAN hanya berhasil pada laporan yang ditugaskan (+ VERIFIKATOR ditolak)
+    let reportAResolvedMediaId = '';
+    let reportAResolvedUrl = '';
+    await runTest('39. PETUGAS_LAPANGAN upload succeeds ONLY on assigned report (403 unassigned, 400 missing reportId) and VERIFIKATOR is 403', async () => {
+      // 39a. VERIFIKATOR lacks canUploadFieldPhoto -> 403
+      const verifUpload = await fetch(`${baseUrl}/api/admin/uploads`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: verifCookie,
+          'X-CSRF-Token': verifCsrf,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({
+          dataUrl: VALID_1X1_PNG_DATA_URL,
+          caption: 'Verifikator tidak boleh unggah',
+          reportId: reportAId,
+        }),
+      });
+      assert.equal(verifUpload.status, 403, 'VERIFIKATOR must receive 403 on POST /api/admin/uploads');
+
+      // 39b. PETUGAS_LAPANGAN without reportId -> 400
+      const fieldNoReportId = await fetch(`${baseUrl}/api/admin/uploads`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: fieldCookie,
+          'X-CSRF-Token': fieldCsrf,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({
+          dataUrl: VALID_1X1_PNG_DATA_URL,
+          caption: 'Tanpa reportId',
+        }),
+      });
+      assert.equal(fieldNoReportId.status, 400, 'PETUGAS_LAPANGAN upload without reportId must return 400');
+
+      // 39c. PETUGAS_LAPANGAN targeting unassigned Report B -> 403
+      const fieldUnassigned = await fetch(`${baseUrl}/api/admin/uploads`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: fieldCookie,
+          'X-CSRF-Token': fieldCsrf,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({
+          dataUrl: VALID_1X1_PNG_DATA_URL,
+          caption: 'Laporan bukan tugas saya',
+          reportId: reportBId,
+        }),
+      });
+      assert.equal(fieldUnassigned.status, 403, 'PETUGAS_LAPANGAN upload on unassigned report must return 403');
+
+      // 39d. PETUGAS_LAPANGAN targeting assigned Report A -> 201 with clean internal /api/media/med-... URL (no ?t=)
+      const fieldAssigned = await fetch(`${baseUrl}/api/admin/uploads`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: fieldCookie,
+          'X-CSRF-Token': fieldCsrf,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({
+          dataUrl: VALID_1X1_PNG_DATA_URL,
+          caption: 'Bukti penyelesaian petugas',
+          reportId: reportAId,
+        }),
+      });
+      assert.equal(fieldAssigned.status, 201, 'PETUGAS_LAPANGAN upload on assigned report must return 201');
+      const uploadedJson = (await fieldAssigned.json()) as { id: string; url: string };
+      assert.ok(uploadedJson.id.startsWith('med-'));
+      assert.equal(
+        uploadedJson.url,
+        `/api/media/${uploadedJson.id}`,
+        'Report-bound admin upload must return clean /api/media/med-... URL without ?t='
+      );
+      reportAResolvedMediaId = uploadedJson.id;
+      reportAResolvedUrl = uploadedJson.url;
+    });
+
+    // TEST 40: Media hasil yang belum direferensikan (pre-submit) & media belum tertaut tetap 403 bagi publik
+    await runTest('40. Unlinked and pre-commit unreferenced resolution media remain 403 for unauthenticated public', async () => {
+      // Unlinked admin upload (by SUPER_ADMIN without reportId)
+      const unlinkedAdminRes = await fetch(`${baseUrl}/api/admin/uploads`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: superCookie,
+          'X-CSRF-Token': superCsrf,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({ dataUrl: VALID_1X1_PNG_DATA_URL, caption: 'Belum tertaut' }),
+      });
+      assert.equal(unlinkedAdminRes.status, 201);
+      const unlinkedAdminJson = (await unlinkedAdminRes.json()) as { id: string };
+
+      const publicUnlinkedFetch = await fetch(`${baseUrl}/api/media/${unlinkedAdminJson.id}`);
+      assert.equal(publicUnlinkedFetch.status, 403, 'Unlinked resolution photo without token must return 403');
+
+      // Pre-commit bound resolution photo (reportId=reportAId, NOT yet referenced on reportA.resolvedPhotoUrl)
+      const publicPreCommitFetch = await fetch(`${baseUrl}/api/media/${reportAResolvedMediaId}`);
+      assert.equal(
+        publicPreCommitFetch.status,
+        403,
+        'Resolution photo bound to reportId but not yet committed to report must return 403 to public'
+      );
+
+      // Assigned field officer CAN still preview their uploaded photo using staff session cookie
+      const staffPreviewFetch = await fetch(`${baseUrl}/api/media/${reportAResolvedMediaId}`, {
+        headers: { Cookie: fieldCookie },
+      });
+      assert.equal(staffPreviewFetch.status, 200, 'Assigned field officer can preview uploaded resolution photo');
+    });
+
+    // TEST 41: Media hasil yang terhubung pada laporan selesai dapat diakses publik melalui /api/media/:mediaId & tampil di semua endpoint publik
+    let publicReportAFetched: ReportItem | null = null;
+    await runTest('41. Committed resolution photo on selesai report is served (200 no-store) via /api/media/:mediaId and returned by public & tracking APIs', async () => {
+      // Field officer completes assigned Report A with uploaded resolution photo
+      const completeRes = await fetch(`${baseUrl}/api/reports/${reportAId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: fieldCookie,
+          'X-CSRF-Token': fieldCsrf,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({
+          status: 'selesai',
+          publicStatusNote: 'Pengaspalan ulang selesai dikerjakan.',
+          resolvedPhotoUrl: reportAResolvedUrl,
+        }),
+      });
+      assert.equal(completeRes.status, 200);
+
+      // 41a. Public GET /api/media/:mediaId returns 200 with strict no-store headers
+      const publicMediaRes = await fetch(`${baseUrl}/api/media/${reportAResolvedMediaId}`);
+      assert.equal(publicMediaRes.status, 200, 'Committed resolution photo on selesai report must be accessible publicly');
+      assertStrictNoStoreMediaHeaders(publicMediaRes, 'Test 41 public resolution photo');
+
+      // 41b. GET /api/reports includes resolvedPhotoUrl for Report A
+      const listRes = await fetch(`${baseUrl}/api/reports`);
+      assert.equal(listRes.status, 200);
+      const listJson = (await listRes.json()) as { reports: Array<Record<string, unknown>> };
+      const foundA = listJson.reports.find((r) => r.id === reportAId);
+      assert.ok(foundA, 'Report A must exist in GET /api/reports');
+      assert.equal(foundA.resolvedPhotoUrl, reportAResolvedUrl);
+      assertNoForbiddenPublicKeys(foundA, 'GET /api/reports Report A');
+
+      // 41c. GET /api/reports/:id includes resolvedPhotoUrl for Report A
+      const detailRes = await fetch(`${baseUrl}/api/reports/${reportAId}`);
+      assert.equal(detailRes.status, 200);
+      const detailJson = (await detailRes.json()) as { report: Record<string, unknown> };
+      assert.equal(detailJson.report.resolvedPhotoUrl, reportAResolvedUrl);
+      assertNoForbiddenPublicKeys(detailJson.report, 'GET /api/reports/:id Report A');
+      publicReportAFetched = detailJson.report as unknown as ReportItem;
+
+      // 41d. GET /api/tracking/lookup includes resolvedPhotoUrl for Report A
+      const trackRes = await fetch(
+        `${baseUrl}/api/tracking/lookup?ticket=${encodeURIComponent(reportAId)}&token=${encodeURIComponent(reportAToken)}`
+      );
+      assert.equal(trackRes.status, 200);
+      const trackJson = (await trackRes.json()) as { report: Record<string, unknown> };
+      assert.equal(trackJson.report.resolvedPhotoUrl, reportAResolvedUrl);
+      assertNoForbiddenPublicKeys(trackJson.report, 'GET /api/tracking/lookup Report A');
+    });
+
+    // TEST 42: Media hasil pada laporan yang ditolak/karantina tetap 403 & tidak muncul di serializer
+    await runTest('42. Resolution photo on rejected/quarantined report returns 403 publicly and is stripped from serializers', async () => {
+      const beforeRejectPhoto = await uploadImage();
+      const createRejRes = await fetch(`${baseUrl}/api/reports`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Laporan uji tolak dengan foto hasil',
+          description: 'Laporan uji untuk memastikan foto hasil pada laporan ditolak tetap diblokir 403.',
+          category: 'lainnya',
+          kelurahan: 'Ciputat',
+          locationName: 'Jl. Uji Tolak Ciputat',
+          coordinates: { lat: -6.311, lng: 106.747 },
+          isAnonymous: true,
+          identityMode: 'fully_anonymous',
+          photoUrl: beforeRejectPhoto.url,
+          photos: [{ id: beforeRejectPhoto.id, url: beforeRejectPhoto.url }],
+        }),
+      });
+      assert.equal(createRejRes.status, 201);
+      const createdRej = (await createRejRes.json()) as {
+        report: { id: string };
+        trackingToken: string;
+      };
+      const rejId = createdRej.report.id;
+
+      // Upload a resolution photo bound to rejId, complete it, then reject/quarantine it
+      const rejResolvedUp = await fetch(`${baseUrl}/api/admin/uploads`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: superCookie,
+          'X-CSRF-Token': superCsrf,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({
+          dataUrl: VALID_1X1_PNG_DATA_URL,
+          caption: 'Foto hasil sementara',
+          reportId: rejId,
+        }),
+      });
+      assert.equal(rejResolvedUp.status, 201);
+      const rejResolvedJson = (await rejResolvedUp.json()) as { id: string; url: string };
+
+      const rejectRes = await fetch(`${baseUrl}/api/reports/${rejId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: superCookie,
+          'X-CSRF-Token': superCsrf,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({
+          status: 'ditolak',
+          rejectionReason: 'Laporan tidak valid saat audit ulang.',
+          resolvedPhotoUrl: rejResolvedJson.url,
+        }),
+      });
+      assert.equal(rejectRes.status, 200);
+
+      // Public media fetch MUST be 403
+      const pubRejMediaRes = await fetch(`${baseUrl}/api/media/${rejResolvedJson.id}`);
+      assert.equal(pubRejMediaRes.status, 403, 'Resolution photo on rejected report must return 403');
+
+      // Tracking lookup for rejected report MUST hide resolvedPhotoUrl
+      const rejTrackRes = await fetch(
+        `${baseUrl}/api/tracking/lookup?ticket=${encodeURIComponent(rejId)}&token=${encodeURIComponent(createdRej.trackingToken)}`
+      );
+      assert.equal(rejTrackRes.status, 200);
+      const rejTrackJson = (await rejTrackRes.json()) as { report: Record<string, unknown> };
+      assert.equal(rejTrackJson.report.resolvedPhotoUrl, undefined, 'Rejected tracking response must hide resolvedPhotoUrl');
+    });
+
+    // TEST 43: Foto tidak bocor ke laporan warga lain (cross-report isolation pada PATCH, PUT, dan GET)
+    await runTest('43. Cross-report media isolation blocks attaching Report A resolution photo to Report B and keeps Report B clean', async () => {
+      // Attempt to attach Report A's resolution photo to Report B via PATCH -> 403
+      const hijackPatch = await fetch(`${baseUrl}/api/reports/${reportBId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: superCookie,
+          'X-CSRF-Token': superCsrf,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({
+          status: 'selesai',
+          resolvedPhotoUrl: reportAResolvedUrl,
+        }),
+      });
+      assert.equal(hijackPatch.status, 403, 'PATCH must reject attaching Report A media to Report B with 403');
+
+      // Attempt to attach Report A's resolution photo to Report B via PUT -> 403
+      const hijackPut = await fetch(`${baseUrl}/api/reports/${reportBId}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: superCookie,
+          'X-CSRF-Token': superCsrf,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({
+          resolvedPhotoUrl: reportAResolvedUrl,
+        }),
+      });
+      assert.equal(hijackPut.status, 403, 'PUT must reject attaching Report A media to Report B with 403');
+
+      // Verify Report B public response has NO resolvedPhotoUrl from Report A
+      const reportBRes = await fetch(`${baseUrl}/api/reports/${reportBId}`);
+      assert.equal(reportBRes.status, 200);
+      const reportBJson = (await reportBRes.json()) as { report: Record<string, unknown> };
+      assert.equal(reportBJson.report.resolvedPhotoUrl, undefined, 'Report B must NOT contain Report A resolution photo');
+      assert.ok(!JSON.stringify(reportBJson.report).includes(reportAResolvedMediaId));
+    });
+
+    // TEST 44: Mode Warga (ReportTrackingView) merender SEBELUM & SESUDAH saat resolvedPhotoUrl tersedia, fallback jujur bila belum ada, dan menyembunyikan untuk ditolak
+    await runTest('44. ReportTrackingView renders SEBELUM & SESUDAH comparison when resolvedPhotoUrl is present, honest fallback when absent, and hides media for ditolak', () => {
+      assert.ok(publicReportAFetched, 'Public Report A payload from API must be available');
+
+      // 44a. With resolvedPhotoUrl from public API -> renders BeforeAfterComparison with SEBELUM PERBAIKAN & SESUDAH PERBAIKAN
+      const htmlWithAfter = renderToStaticMarkup(
+        React.createElement(ReportTrackingView, {
+          reports: [publicReportAFetched!],
+          notifications: [],
+          onUpvoteReport: () => {},
+          onSubmitFeedback: () => {},
+          onOpenCreateReport: () => {},
+          selectedReportId: publicReportAFetched!.id,
+        })
+      );
+      assert.ok(htmlWithAfter.includes('SEBELUM PERBAIKAN'), 'Mode Warga must render SEBELUM PERBAIKAN label');
+      assert.ok(htmlWithAfter.includes('SESUDAH PERBAIKAN'), 'Mode Warga must render SESUDAH PERBAIKAN label');
+      assert.ok(
+        htmlWithAfter.includes(`/api/media/${beforePhotoA.id}`),
+        'Mode Warga must render initial citizen evidence photo on before side'
+      );
+      assert.ok(
+        htmlWithAfter.includes(reportAResolvedUrl),
+        'Mode Warga must render official resolvedPhotoUrl on after side'
+      );
+
+      // 44b. Selesai WITHOUT resolvedPhotoUrl -> honest fallback, does NOT pretend completion photo exists
+      const selesaiNoPhoto: ReportItem = {
+        ...publicReportAFetched!,
+        resolvedPhotoUrl: undefined,
+      };
+      const htmlWithoutAfter = renderToStaticMarkup(
+        React.createElement(ReportTrackingView, {
+          reports: [selesaiNoPhoto],
+          notifications: [],
+          onUpvoteReport: () => {},
+          onSubmitFeedback: () => {},
+          onOpenCreateReport: () => {},
+          selectedReportId: selesaiNoPhoto.id,
+        })
+      );
+      assert.ok(
+        htmlWithoutAfter.includes('Foto Hasil Penyelesaian Belum Tersedia'),
+        'Selesai without resolvedPhotoUrl must display honest missing-photo fallback'
+      );
+      assert.ok(
+        !htmlWithoutAfter.includes('SESUDAH PERBAIKAN'),
+        'Must not render BeforeAfterComparison when resolvedPhotoUrl is missing'
+      );
+
+      // 44c. Rejected report -> NEVER renders before or after photos even if passed defensively
+      const rejectedDefensive: ReportItem = {
+        ...publicReportAFetched!,
+        status: 'ditolak',
+      };
+      const htmlRejected = renderToStaticMarkup(
+        React.createElement(ReportTrackingView, {
+          reports: [rejectedDefensive],
+          notifications: [],
+          onUpvoteReport: () => {},
+          onSubmitFeedback: () => {},
+          onOpenCreateReport: () => {},
+          selectedReportId: rejectedDefensive.id,
+        })
+      );
+      assert.ok(
+        !htmlRejected.includes(reportAResolvedUrl),
+        'Rejected report must NEVER render resolvedPhotoUrl in ReportTrackingView'
+      );
+      assert.ok(
+        !htmlRejected.includes('SESUDAH PERBAIKAN'),
+        'Rejected report must NEVER render BeforeAfterComparison'
+      );
     });
   } finally {
     if (sseListener) {

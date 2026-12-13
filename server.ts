@@ -80,6 +80,7 @@ import {
   classifyMediaVisibility,
   isMediaIdReferencedOnReport,
   isReportQuarantinedOrRejected,
+  sanitizePublicPhotoUrl,
   serializePublicReport,
   serializeStaffReport,
   serializeTrackingReport,
@@ -1137,7 +1138,7 @@ function getClientIp(req: Request): string {
 
 function sanitizePublicReport(
   r: StoredReportItem,
-  options: { hasSupported?: boolean } = {}
+  options: { hasSupported?: boolean; allowedOrigins?: Iterable<string> } = {}
 ): PublicReportItem {
   return serializePublicReport(r, options);
 }
@@ -1157,8 +1158,11 @@ function sanitizeStaffReport(
   });
 }
 
-function sanitizeTrackingReport(r: StoredReportItem): TrackingReportItem {
-  return serializeTrackingReport(r);
+function sanitizeTrackingReport(
+  r: StoredReportItem,
+  options: { allowedOrigins?: Iterable<string> } = {}
+): TrackingReportItem {
+  return serializeTrackingReport(r, options);
 }
 
 function filterPublicNotifications(
@@ -2670,77 +2674,119 @@ export function createCigapServerApp(): express.Express {
     }
   });
 
-  // Upload image file for officer resolution/edit evidence (admin-protected -> private storage)
-  app.post('/api/admin/uploads', requireAdminAuth, async (req: Request, res: Response) => {
-    try {
-      const session = (req as Request & { staffSession?: StoredAdminSession }).staffSession;
-      if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
-        res.status(400).json({ error: 'Payload unggahan foto petugas tidak valid.' });
-        return;
-      }
-      const { dataUrl, caption, reportId } = req.body as {
-        dataUrl?: unknown;
-        caption?: unknown;
-        reportId?: unknown;
-      };
-      if (!dataUrl || typeof dataUrl !== 'string') {
-        res.status(400).json({ error: 'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.' });
-        return;
-      }
-      if (caption !== undefined && typeof caption !== 'string') {
-        res.status(400).json({ error: 'Keterangan foto harus berupa teks.' });
-        return;
-      }
-      const safeCaption = typeof caption === 'string' ? caption.trim().slice(0, 300) || undefined : undefined;
-
-      let validated: ReturnType<typeof decodeAndValidateDataUrl>;
+  // Upload image file for officer resolution/edit evidence (staff RBAC + assigned-scope protected -> private storage)
+  app.post(
+    '/api/admin/uploads',
+    requireStaffAuth('canUploadFieldPhoto'),
+    async (req: Request, res: Response) => {
       try {
-        validated = decodeAndValidateDataUrl(dataUrl);
-      } catch (valErr) {
-        const statusCode = valErr instanceof MediaValidationError ? valErr.statusCode : 400;
-        res.status(statusCode).json({
-          error:
-            valErr instanceof Error
-              ? valErr.message
-              : 'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.',
+        const session = (req as Request & { staffSession: StoredAdminSession }).staffSession;
+        if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+          res.status(400).json({ error: 'Payload unggahan foto petugas tidak valid.' });
+          return;
+        }
+        const { dataUrl, caption, reportId } = req.body as {
+          dataUrl?: unknown;
+          caption?: unknown;
+          reportId?: unknown;
+        };
+        if (!dataUrl || typeof dataUrl !== 'string') {
+          res.status(400).json({ error: 'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.' });
+          return;
+        }
+        if (caption !== undefined && typeof caption !== 'string') {
+          res.status(400).json({ error: 'Keterangan foto harus berupa teks.' });
+          return;
+        }
+        if (reportId !== undefined && reportId !== null && typeof reportId !== 'string') {
+          res.status(400).json({ error: 'ID laporan tidak valid.' });
+          return;
+        }
+        const safeCaption =
+          typeof caption === 'string' ? caption.trim().slice(0, 300) || undefined : undefined;
+        const normalizedReportId =
+          typeof reportId === 'string' && reportId.trim() ? reportId.trim() : null;
+
+        // PETUGAS_LAPANGAN (onlyAssignedReports) MUST target a report explicitly assigned to them
+        if (hasStaffPermission(session.role, 'onlyAssignedReports') && !normalizedReportId) {
+          res.status(400).json({
+            error: 'Nomor tiket laporan wajib disertakan saat petugas lapangan mengunggah foto hasil.',
+          });
+          return;
+        }
+
+        if (normalizedReportId) {
+          const currentDb = await loadDatabaseUnified();
+          const targetReport = currentDb.reports.find((r) => r.id === normalizedReportId);
+          if (!targetReport) {
+            res.status(404).json({ error: `Laporan #${normalizedReportId} tidak ditemukan.` });
+            return;
+          }
+          if (
+            hasStaffPermission(session.role, 'onlyAssignedReports') &&
+            !isReportAssignedToStaff(targetReport, session)
+          ) {
+            res.status(403).json({
+              error:
+                'Akses ditolak. Petugas lapangan hanya dapat mengunggah foto pada laporan yang ditugaskan kepada Anda.',
+            });
+            return;
+          }
+        }
+
+        let validated: ReturnType<typeof decodeAndValidateDataUrl>;
+        try {
+          validated = decodeAndValidateDataUrl(dataUrl);
+        } catch (valErr) {
+          const statusCode = valErr instanceof MediaValidationError ? valErr.statusCode : 400;
+          res.status(statusCode).json({
+            error:
+              valErr instanceof Error
+                ? valErr.message
+                : 'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.',
+          });
+          return;
+        }
+
+        const stored = await storePrivateMediaBuffer({
+          buffer: validated.buffer,
+          mimeType: validated.mimeType,
+          ext: validated.ext,
+          sha256: validated.sha256,
+          kind: 'hasil_penanganan',
+          prefix: 'officer-resolved',
+          uploadsDir: getUploadsDir(),
+          reportId: normalizedReportId,
+          uploadedBy: session.staffId || 'staff',
         });
-        return;
-      }
 
-      const stored = await storePrivateMediaBuffer({
-        buffer: validated.buffer,
-        mimeType: validated.mimeType,
-        ext: validated.ext,
-        sha256: validated.sha256,
-        kind: 'hasil_penanganan',
-        prefix: 'officer-resolved',
-        uploadsDir: getUploadsDir(),
-        reportId: typeof reportId === 'string' && reportId.trim() ? reportId.trim() : null,
-        uploadedBy: session?.staffId || 'staff',
-      });
+        // Once bound to a specific report, revoke preview token immediately and return clean internal path
+        if (normalizedReportId) {
+          stored.record.accessTokenHash = null;
+        }
 
-      try {
-        await persistMediaMetadata(stored.record);
-      } catch (metaErr) {
-        await deletePrivateMediaObject(stored.record, getUploadsDir(), {
-          maxRetries: 1,
-          retryDelayMs: 50,
-        }).catch(() => {});
-        console.error('Admin upload metadata persistence error:', metaErr);
-        res.status(503).json({
-          error: 'Gagal menyimpan metadata foto petugas. Unggahan dibatalkan.',
+        try {
+          await persistMediaMetadata(stored.record);
+        } catch (metaErr) {
+          await deletePrivateMediaObject(stored.record, getUploadsDir(), {
+            maxRetries: 1,
+            retryDelayMs: 50,
+          }).catch(() => {});
+          console.error('Admin upload metadata persistence error:', metaErr);
+          res.status(503).json({
+            error: 'Gagal menyimpan metadata foto petugas. Unggahan dibatalkan.',
+          });
+          return;
+        }
+
+        res.status(201).json({
+          id: stored.record.id,
+          url: normalizedReportId ? `/api/media/${stored.record.id}` : stored.proxyUrl,
+          caption: safeCaption,
+          uploadedAt: formatWibNow(),
+          storageProvider: stored.record.storageProvider,
+          isPrivate: true,
         });
-        return;
-      }
-
-      res.status(201).json({
-        id: stored.record.id,
-        url: stored.proxyUrl,
-        caption: safeCaption,
-        uploadedAt: formatWibNow(),
-        storageProvider: stored.record.storageProvider,
-        isPrivate: true,
-      });
     } catch (err) {
       if (err instanceof MediaValidationError) {
         res.status(err.statusCode).json({ error: err.message });
@@ -3627,9 +3673,12 @@ export function createCigapServerApp(): express.Express {
       db = await loadDatabaseUnified();
       const supporterHash = getOrCreateSupporterHash(req, res);
       const supportedIds = getSupportedReportIdSet(db.supports, supporterHash);
+      const allowedOrigins = getAllowedOrigins(req);
       const publicReports = db.reports
         .filter((r) => !isReportQuarantinedOrRejected(r))
-        .map((r) => sanitizePublicReport(r, { hasSupported: supportedIds.has(r.id) }));
+        .map((r) =>
+          sanitizePublicReport(r, { hasSupported: supportedIds.has(r.id), allowedOrigins })
+        );
       res.json({
         reports: publicReports,
         notifications: filterPublicNotifications(db.notifications, db.reports),
@@ -3654,7 +3703,10 @@ export function createCigapServerApp(): express.Express {
       const supportedIds = getSupportedReportIdSet(db.supports, supporterHash);
       const reportNotifications = db.notifications.filter((n) => n.reportId === report.id);
       res.json({
-        report: sanitizePublicReport(report, { hasSupported: supportedIds.has(report.id) }),
+        report: sanitizePublicReport(report, {
+          hasSupported: supportedIds.has(report.id),
+          allowedOrigins: getAllowedOrigins(req),
+        }),
         notifications: reportNotifications,
       });
     } catch (err) {
@@ -3723,7 +3775,7 @@ export function createCigapServerApp(): express.Express {
 
     res.json({
       verifiedByToken: true,
-      report: sanitizeTrackingReport(report),
+      report: sanitizeTrackingReport(report, { allowedOrigins: getAllowedOrigins(req) }),
       notifications: safeNotifications,
     });
   });
@@ -5158,10 +5210,40 @@ export function createCigapServerApp(): express.Express {
         }
       }
 
+      // Role-level permission check for setting/clearing resolution photo
+      if (resolvedPhotoUrl !== undefined && !hasStaffPermission(session.role, 'canUploadFieldPhoto')) {
+        res.status(403).json({
+          error: 'Peran Anda tidak memiliki izin untuk mengunggah atau mengubah foto hasil penanganan.',
+        });
+        return;
+      }
+
+      const trimmedIncomingResolvedPhoto =
+        typeof resolvedPhotoUrl === 'string' ? resolvedPhotoUrl.trim() : undefined;
+      const requestAllowedOrigins = getAllowedOrigins(req);
+
+      let validatedIncomingResolvedPhoto: string | undefined;
+      if (
+        trimmedIncomingResolvedPhoto &&
+        !trimmedIncomingResolvedPhoto.startsWith('data:image/')
+      ) {
+        const sanitized = sanitizePublicPhotoUrl(trimmedIncomingResolvedPhoto, {
+          allowedOrigins: requestAllowedOrigins,
+        });
+        if (!sanitized) {
+          res.status(400).json({
+            error:
+              'URL foto hasil penyelesaian tidak valid. Unggah foto melalui form resmi atau gunakan aset internal CiGap.',
+          });
+          return;
+        }
+        validatedIncomingResolvedPhoto = sanitized;
+      }
+
       // Persist any inline resolved photo via private media storage BEFORE acquiring DB lock
       let prePersistedResolvedPhoto: { url: string; mediaRecord: PgMediaObjectRecord } | null = null;
-      if (typeof resolvedPhotoUrl === 'string' && resolvedPhotoUrl.startsWith('data:image/')) {
-        prePersistedResolvedPhoto = await persistInlineDataUrlUnified(resolvedPhotoUrl, {
+      if (trimmedIncomingResolvedPhoto && trimmedIncomingResolvedPhoto.startsWith('data:image/')) {
+        prePersistedResolvedPhoto = await persistInlineDataUrlUnified(trimmedIncomingResolvedPhoto, {
           prefix: `resolved-${reportId}`,
           kind: 'hasil_penanganan',
           uploadedBy: session.staffId || 'staff',
@@ -5190,9 +5272,17 @@ export function createCigapServerApp(): express.Express {
         const nowWib = formatWibNow(now);
         const nowIso = now.toISOString();
 
-        let finalResolvedPhoto = prePersistedResolvedPhoto
-          ? prePersistedResolvedPhoto.url
-          : resolvedPhotoUrl || existing.resolvedPhotoUrl;
+        let finalResolvedPhoto: string | undefined;
+        if (prePersistedResolvedPhoto) {
+          finalResolvedPhoto = `/api/media/${prePersistedResolvedPhoto.mediaRecord.id}`;
+        } else if (validatedIncomingResolvedPhoto) {
+          finalResolvedPhoto = validatedIncomingResolvedPhoto;
+        } else if (trimmedIncomingResolvedPhoto === '') {
+          finalResolvedPhoto = undefined;
+        } else {
+          finalResolvedPhoto = existing.resolvedPhotoUrl;
+        }
+
         if (prePersistedResolvedPhoto) {
           const existingMedia = Array.isArray(currentDb.mediaObjects)
             ? [...currentDb.mediaObjects]
@@ -5203,16 +5293,60 @@ export function createCigapServerApp(): express.Express {
               reportId,
               accessTokenHash: null,
             });
+          } else {
+            for (let mi = 0; mi < existingMedia.length; mi += 1) {
+              if (existingMedia[mi].id === prePersistedResolvedPhoto!.mediaRecord.id) {
+                existingMedia[mi] = { ...existingMedia[mi], reportId, accessTokenHash: null };
+              }
+            }
           }
           currentDb.mediaObjects = existingMedia;
-        } else if (finalResolvedPhoto && finalResolvedPhoto.startsWith('/api/media/')) {
-          const cleanMediaId = extractMediaIdFromUrl(finalResolvedPhoto);
-          if (cleanMediaId) {
-            finalResolvedPhoto = `/api/media/${cleanMediaId}`;
-            currentDb.mediaObjects = (currentDb.mediaObjects || []).map((m) =>
-              m.id === cleanMediaId ? { ...m, reportId, accessTokenHash: null } : m
-            );
+        } else if (
+          validatedIncomingResolvedPhoto &&
+          validatedIncomingResolvedPhoto.startsWith('/api/media/')
+        ) {
+          const cleanMediaId = extractMediaIdFromUrl(validatedIncomingResolvedPhoto);
+          if (!cleanMediaId) {
+            return { status: 'invalid_media' as const };
           }
+          let mediaRecord =
+            (currentDb.mediaObjects || []).find((m) => m.id === cleanMediaId) || null;
+          if (!mediaRecord && isPostgresDriverEnabled()) {
+            const pgCtx = await getMediaAccessContextFromPg(cleanMediaId);
+            mediaRecord = pgCtx.record;
+          }
+          if (!mediaRecord) {
+            return { status: 'invalid_media' as const };
+          }
+          // Cross-report isolation: prevent attaching media owned by another citizen's report
+          if (mediaRecord.reportId && mediaRecord.reportId !== reportId) {
+            return { status: 'forbidden_media_cross_report' as const };
+          }
+          if (
+            hasStaffPermission(session.role, 'onlyAssignedReports') &&
+            !mediaRecord.reportId &&
+            mediaRecord.uploadedBy &&
+            mediaRecord.uploadedBy !== session.staffId
+          ) {
+            return { status: 'forbidden_media_cross_report' as const };
+          }
+
+          finalResolvedPhoto = `/api/media/${cleanMediaId}`;
+          const nextMediaList = Array.isArray(currentDb.mediaObjects)
+            ? [...currentDb.mediaObjects]
+            : [];
+          const existingIdx = nextMediaList.findIndex((m) => m.id === cleanMediaId);
+          const linkedRecord: PgMediaObjectRecord = {
+            ...mediaRecord,
+            reportId,
+            accessTokenHash: null,
+          };
+          if (existingIdx >= 0) {
+            nextMediaList[existingIdx] = linkedRecord;
+          } else {
+            nextMediaList.push(linkedRecord);
+          }
+          currentDb.mediaObjects = nextMediaList;
         }
 
         // Resolve assigned staff if provided by ADMIN_POSKO or SUPER_ADMIN
@@ -5432,11 +5566,25 @@ export function createCigapServerApp(): express.Express {
         res.status(400).json({ error: 'Petugas yang ditugaskan tidak ditemukan atau tidak aktif.' });
         return;
       }
+      if (outcome.status === 'invalid_media') {
+        res.status(400).json({
+          error: 'Media foto hasil tidak ditemukan pada penyimpanan internal.',
+        });
+        return;
+      }
+      if (outcome.status === 'forbidden_media_cross_report') {
+        res.status(403).json({
+          error: 'Media foto ini sudah terhubung dengan laporan lain dan tidak dapat digunakan ulang.',
+        });
+        return;
+      }
 
       if (isReportQuarantinedOrRejected(outcome.updated)) {
         broadcastEvent('report_deleted', { reportId: outcome.updated.id });
       } else {
-        const publicReport = sanitizePublicReport(outcome.updated);
+        const publicReport = sanitizePublicReport(outcome.updated, {
+          allowedOrigins: requestAllowedOrigins,
+        });
         broadcastEvent('report_updated', {
           report: publicReport,
           notifications: outcome.createdNotifications,
@@ -5598,6 +5746,26 @@ export function createCigapServerApp(): express.Express {
             }))
         : undefined;
 
+      const putAllowedOrigins = getAllowedOrigins(req);
+      let validatedPutResolvedPhoto: string | undefined;
+      if (
+        typeof body.resolvedPhotoUrl === 'string' &&
+        body.resolvedPhotoUrl.trim() !== '' &&
+        !body.resolvedPhotoUrl.trim().startsWith('data:image/')
+      ) {
+        const sanitizedPutResolved = sanitizePublicPhotoUrl(body.resolvedPhotoUrl.trim(), {
+          allowedOrigins: putAllowedOrigins,
+        });
+        if (!sanitizedPutResolved) {
+          res.status(400).json({
+            error:
+              'URL foto hasil penyelesaian tidak valid. Unggah foto melalui form resmi atau gunakan aset internal CiGap.',
+          });
+          return;
+        }
+        validatedPutResolvedPhoto = sanitizedPutResolved;
+      }
+
       // Persist any inline data:image/* payloads via private media storage BEFORE acquiring DB lock
       const hasInlinePhoto =
         (typeof body.photoUrl === 'string' && body.photoUrl.startsWith('data:image/')) ||
@@ -5624,7 +5792,7 @@ export function createCigapServerApp(): express.Express {
         const currentDb = await loadDatabaseUnified();
         const idx = currentDb.reports.findIndex((r) => r.id === reportId);
         if (idx === -1) {
-          return { notFound: true as const };
+          return { status: 'not_found' as const };
         }
 
         const existing = currentDb.reports[idx];
@@ -5682,11 +5850,17 @@ export function createCigapServerApp(): express.Express {
         const nextPhotos = prePersistedEditPhotos
           ? prePersistedEditPhotos.photos
           : normalizedIncomingPhotos ?? existing.photos;
-        const nextResolvedPhotoUrl = prePersistedEditPhotos
+        const rawNextResolved = prePersistedEditPhotos
           ? prePersistedEditPhotos.resolvedPhotoUrl ?? existing.resolvedPhotoUrl
+          : validatedPutResolvedPhoto !== undefined
+          ? validatedPutResolvedPhoto
           : typeof body.resolvedPhotoUrl === 'string'
           ? body.resolvedPhotoUrl.trim() || undefined
           : existing.resolvedPhotoUrl;
+        const nextResolvedPhotoUrl =
+          rawNextResolved && rawNextResolved.startsWith('/api/media/')
+            ? sanitizePublicPhotoUrl(rawNextResolved, { allowedOrigins: putAllowedOrigins })
+            : rawNextResolved;
 
         const editStep: ReportTimelineStep = {
           id: `t-edit-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
@@ -5805,7 +5979,7 @@ export function createCigapServerApp(): express.Express {
           currentDb.mediaObjects = existingMedia;
         }
 
-        // Link any /api/media/med-... URLs referenced on the edited report and revoke preview tokens
+        // Link any /api/media/med-... URLs referenced on the edited report, enforce cross-report isolation, and revoke preview tokens
         const editMediaIds = new Set<string>();
         const editPrimaryMid = extractMediaIdFromUrl(prepared.photoUrl);
         if (editPrimaryMid) editMediaIds.add(editPrimaryMid);
@@ -5816,9 +5990,36 @@ export function createCigapServerApp(): express.Express {
           if (mid) editMediaIds.add(mid);
         }
         if (editMediaIds.size > 0) {
-          currentDb.mediaObjects = (currentDb.mediaObjects || []).map((m) =>
-            editMediaIds.has(m.id) ? { ...m, reportId, accessTokenHash: null } : m
-          );
+          const nextMediaList = Array.isArray(currentDb.mediaObjects)
+            ? [...currentDb.mediaObjects]
+            : [];
+          for (const mid of editMediaIds) {
+            let mediaRecord = nextMediaList.find((m) => m.id === mid) || null;
+            if (!mediaRecord && isPostgresDriverEnabled()) {
+              const pgCtx = await getMediaAccessContextFromPg(mid);
+              mediaRecord = pgCtx.record;
+            }
+            if (mid === editResolvedMid && validatedPutResolvedPhoto && !mediaRecord) {
+              return { status: 'invalid_media' as const };
+            }
+            if (mediaRecord && mediaRecord.reportId && mediaRecord.reportId !== reportId) {
+              return { status: 'forbidden_media_cross_report' as const };
+            }
+            if (mediaRecord) {
+              const linkedRecord: PgMediaObjectRecord = {
+                ...mediaRecord,
+                reportId,
+                accessTokenHash: null,
+              };
+              const existingIdx = nextMediaList.findIndex((m) => m.id === mid);
+              if (existingIdx >= 0) {
+                nextMediaList[existingIdx] = linkedRecord;
+              } else {
+                nextMediaList.push(linkedRecord);
+              }
+            }
+          }
+          currentDb.mediaObjects = nextMediaList;
         }
 
         currentDb.reports[idx] = prepared;
@@ -5834,18 +6035,32 @@ export function createCigapServerApp(): express.Express {
         });
         await saveDatabaseUnified(currentDb);
         db = currentDb;
-        return { notFound: false as const, prepared };
+        return { status: 'ok' as const, prepared };
       });
 
-      if (outcome.notFound) {
+      if (outcome.status === 'not_found') {
         res.status(404).json({ error: `Laporan #${reportId} tidak ditemukan.` });
+        return;
+      }
+      if (outcome.status === 'invalid_media') {
+        res.status(400).json({
+          error: 'Media foto hasil tidak ditemukan pada penyimpanan internal.',
+        });
+        return;
+      }
+      if (outcome.status === 'forbidden_media_cross_report') {
+        res.status(403).json({
+          error: 'Media foto ini sudah terhubung dengan laporan lain dan tidak dapat digunakan ulang.',
+        });
         return;
       }
 
       if (isReportQuarantinedOrRejected(outcome.prepared)) {
         broadcastEvent('report_deleted', { reportId: outcome.prepared.id });
       } else {
-        const publicReport = sanitizePublicReport(outcome.prepared);
+        const publicReport = sanitizePublicReport(outcome.prepared, {
+          allowedOrigins: putAllowedOrigins,
+        });
         broadcastEvent('report_updated', { report: publicReport, notifications: [] });
       }
       res.json({ report: sanitizeStaffReport(outcome.prepared) });

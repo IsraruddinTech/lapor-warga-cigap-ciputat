@@ -586,14 +586,28 @@ export const ReportTrackingView: React.FC<ReportTrackingProps> = ({
 
               {/* Authentic Reporter Photos Gallery & Before/After Comparison */}
               {(() => {
-                const reporterPhotos = getReportPhotos(activeReport);
+                const isRestrictedReport =
+                  activeReport.status === 'ditolak' ||
+                  Boolean(activeReport.verification?.isSuspectedFake);
+                const reporterPhotos = isRestrictedReport ? [] : getReportPhotos(activeReport);
+                const safeResolvedPhotoUrl =
+                  !isRestrictedReport &&
+                  typeof activeReport.resolvedPhotoUrl === 'string' &&
+                  activeReport.resolvedPhotoUrl.trim() !== ''
+                    ? activeReport.resolvedPhotoUrl.trim()
+                    : undefined;
+
+                if (isRestrictedReport) {
+                  return null;
+                }
+
                 return (
                   <div className="space-y-4">
-                    {activeReport.resolvedPhotoUrl && reporterPhotos.length > 0 ? (
+                    {safeResolvedPhotoUrl && reporterPhotos.length > 0 ? (
                       <>
                         <BeforeAfterComparison
                           beforeUrl={reporterPhotos[0].url}
-                          afterUrl={activeReport.resolvedPhotoUrl}
+                          afterUrl={safeResolvedPhotoUrl}
                           category={activeReport.category}
                           title={activeReport.title}
                           accent={accent}
@@ -611,18 +625,31 @@ export const ReportTrackingView: React.FC<ReportTrackingProps> = ({
                     ) : (
                       <>
                         <ReportPhotoGallery report={activeReport} />
-                        {activeReport.resolvedPhotoUrl && (
+                        {safeResolvedPhotoUrl ? (
                           <div className="p-3 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 space-y-2">
                             <div className="text-xs font-extrabold uppercase text-emerald-700 dark:text-emerald-300">
-                              Dokumentasi Hasil Penyelesaian Petugas
+                              Dokumentasi Hasil Penyelesaian Petugas (Sesudah Perbaikan)
                             </div>
                             <img
-                              src={activeReport.resolvedPhotoUrl}
+                              src={safeResolvedPhotoUrl}
                               alt="Hasil penanganan petugas"
+                              referrerPolicy="no-referrer"
                               className="w-full h-48 object-cover rounded-xl border border-emerald-200 dark:border-emerald-800"
                             />
                           </div>
-                        )}
+                        ) : activeReport.status === 'selesai' ? (
+                          <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-300">
+                            <ImageIcon size={16} className="text-slate-400 shrink-0 mt-0.5" />
+                            <div>
+                              <p className="font-bold text-slate-800 dark:text-slate-100">
+                                Foto Hasil Penyelesaian Belum Tersedia
+                              </p>
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                Status laporan telah dinyatakan selesai ditangani, namun dokumentasi foto sesudah perbaikan belum dilampirkan oleh petugas.
+                              </p>
+                            </div>
+                          </div>
+                        ) : null}
                       </>
                     )}
                   </div>

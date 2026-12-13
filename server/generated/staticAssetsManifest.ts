@@ -21,7 +21,7 @@ export interface StaticAssetsManifest {
 export const STATIC_ASSETS_MANIFEST: StaticAssetsManifest = {
   version: 1,
   generated: true,
-  generatedAt: "2026-12-13T07:31:25.378Z",
+  generatedAt: "2026-12-13T08:40:00.596Z",
   sourceDir: "dist/assets/images",
   entries: [
   {
