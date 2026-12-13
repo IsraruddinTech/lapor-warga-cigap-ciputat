@@ -75,9 +75,11 @@ export const ReportStatusTimeline: React.FC<ReportStatusTimelineProps> = ({
             <span>Status: Laporan Ditolak</span>
           </div>
           <p className="text-xs text-rose-800 dark:text-rose-200 leading-relaxed">
-            <strong>Alasan Penolakan:</strong>{' '}
-            {report.rejectionReason ||
+            <strong>Keterangan Penolakan:</strong>{' '}
+            {report.publicRejectionSummary ||
+              report.rejectionReason ||
               report.verification?.rejectionReason ||
+              report.publicStatusNote ||
               report.adminNotes ||
               'Laporan tidak dapat diproses karena data tidak memenuhi ketentuan verifikasi.'}
           </p>

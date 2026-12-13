@@ -3338,6 +3338,7 @@ async function loadSnapshotFromPostgres(overrideTarget) {
       isDelayed: Boolean(r.is_terlambat),
       delayReason: r.alasan_terlambat || void 0,
       rejectionReason: r.alasan_penolakan || void 0,
+      publicStatusNote: r.catatan_publik || void 0,
       adminNotes: r.catatan_publik || void 0,
       internalNotes: r.catatan_internal || void 0,
       verification: r.verification_json || void 0,
@@ -3627,7 +3628,7 @@ async function syncSnapshotToPostgresTx(client, snapshot, options = {}) {
         Boolean(r.isDelayed),
         r.delayReason || null,
         r.rejectionReason || null,
-        r.adminNotes || null,
+        r.publicStatusNote || r.adminNotes || null,
         r.internalNotes || null,
         r.verification?.trustScore ?? null,
         r.verification ? JSON.stringify(r.verification) : null,
@@ -4056,7 +4057,7 @@ import path2 from "path";
 var STATIC_ASSETS_MANIFEST = {
   version: 1,
   generated: true,
-  generatedAt: "2026-12-13T03:36:13.550Z",
+  generatedAt: "2026-12-13T04:41:19.347Z",
   sourceDir: "dist/assets/images",
   entries: [
     {
@@ -4964,6 +4965,488 @@ async function runProductionPreflightCheck(options = {}) {
   };
 }
 
+// server/reportSerializers.ts
+var GENERIC_REPORTER_NAMES = /* @__PURE__ */ new Set([
+  "warga anonim",
+  "warga ciputat",
+  "warga ciputat (anonim)",
+  "anonim",
+  "tanpa nama",
+  "anonymous",
+  "warga"
+]);
+var INTERNAL_NOTE_MARKERS = [
+  "peringatan sistem:",
+  "skor keaslian",
+  "skor validitas",
+  "verdict:",
+  "audit posko",
+  "ditolak oleh sistem & petugas",
+  "ditugaskan secara internal",
+  "catatan internal",
+  "trust score",
+  "trustscore",
+  "anti-fraud",
+  "anti-hoaks",
+  "gibberish",
+  "duplicate cluster",
+  "koordinat gps di luar"
+];
+var PHONE_LEAK_RE = /(?:\+62|62|0)8[\d\s-]{7,14}/g;
+var EMAIL_LEAK_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
+function isReportQuarantinedOrRejected(r) {
+  if (r.status === "ditolak") return true;
+  if (r.verification?.isSuspectedFake === true) return true;
+  if (r.verification?.fraudAction === "ditolak_hoaks") return true;
+  return false;
+}
+function isRealReporterName(raw) {
+  if (!raw || typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (trimmed.length < 2) return false;
+  return !GENERIC_REPORTER_NAMES.has(trimmed.toLowerCase());
+}
+function maskPublicReporterName(name, isAnonymous) {
+  if (isAnonymous) return "Warga Anonim";
+  const cleaned = (name || "").trim();
+  if (!cleaned) return "Warga Ciputat";
+  const lower = cleaned.toLowerCase();
+  if (lower.startsWith("warga ") || lower === "warga") {
+    return cleaned;
+  }
+  const withoutParens = cleaned.replace(/\s*\([^)]*\)\s*/g, " ").trim();
+  const tokens = withoutParens.split(/\s+/).filter((t) => t.length > 0 && !/^(h\.|hj\.|drs\.|dr\.|ir\.|bpk\.|ibu)$/i.test(t));
+  if (tokens.length === 0) return "Warga Ciputat";
+  if (tokens.length === 1) {
+    const word = tokens[0];
+    return word.length <= 2 ? `${word[0]}*` : `${word[0]}${"*".repeat(Math.min(word.length - 1, 4))}`;
+  }
+  const firstName = tokens[0];
+  const lastInitial = tokens[1][0]?.toUpperCase() || "";
+  return lastInitial ? `${firstName} ${lastInitial}.` : firstName;
+}
+function resolveEffectiveIdentityMode(r) {
+  if (r.identityMode === "identified" || r.identityMode === "anonymous_public" || r.identityMode === "fully_anonymous") {
+    return r.identityMode;
+  }
+  if (r.isAnonymous) {
+    return r.reporterPhone || r.reporterId ? "anonymous_public" : "fully_anonymous";
+  }
+  return "identified";
+}
+function resolvePublicReporterDisplayName(r) {
+  const effectiveMode = resolveEffectiveIdentityMode(r);
+  const hideFromPublic = effectiveMode === "anonymous_public" || effectiveMode === "fully_anonymous" || Boolean(r.isAnonymous);
+  if (hideFromPublic) {
+    return "Warga Anonim";
+  }
+  const rawName = (r.reporterDisplayName || r.reporterName || "").trim();
+  if (!isRealReporterName(rawName)) {
+    return "Warga Ciputat";
+  }
+  const scrubbed = rawName.replace(PHONE_LEAK_RE, "").replace(EMAIL_LEAK_RE, "").trim();
+  return maskPublicReporterName(scrubbed, false);
+}
+function roundPublicCoordinates(coords) {
+  const lat = typeof coords?.lat === "number" && Number.isFinite(coords.lat) ? coords.lat : -6.3115;
+  const lng = typeof coords?.lng === "number" && Number.isFinite(coords.lng) ? coords.lng : 106.7452;
+  return {
+    lat: Math.round(lat * 1e4) / 1e4,
+    lng: Math.round(lng * 1e4) / 1e4
+  };
+}
+function escapeRegExp(literal) {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function stripStaffNamesAndContacts(text, staffNamesToRedact) {
+  let clean = text.replace(PHONE_LEAK_RE, "[kontak disamarkan]").replace(EMAIL_LEAK_RE, "[kontak disamarkan]").replace(/\(\s*Petugas\s*:[^)]*\)/gi, "").replace(/\bditugaskan secara internal kepada\b/gi, "diteruskan kepada");
+  for (const staffName of staffNamesToRedact) {
+    const trimmed = staffName?.trim();
+    if (!trimmed || trimmed.length < 3) continue;
+    const bareName = trimmed.replace(/\s*\([^)]*\)\s*/g, "").trim();
+    const candidates = new Set([trimmed, bareName].filter((c) => c.length >= 3));
+    for (const candidate of candidates) {
+      const lower = candidate.toLowerCase();
+      if (lower.includes("dinas") || lower.includes("posko") || lower.includes("satgas") || lower.includes("sistem") || lower.includes("cigap") || lower.includes("portal") || lower.includes("kelurahan") || lower.includes("kecamatan")) {
+        continue;
+      }
+      clean = clean.replace(new RegExp(escapeRegExp(candidate), "gi"), "Petugas Posko CiGap");
+    }
+  }
+  return clean.replace(/\s{2,}/g, " ").trim();
+}
+function containsInternalAuditMarker(text) {
+  const lower = text.toLowerCase();
+  return INTERNAL_NOTE_MARKERS.some((marker) => lower.includes(marker));
+}
+function sanitizePublicStatusNote(note, status, staffNamesToRedact = []) {
+  if (!note || typeof note !== "string") return void 0;
+  const trimmed = note.trim();
+  if (!trimmed) return void 0;
+  if (containsInternalAuditMarker(trimmed)) {
+    return status === "ditolak" ? "Laporan tidak memenuhi ketentuan verifikasi dan tidak dapat diproses lebih lanjut." : "Laporan telah diterima dan sedang diproses oleh petugas Posko CiGap.";
+  }
+  const scrubbed = stripStaffNamesAndContacts(trimmed, staffNamesToRedact);
+  return scrubbed || void 0;
+}
+function buildSafePublicRejectionSummary(r) {
+  if (r.status !== "ditolak") return void 0;
+  const fallback = "Laporan tidak dapat diproses lebih lanjut karena belum memenuhi ketentuan verifikasi Posko CiGap.";
+  const explicitPublicNote = sanitizePublicStatusNote(
+    r.publicStatusNote,
+    r.status,
+    [r.assignedStaffName, r.officerName]
+  );
+  return explicitPublicNote || fallback;
+}
+function sanitizePublicTimelineActor(actor, assignedDepartment, status) {
+  const cleaned = (actor || "").trim();
+  const lower = cleaned.toLowerCase();
+  if (!cleaned) {
+    return "Posko Terpadu CiGap";
+  }
+  if (lower.includes("sistem") || lower.includes("gerbang api") || lower.includes("portal")) {
+    return "Sistem Portal CiGap";
+  }
+  if (lower.includes("posko")) {
+    return "Posko Terpadu CiGap";
+  }
+  const parenMatch = cleaned.match(/\(([^)]+)\)/);
+  if (parenMatch) {
+    const inside = parenMatch[1].trim();
+    const insideLower = inside.toLowerCase();
+    if (insideLower.includes("dinas") || insideLower.includes("dishub") || insideLower.includes("dlh") || insideLower.includes("dsdabmbk") || insideLower.includes("disdukcapil") || insideLower.includes("satgas") || insideLower.includes("posko") || insideLower.includes("sda")) {
+      return inside;
+    }
+  }
+  if ((lower.startsWith("dinas ") || lower.startsWith("dlh ") || lower.startsWith("dishub ") || lower.startsWith("disdukcapil ") || lower.startsWith("tim ") || lower.startsWith("satgas ") || lower.startsWith("satuan ") || lower.startsWith("pesapon")) && !lower.includes("@")) {
+    return cleaned;
+  }
+  if (assignedDepartment && (status === "diteruskan_ke_dinas" || status === "tindak_lanjut" || status === "menunggu_tindak_lanjut" || status === "selesai")) {
+    return assignedDepartment;
+  }
+  return "Posko Terpadu CiGap";
+}
+function sanitizePublicPhotoUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return void 0;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return void 0;
+  if (trimmed.startsWith("/assets/images/")) {
+    const rest = trimmed.slice("/assets/images/".length);
+    if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(rest) && !rest.includes("..")) {
+      return `/assets/images/${rest}`;
+    }
+    return void 0;
+  }
+  if (trimmed.startsWith("/api/media/")) {
+    const pathOnly = trimmed.split("?")[0].split("#")[0];
+    const match = pathOnly.match(/^\/api\/media\/(med-[a-zA-Z0-9_-]{4,64})$/);
+    if (match) {
+      return `/api/media/${match[1]}`;
+    }
+    return void 0;
+  }
+  if (trimmed.startsWith("/uploads/")) {
+    const rest = trimmed.slice("/uploads/".length);
+    if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(rest) && !rest.includes("..")) {
+      return `/uploads/${rest}`;
+    }
+    return void 0;
+  }
+  return void 0;
+}
+function extractMediaIdFromSafeUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  const pathOnly = rawUrl.trim().split("?")[0].split("#")[0];
+  const match = pathOnly.match(/^\/api\/media\/(med-[a-zA-Z0-9_-]{4,64})$/);
+  return match ? match[1] : null;
+}
+function isMediaIdReferencedOnReport(report, mediaId) {
+  if (extractMediaIdFromSafeUrl(report.photoUrl) === mediaId) return true;
+  if (extractMediaIdFromSafeUrl(report.resolvedPhotoUrl) === mediaId) return true;
+  if (Array.isArray(report.photos)) {
+    for (const photo of report.photos) {
+      if (extractMediaIdFromSafeUrl(photo?.url) === mediaId) return true;
+    }
+  }
+  if (Array.isArray(report.timeline)) {
+    for (const step of report.timeline) {
+      if (extractMediaIdFromSafeUrl(step?.photoUrl) === mediaId) return true;
+    }
+  }
+  return false;
+}
+function classifyMediaVisibility(record, linkedReport) {
+  if (!record.reportId) {
+    return {
+      classification: "private_unlinked",
+      isPubliclyAccessible: false,
+      reason: "Media belum terhubung ke laporan publik yang diterbitkan."
+    };
+  }
+  if (!linkedReport || isReportQuarantinedOrRejected(linkedReport)) {
+    return {
+      classification: "private_quarantined",
+      isPubliclyAccessible: false,
+      reason: "Media milik laporan yang ditolak atau sedang dalam karantina."
+    };
+  }
+  if (!isMediaIdReferencedOnReport(linkedReport, record.id)) {
+    return {
+      classification: "private_unreferenced",
+      isPubliclyAccessible: false,
+      reason: "Media tidak tercantum sebagai lampiran publik aktif pada laporan."
+    };
+  }
+  return {
+    classification: "public_report_evidence",
+    isPubliclyAccessible: true,
+    reason: "Foto bukti/penanganan terhubung pada laporan aktif yang dipublikasikan."
+  };
+}
+function sanitizePublicPhotos(r, hideMedia) {
+  if (hideMedia) {
+    return { photoUrl: "", photos: [], resolvedPhotoUrl: void 0 };
+  }
+  const photos = [];
+  if (Array.isArray(r.photos)) {
+    for (const p of r.photos) {
+      const safeUrl = sanitizePublicPhotoUrl(p?.url);
+      if (!safeUrl) continue;
+      const item = {
+        id: typeof p.id === "string" && p.id.trim() ? p.id.trim() : `ph-${photos.length + 1}`,
+        url: safeUrl,
+        uploadedAt: typeof p.uploadedAt === "string" ? p.uploadedAt : r.createdAt
+      };
+      if (typeof p.caption === "string" && p.caption.trim()) {
+        item.caption = stripStaffNamesAndContacts(p.caption.trim(), [
+          r.assignedStaffName,
+          r.officerName
+        ]);
+      }
+      photos.push(item);
+    }
+  }
+  const primaryUrl = sanitizePublicPhotoUrl(r.photoUrl) || photos[0]?.url || "";
+  const resolvedPhotoUrl = sanitizePublicPhotoUrl(r.resolvedPhotoUrl);
+  return { photoUrl: primaryUrl, photos, resolvedPhotoUrl };
+}
+function sanitizePublicTimeline(r, hideMedia) {
+  if (!Array.isArray(r.timeline)) return [];
+  const staffNamesToRedact = [r.assignedStaffName, r.officerName];
+  const steps = [];
+  for (const step of r.timeline) {
+    if (!step) continue;
+    const rawDesc = typeof step.description === "string" ? step.description.trim() : "";
+    const safeDesc = containsInternalAuditMarker(rawDesc) ? step.status === "ditolak" ? "Laporan tidak dapat diproses lebih lanjut berdasarkan hasil verifikasi." : "Status laporan diperbarui oleh Posko Terpadu CiGap." : stripStaffNamesAndContacts(rawDesc, staffNamesToRedact);
+    const out = {
+      id: typeof step.id === "string" ? step.id : `step-${steps.length + 1}`,
+      status: step.status,
+      title: typeof step.title === "string" ? step.title : step.status,
+      description: safeDesc,
+      timestamp: typeof step.timestamp === "string" ? step.timestamp : "",
+      actor: sanitizePublicTimelineActor(step.actor, r.assignedDepartment, step.status)
+    };
+    if (typeof step.createdAtIso === "string" && step.createdAtIso) {
+      out.createdAtIso = step.createdAtIso;
+    }
+    if (!hideMedia) {
+      const safeStepPhoto = sanitizePublicPhotoUrl(step.photoUrl);
+      if (safeStepPhoto) {
+        out.photoUrl = safeStepPhoto;
+      }
+    }
+    steps.push(out);
+  }
+  return steps;
+}
+function sanitizePublicFeedback(r) {
+  const fb = r.feedback;
+  if (!fb || typeof fb !== "object") return void 0;
+  const rating = Number(fb.rating);
+  if (!Number.isFinite(rating) || rating < 1 || rating > 5) return void 0;
+  const out = {
+    rating,
+    comment: typeof fb.comment === "string" ? stripStaffNamesAndContacts(fb.comment.trim(), [r.assignedStaffName, r.officerName]) : "",
+    createdAt: typeof fb.createdAt === "string" ? fb.createdAt : "",
+    upvotes: Number.isFinite(Number(fb.upvotes)) ? Number(fb.upvotes) : 0,
+    civicName: r.isAnonymous ? "Warga Anonim" : typeof fb.civicName === "string" && fb.civicName.trim() ? maskPublicReporterName(fb.civicName.trim(), false) : "Warga Ciputat"
+  };
+  return out;
+}
+function buildPublicReportCore(r, options = {}) {
+  const effectiveMode = resolveEffectiveIdentityMode(r);
+  const isAnonymousPublic = effectiveMode === "anonymous_public" || effectiveMode === "fully_anonymous" || Boolean(r.isAnonymous);
+  const staffNamesToRedact = [r.assignedStaffName, r.officerName];
+  const hideMedia = Boolean(options.hideMedia ?? isReportQuarantinedOrRejected(r));
+  const { photoUrl, photos, resolvedPhotoUrl } = sanitizePublicPhotos(r, hideMedia);
+  const publicStatusNote = sanitizePublicStatusNote(
+    r.publicStatusNote,
+    r.status,
+    staffNamesToRedact
+  );
+  const feedback = sanitizePublicFeedback(r);
+  const dto = {
+    id: r.id,
+    title: r.title,
+    description: r.description,
+    category: r.category,
+    status: r.status,
+    kelurahan: r.kelurahan,
+    locationName: r.locationName,
+    coordinates: roundPublicCoordinates(r.coordinates),
+    isAnonymous: isAnonymousPublic,
+    reporterDisplayName: resolvePublicReporterDisplayName(r),
+    photoUrl,
+    photos,
+    createdAt: r.createdAt,
+    timeline: sanitizePublicTimeline(r, hideMedia),
+    upvotes: Number.isFinite(Number(r.upvotes)) ? Number(r.upvotes) : 0
+  };
+  if (r.subtype) dto.subtype = r.subtype;
+  if (r.urgency) dto.urgency = r.urgency;
+  if (r.assignedDepartment) dto.assignedDepartment = r.assignedDepartment;
+  if (publicStatusNote) dto.publicStatusNote = publicStatusNote;
+  if (resolvedPhotoUrl) dto.resolvedPhotoUrl = resolvedPhotoUrl;
+  if (r.estimatedCompletion) dto.estimatedCompletion = r.estimatedCompletion;
+  if (r.estimatedCompletionDate) dto.estimatedCompletionDate = r.estimatedCompletionDate;
+  if (r.estimatedUpdatedAt) dto.estimatedUpdatedAt = r.estimatedUpdatedAt;
+  if (typeof r.isDelayed === "boolean") dto.isDelayed = r.isDelayed;
+  if (r.delayReason) dto.delayReason = stripStaffNamesAndContacts(r.delayReason, staffNamesToRedact);
+  if (r.createdAtIso) dto.createdAtIso = r.createdAtIso;
+  if (r.updatedAt) dto.updatedAt = r.updatedAt;
+  if (feedback) dto.feedback = feedback;
+  if (typeof options.hasSupported === "boolean") dto.hasSupported = options.hasSupported;
+  return dto;
+}
+function serializePublicReport(r, options = {}) {
+  return buildPublicReportCore(r, {
+    hasSupported: options.hasSupported,
+    hideMedia: isReportQuarantinedOrRejected(r)
+  });
+}
+function serializeTrackingReport(r) {
+  const base = buildPublicReportCore(r, {
+    hideMedia: isReportQuarantinedOrRejected(r)
+  });
+  const trackingDto = { ...base };
+  const safeRejection = buildSafePublicRejectionSummary(r);
+  if (safeRejection) {
+    trackingDto.publicRejectionSummary = safeRejection;
+  }
+  return trackingDto;
+}
+function sanitizeStaffPhotos(r) {
+  if (!Array.isArray(r.photos)) return [];
+  const out = [];
+  for (const p of r.photos) {
+    if (!p || typeof p.url !== "string" || !p.url.trim()) continue;
+    const item = {
+      id: typeof p.id === "string" && p.id.trim() ? p.id.trim() : `ph-${out.length + 1}`,
+      url: p.url.trim(),
+      uploadedAt: typeof p.uploadedAt === "string" ? p.uploadedAt : r.createdAt
+    };
+    if (typeof p.caption === "string" && p.caption.trim()) {
+      item.caption = p.caption.trim();
+    }
+    out.push(item);
+  }
+  return out;
+}
+function sanitizeStaffTimeline(r) {
+  if (!Array.isArray(r.timeline)) return [];
+  const out = [];
+  for (const step of r.timeline) {
+    if (!step) continue;
+    const item = {
+      id: typeof step.id === "string" ? step.id : `step-${out.length + 1}`,
+      status: step.status,
+      title: typeof step.title === "string" ? step.title : step.status,
+      description: typeof step.description === "string" ? step.description : "",
+      timestamp: typeof step.timestamp === "string" ? step.timestamp : "",
+      actor: typeof step.actor === "string" ? step.actor : "Posko Terpadu CiGap"
+    };
+    if (step.createdAtIso) item.createdAtIso = step.createdAtIso;
+    if (step.photoUrl) item.photoUrl = step.photoUrl;
+    out.push(item);
+  }
+  return out;
+}
+function serializeStaffReport(r, options = {}) {
+  const effectiveMode = resolveEffectiveIdentityMode(r);
+  const hasReporterPhone = options.hasReporterPhone ?? Boolean(r.reporterPhone);
+  const contactStatus = r.contactVerificationStatus || (hasReporterPhone ? "unverified" : "none");
+  const includeInternalNotes = options.includeInternalNotes !== false;
+  const publicNote = r.publicStatusNote ?? r.adminNotes;
+  const dto = {
+    id: r.id,
+    title: r.title,
+    description: r.description,
+    category: r.category,
+    status: r.status,
+    kelurahan: r.kelurahan,
+    locationName: r.locationName,
+    coordinates: {
+      lat: Number(r.coordinates?.lat ?? -6.3115),
+      lng: Number(r.coordinates?.lng ?? 106.7452)
+    },
+    reporterName: r.reporterName,
+    reporterDisplayName: resolvePublicReporterDisplayName(r),
+    isAnonymous: Boolean(r.isAnonymous),
+    identityMode: effectiveMode,
+    contactVerificationStatus: contactStatus,
+    hasReporterPhone: Boolean(hasReporterPhone),
+    hasTrackingToken: Boolean(r.trackingTokenHash || r.hasTrackingToken),
+    photoUrl: typeof r.photoUrl === "string" ? r.photoUrl : "",
+    photos: sanitizeStaffPhotos(r),
+    createdAt: r.createdAt,
+    timeline: sanitizeStaffTimeline(r),
+    upvotes: Number.isFinite(Number(r.upvotes)) ? Number(r.upvotes) : 0
+  };
+  if (r.subtype) dto.subtype = r.subtype;
+  if (r.urgency) dto.urgency = r.urgency;
+  if (r.priorityUpdatedAt) dto.priorityUpdatedAt = r.priorityUpdatedAt;
+  if (r.priorityAssignedBy) dto.priorityAssignedBy = r.priorityAssignedBy;
+  if (Array.isArray(r.priorityHistory)) {
+    dto.priorityHistory = r.priorityHistory;
+  }
+  if (r.reporterId !== void 0) dto.reporterId = r.reporterId;
+  if (options.maskedPhone) dto.reporterPhoneMasked = options.maskedPhone;
+  if (r.contactVerifiedAt) dto.contactVerifiedAt = r.contactVerifiedAt;
+  if (typeof r.whatsappUpdatesConsent === "boolean") {
+    dto.whatsappUpdatesConsent = r.whatsappUpdatesConsent;
+  }
+  if (r.whatsappUpdatesConsentAt) dto.whatsappUpdatesConsentAt = r.whatsappUpdatesConsentAt;
+  if (r.submissionSource) dto.submissionSource = r.submissionSource;
+  if (r.resolvedPhotoUrl) dto.resolvedPhotoUrl = r.resolvedPhotoUrl;
+  if (r.createdAtIso) dto.createdAtIso = r.createdAtIso;
+  if (r.updatedAt) dto.updatedAt = r.updatedAt;
+  if (r.estimatedCompletion) dto.estimatedCompletion = r.estimatedCompletion;
+  if (r.estimatedCompletionDate) dto.estimatedCompletionDate = r.estimatedCompletionDate;
+  if (r.estimatedUpdatedAt) dto.estimatedUpdatedAt = r.estimatedUpdatedAt;
+  if (typeof r.isDelayed === "boolean") dto.isDelayed = r.isDelayed;
+  if (r.delayReason) dto.delayReason = r.delayReason;
+  if (r.rejectionReason) dto.rejectionReason = r.rejectionReason;
+  if (r.assignedDepartment) dto.assignedDepartment = r.assignedDepartment;
+  if (r.assignedStaffId) dto.assignedStaffId = r.assignedStaffId;
+  if (r.assignedStaffName) dto.assignedStaffName = r.assignedStaffName;
+  if (r.officerName) dto.officerName = r.officerName;
+  if (publicNote) {
+    dto.publicStatusNote = publicNote;
+    dto.adminNotes = publicNote;
+  }
+  if (includeInternalNotes && r.internalNotes) {
+    dto.internalNotes = r.internalNotes;
+  }
+  if (r.feedback) {
+    dto.feedback = r.feedback;
+  }
+  if (r.verification) {
+    dto.verification = r.verification;
+  }
+  return dto;
+}
+
 // server.ts
 var IS_VERCEL = Boolean(process.env.VERCEL);
 var PORT = Number(process.env.PORT) || 3e3;
@@ -5182,7 +5665,7 @@ function generateSecretTrackingToken() {
   const hex = crypto4.randomBytes(9).toString("hex").toUpperCase();
   return `CGP-${hex.slice(0, 6)}-${hex.slice(6, 12)}-${hex.slice(12, 18)}`;
 }
-function isRealReporterName(raw) {
+function isRealReporterName2(raw) {
   if (!raw || typeof raw !== "string") return false;
   const trimmed = raw.trim();
   if (trimmed.length < 2) return false;
@@ -5234,7 +5717,7 @@ function resolveOrCreateCitizenReporter(database, options) {
     return null;
   }
   const normalizedE164 = normalizePhoneToE164(options.rawPhone);
-  const hasRealName = isRealReporterName(options.rawName);
+  const hasRealName = isRealReporterName2(options.rawName);
   const trimmedName = hasRealName ? options.rawName.trim() : "";
   if (!normalizedE164 && !hasRealName) {
     return null;
@@ -5249,7 +5732,7 @@ function resolveOrCreateCitizenReporter(database, options) {
       (r) => Boolean(r.phone_verified_at) && r.normalizedPhoneHash === verifiedPhoneHash
     );
     if (byVerifiedPhone) {
-      if (hasRealName && (!isRealReporterName(byVerifiedPhone.nama_pelapor) || byVerifiedPhone.nama_pelapor === "Warga Anonim")) {
+      if (hasRealName && (!isRealReporterName2(byVerifiedPhone.nama_pelapor) || byVerifiedPhone.nama_pelapor === "Warga Anonim")) {
         byVerifiedPhone.nama_pelapor = trimmedName;
       }
       if (!byVerifiedPhone.encrypted_phone && normalizedE164) {
@@ -5302,7 +5785,7 @@ async function resolveOrCreateCitizenReporterUnified(database, options) {
     return null;
   }
   const normalizedE164 = normalizePhoneToE164(options.rawPhone);
-  const hasRealName = isRealReporterName(options.rawName);
+  const hasRealName = isRealReporterName2(options.rawName);
   const trimmedName = hasRealName ? options.rawName.trim() : "";
   if (!normalizedE164 && !hasRealName) {
     return null;
@@ -5317,7 +5800,7 @@ async function resolveOrCreateCitizenReporterUnified(database, options) {
       (r) => Boolean(r.phone_verified_at) && r.normalizedPhoneHash === verifiedPhoneHash
     );
     if (byVerifiedPhone) {
-      if (hasRealName && (!isRealReporterName(byVerifiedPhone.nama_pelapor) || byVerifiedPhone.nama_pelapor === "Warga Anonim")) {
+      if (hasRealName && (!isRealReporterName2(byVerifiedPhone.nama_pelapor) || byVerifiedPhone.nama_pelapor === "Warga Anonim")) {
         byVerifiedPhone.nama_pelapor = trimmedName;
       }
       if (!byVerifiedPhone.encrypted_phone && normalizedE164) {
@@ -5552,12 +6035,6 @@ function getSupportedReportIdSet(supports, supporterHash) {
   }
   return set;
 }
-function attachSupportFlag(report, supportedIds) {
-  return {
-    ...report,
-    hasSupported: supportedIds.has(report.id)
-  };
-}
 function getAllowedOrigins(req) {
   const allowed = /* @__PURE__ */ new Set();
   const proto = isHttpsRequest(req) ? "https" : "http";
@@ -5620,87 +6097,26 @@ function isAllowedOrigin(req) {
 function getClientIp(req) {
   return req.ip || req.socket?.remoteAddress || "unknown";
 }
-function maskPublicReporterName(name, isAnonymous) {
-  if (isAnonymous) return "Warga Anonim";
-  const cleaned = (name || "").trim();
-  if (!cleaned || cleaned.toLowerCase().includes("warga")) {
-    return cleaned || "Warga Ciputat";
-  }
-  const parts = cleaned.split(/\s+/).filter(Boolean);
-  if (parts.length === 1) {
-    const word = parts[0];
-    return word.length <= 2 ? `${word[0]}*` : `${word[0]}${"*".repeat(Math.min(word.length - 1, 4))}`;
-  }
-  return parts.map(
-    (word) => word.length <= 2 ? `${word[0]}*` : `${word[0]}${"*".repeat(Math.min(word.length - 1, 3))}`
-  ).join(" ");
+function sanitizePublicReport(r, options = {}) {
+  return serializePublicReport(r, options);
 }
-function sanitizePublicAdminNotes(note, status) {
-  if (!note) return void 0;
-  const trimmed = note.trim();
-  if (!trimmed) return void 0;
-  const isInternalAuditText = trimmed.startsWith("PERINGATAN SISTEM:") || trimmed.includes("Skor Keaslian") || trimmed.includes("Skor Validitas") || trimmed.includes("audit posko") || trimmed.includes("DITOLAK OLEH SISTEM & PETUGAS");
-  if (isInternalAuditText) {
-    return status === "ditolak" ? "Laporan tidak memenuhi ketentuan verifikasi dan tidak dapat diproses." : "Laporan telah diterima dan sedang dalam antrean verifikasi petugas Posko CIGAP.";
-  }
-  return trimmed;
-}
-function resolveEffectiveIdentityMode(r) {
-  if (r.identityMode === "identified" || r.identityMode === "anonymous_public" || r.identityMode === "fully_anonymous") {
-    return r.identityMode;
-  }
-  if (r.isAnonymous) {
-    return r.reporterPhone || r.reporterId ? "anonymous_public" : "fully_anonymous";
-  }
-  return "identified";
-}
-function sanitizePublicReport(r) {
-  const { trackingTokenHash: _tth, ...rest } = r;
-  const effectiveMode = resolveEffectiveIdentityMode(r);
-  const hideNameFromPublic = effectiveMode === "anonymous_public" || effectiveMode === "fully_anonymous" || Boolean(r.isAnonymous);
-  const publicReporterName = hideNameFromPublic ? "Warga Anonim" : r.identityMode === "identified" ? isRealReporterName(r.reporterName) ? r.reporterName : "Warga Ciputat" : maskPublicReporterName(r.reporterName, r.isAnonymous);
-  return {
-    ...rest,
-    reporterName: publicReporterName,
-    reporterPhone: void 0,
-    reporterPhoneMasked: void 0,
-    hasReporterPhone: void 0,
-    reporterId: void 0,
-    identityMode: effectiveMode,
-    contactVerificationStatus: void 0,
-    contactVerifiedAt: void 0,
-    whatsappUpdatesConsent: void 0,
-    whatsappUpdatesConsentAt: void 0,
-    submissionSource: void 0,
-    assignedStaffId: void 0,
-    adminNotes: sanitizePublicAdminNotes(r.adminNotes, r.status),
-    internalNotes: void 0,
-    priorityUpdatedAt: void 0,
-    priorityAssignedBy: void 0,
-    priorityHistory: void 0,
-    verification: void 0,
-    hasTrackingToken: Boolean(_tth || r.hasTrackingToken)
-  };
-}
-function sanitizeStaffReport(r) {
-  const { trackingTokenHash: _tth, reporterPhone, ...rest } = r;
-  const decryptedPhone = decryptContactPhone(reporterPhone);
+function sanitizeStaffReport(r, options = {}) {
+  const decryptedPhone = decryptContactPhone(r.reporterPhone);
   const maskedPhone = decryptedPhone ? maskE164Phone(decryptedPhone) || maskPhoneNumber(decryptedPhone) : null;
-  const effectiveMode = resolveEffectiveIdentityMode(r);
-  const contactStatus = r.contactVerificationStatus || (decryptedPhone ? "unverified" : "none");
-  return {
-    ...rest,
-    identityMode: effectiveMode,
-    contactVerificationStatus: contactStatus,
-    reporterPhone: void 0,
-    // Never return raw phone in list/detail GET; requires audited reveal-contact
-    reporterPhoneMasked: maskedPhone || void 0,
+  return serializeStaffReport(r, {
+    maskedPhone,
     hasReporterPhone: Boolean(decryptedPhone && decryptedPhone.trim().length > 0),
-    hasTrackingToken: Boolean(_tth || r.hasTrackingToken)
-  };
+    includeInternalNotes: options.includeInternalNotes !== false
+  });
 }
 function sanitizeTrackingReport(r) {
-  return sanitizePublicReport(r);
+  return serializeTrackingReport(r);
+}
+function filterPublicNotifications(notifications, reports) {
+  const quarantinedIds = new Set(
+    reports.filter((r) => isReportQuarantinedOrRejected(r)).map((r) => r.id)
+  );
+  return notifications.filter((n) => !quarantinedIds.has(n.reportId));
 }
 function migrateRelationalReporters(database) {
   let changed = false;
@@ -6281,8 +6697,82 @@ function createCigapServerApp() {
     };
   };
   const requireAdminAuth = requireStaffAuth();
-  app2.use("/uploads", (req, res, next) => {
-    express.static(getUploadsDir(), { maxAge: "7d" })(req, res, next);
+  app2.get("/uploads/:fileName", async (req, res) => {
+    const rawFileName = typeof req.params.fileName === "string" ? req.params.fileName.trim() : "";
+    if (!rawFileName || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(rawFileName) || rawFileName.includes("..") || rawFileName.includes("/") || rawFileName.includes("\\")) {
+      res.status(400).json({ error: "Nama berkas unggahan tidak valid." });
+      return;
+    }
+    const uploadsBaseDir = path3.resolve(getUploadsDir());
+    const resolvedFilePath = path3.resolve(uploadsBaseDir, rawFileName);
+    if (!resolvedFilePath.startsWith(uploadsBaseDir + path3.sep)) {
+      res.status(400).json({ error: "Path berkas tidak valid." });
+      return;
+    }
+    try {
+      const snapshot = await loadDatabaseUnified();
+      const legacyUrl = `/uploads/${rawFileName}`;
+      const matchingMediaObj = (snapshot.mediaObjects || []).find(
+        (m) => m.blobPathname === rawFileName || path3.basename(m.blobPathname || "") === rawFileName || rawFileName.startsWith(`${m.id}.`)
+      );
+      if (matchingMediaObj) {
+        const staffSession = await getValidAdminSession(req);
+        const linkedReport = matchingMediaObj.reportId ? snapshot.reports.find((r) => r.id === matchingMediaObj.reportId) : null;
+        const staffAllowed = Boolean(
+          staffSession && (!hasStaffPermission(staffSession.role, "onlyAssignedReports") || matchingMediaObj.uploadedBy && matchingMediaObj.uploadedBy === staffSession.staffId || linkedReport && isReportAssignedToStaff(linkedReport, staffSession))
+        );
+        if (!staffAllowed) {
+          res.status(403).json({
+            error: "Akses langsung ke berkas media privat ditolak. Gunakan endpoint terotorisasi."
+          });
+          return;
+        }
+      } else {
+        const referencedReport = snapshot.reports.find(
+          (r) => r.photoUrl === legacyUrl || r.resolvedPhotoUrl === legacyUrl || (r.photos || []).some((p) => p?.url === legacyUrl) || (r.timeline || []).some((t) => t?.photoUrl === legacyUrl)
+        );
+        const isPublicLegacyPhoto = Boolean(
+          referencedReport && !isReportQuarantinedOrRejected(referencedReport)
+        );
+        if (!isPublicLegacyPhoto) {
+          const staffSession = await getValidAdminSession(req);
+          const staffAllowed = Boolean(
+            staffSession && (!hasStaffPermission(staffSession.role, "onlyAssignedReports") || referencedReport && isReportAssignedToStaff(referencedReport, staffSession))
+          );
+          if (!staffAllowed) {
+            res.status(403).json({
+              error: "Akses berkas ditolak. Berkas bersifat privat atau tidak terhubung ke laporan publik."
+            });
+            return;
+          }
+        }
+      }
+      if (!fs3.existsSync(resolvedFilePath) || !fs3.statSync(resolvedFilePath).isFile()) {
+        res.status(404).json({ error: "Berkas unggahan tidak ditemukan." });
+        return;
+      }
+      const ext = path3.extname(rawFileName).toLowerCase();
+      const mimeByExt = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".gif": "image/gif"
+      };
+      const contentType = mimeByExt[ext] || "application/octet-stream";
+      const fileBuf = fs3.readFileSync(resolvedFilePath);
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("Content-Length", String(fileBuf.length));
+      res.setHeader("Cache-Control", "private, max-age=300");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.status(200).send(fileBuf);
+    } catch (err) {
+      console.error("Legacy upload access error:", err);
+      res.status(500).json({ error: "Gagal memuat berkas unggahan." });
+    }
+  });
+  app2.use("/uploads", (_req, res) => {
+    res.status(403).json({ error: "Akses direktori unggahan ditolak." });
   });
   const sseClients = /* @__PURE__ */ new Set();
   const broadcastEvent = (eventName, payload) => {
@@ -6947,23 +7437,24 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       );
       let authorized = hasValidPreviewToken;
       const staffSession = await getValidAdminSession(req);
+      let linkedReport = null;
+      if (record.reportId) {
+        const snapshot = currentDbSnapshot || await loadDatabaseUnified();
+        currentDbSnapshot = snapshot;
+        linkedReport = snapshot.reports.find((r) => r.id === record.reportId) || null;
+      }
       if (!authorized && staffSession) {
         if (!hasStaffPermission(staffSession.role, "onlyAssignedReports")) {
           authorized = true;
         } else if (record.uploadedBy && record.uploadedBy === staffSession.staffId) {
           authorized = true;
-        } else if (record.reportId) {
-          const snapshot = currentDbSnapshot || await loadDatabaseUnified();
-          const linkedReport = snapshot.reports.find((r) => r.id === record.reportId);
-          if (linkedReport && isReportAssignedToStaff(linkedReport, staffSession)) {
-            authorized = true;
-          }
+        } else if (linkedReport && isReportAssignedToStaff(linkedReport, staffSession)) {
+          authorized = true;
         }
       }
-      if (!authorized && record.reportId) {
-        const snapshot = currentDbSnapshot || await loadDatabaseUnified();
-        const linkedReport = snapshot.reports.find((r) => r.id === record.reportId);
-        if (linkedReport && linkedReport.status !== "ditolak") {
+      if (!authorized) {
+        const visibility = classifyMediaVisibility(record, linkedReport);
+        if (visibility.isPubliclyAccessible) {
           authorized = true;
         }
       }
@@ -7575,10 +8066,10 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       db = await loadDatabaseUnified();
       const supporterHash = getOrCreateSupporterHash(req, res);
       const supportedIds = getSupportedReportIdSet(db.supports, supporterHash);
-      const baseReports = db.reports.map(sanitizePublicReport);
+      const publicReports = db.reports.filter((r) => !isReportQuarantinedOrRejected(r)).map((r) => sanitizePublicReport(r, { hasSupported: supportedIds.has(r.id) }));
       res.json({
-        reports: baseReports.map((r) => attachSupportFlag(r, supportedIds)),
-        notifications: db.notifications,
+        reports: publicReports,
+        notifications: filterPublicNotifications(db.notifications, db.reports),
         updatedAt: db.updatedAt
       });
     } catch (err) {
@@ -7590,7 +8081,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
     try {
       db = await loadDatabaseUnified();
       const report = db.reports.find((r) => r.id === req.params.id);
-      if (!report) {
+      if (!report || isReportQuarantinedOrRejected(report)) {
         res.status(404).json({ error: `Laporan #${req.params.id} tidak ditemukan.` });
         return;
       }
@@ -7598,7 +8089,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       const supportedIds = getSupportedReportIdSet(db.supports, supporterHash);
       const reportNotifications = db.notifications.filter((n) => n.reportId === report.id);
       res.json({
-        report: attachSupportFlag(sanitizePublicReport(report), supportedIds),
+        report: sanitizePublicReport(report, { hasSupported: supportedIds.has(report.id) }),
         notifications: reportNotifications
       });
     } catch (err) {
@@ -7645,10 +8136,16 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       res.status(403).json({ error: "Token pelacakan rahasia tidak cocok dengan nomor tiket tersebut." });
       return;
     }
+    const safeNotifications = currentDb.notifications.filter((n) => n.reportId === report.id).map(
+      (n) => n.status === "ditolak" ? {
+        ...n,
+        message: buildSafePublicRejectionSummary(report) || "Laporan tidak dapat diproses lebih lanjut setelah pemeriksaan petugas."
+      } : n
+    );
     res.json({
       verifiedByToken: true,
       report: sanitizeTrackingReport(report),
-      notifications: currentDb.notifications.filter((n) => n.reportId === report.id)
+      notifications: safeNotifications
     });
   });
   const isReportOverdue = (r) => {
@@ -7743,9 +8240,9 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       }
     }
     const averageResolutionHours = resolutionHoursList.length > 0 ? Math.round(resolutionHoursList.reduce((acc, v) => acc + v, 0) / resolutionHoursList.length * 10) / 10 : null;
-    const sortedRecent = [...scopedReports].sort((a, b) => (b.createdAtIso || "").localeCompare(a.createdAtIso || "")).slice(0, 6).map(sanitizeStaffReport);
-    const verificationQueue = scopedReports.filter((r) => r.status === "diterima" || r.status === "diverifikasi").slice(0, 6).map(sanitizeStaffReport);
-    const overdueReports = scopedReports.filter(isReportOverdue).slice(0, 6).map(sanitizeStaffReport);
+    const sortedRecent = [...scopedReports].sort((a, b) => (b.createdAtIso || "").localeCompare(a.createdAtIso || "")).slice(0, 6).map((r) => sanitizeStaffReport(r));
+    const verificationQueue = scopedReports.filter((r) => r.status === "diterima" || r.status === "diverifikasi").slice(0, 6).map((r) => sanitizeStaffReport(r));
+    const overdueReports = scopedReports.filter(isReportOverdue).slice(0, 6).map((r) => sanitizeStaffReport(r));
     const recentActivities = hasStaffPermission(session.role, "canViewAudit") ? (currentDb.auditLogs || []).slice(0, 10) : (currentDb.auditLogs || []).filter((a) => a.actorId === session.staffId || a.targetType === "report").slice(0, 8);
     const summary = {
       counts,
@@ -7767,7 +8264,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
     const currentDb = await loadDatabaseUnified();
     const scoped = getScopedReportsForSession(currentDb, session);
     res.json({
-      reports: scoped.map(sanitizeStaffReport),
+      reports: scoped.map((r) => sanitizeStaffReport(r)),
       notifications: currentDb.notifications,
       updatedAt: currentDb.updatedAt
     });
@@ -7972,7 +8469,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         kategori_list: Array.from(new Set(anonymousWithoutProfileReports.map((r) => r.category))),
         created_at: oldestAnon?.createdAtIso || currentDb.updatedAt,
         updated_at: latestAnon?.createdAtIso || currentDb.updatedAt,
-        reports: anonymousWithoutProfileReports.map(sanitizeStaffReport)
+        reports: anonymousWithoutProfileReports.map((r) => sanitizeStaffReport(r))
       };
       res.json({ reporter: detail2 });
       return;
@@ -7982,7 +8479,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       res.status(404).json({ error: `Data pelapor ${targetId} tidak ditemukan.` });
       return;
     }
-    const linkedReports = currentDb.reports.filter((r) => r.reporterId === targetId).sort((a, b) => (b.createdAtIso || "").localeCompare(a.createdAtIso || "")).map(sanitizeStaffReport);
+    const linkedReports = currentDb.reports.filter((r) => r.reporterId === targetId).sort((a, b) => (b.createdAtIso || "").localeCompare(a.createdAtIso || "")).map((r) => sanitizeStaffReport(r));
     const detail = {
       ...summary,
       reports: linkedReports
@@ -8285,7 +8782,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       const rawPhoneInput = typeof incoming.reporterPhone === "string" ? incoming.reporterPhone.trim() : "";
       const rawGrantInput = typeof incoming.whatsappVerificationGrant === "string" ? incoming.whatsappVerificationGrant.trim() : "";
       const explicitMode = incoming.identityMode;
-      const normalizedIdentityMode = explicitMode === "identified" || explicitMode === "anonymous_public" || explicitMode === "fully_anonymous" ? explicitMode : incoming.isAnonymous ? rawPhoneInput || isRealReporterName(rawNameInput) ? "anonymous_public" : "fully_anonymous" : "identified";
+      const normalizedIdentityMode = explicitMode === "identified" || explicitMode === "anonymous_public" || explicitMode === "fully_anonymous" ? explicitMode : incoming.isAnonymous ? rawPhoneInput || isRealReporterName2(rawNameInput) ? "anonymous_public" : "fully_anonymous" : "identified";
       const normalizedIsAnonymous = normalizedIdentityMode === "anonymous_public" || normalizedIdentityMode === "fully_anonymous";
       const effectiveRawName = normalizedIdentityMode === "fully_anonymous" ? "" : rawNameInput;
       const normalizedE164Phone = normalizedIdentityMode === "fully_anonymous" ? null : normalizePhoneToE164(rawPhoneInput);
@@ -8295,7 +8792,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         });
         return;
       }
-      const normalizedReporterName = normalizedIsAnonymous ? "Warga Anonim" : isRealReporterName(effectiveRawName) ? effectiveRawName : "Warga Ciputat";
+      const normalizedReporterName = normalizedIsAnonymous ? "Warga Anonim" : isRealReporterName2(effectiveRawName) ? effectiveRawName : "Warga Ciputat";
       const normalizedReporterPhone = normalizedE164Phone || void 0;
       const whatsappUpdatesConsent = normalizedIdentityMode !== "fully_anonymous" && Boolean(normalizedE164Phone) && incoming.whatsappUpdatesConsent === true;
       const rawLat = Number(incoming.coordinates?.lat);
@@ -8507,6 +9004,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           resolvedPhotoUrl: void 0,
           estimatedCompletion: isFlagged ? "Dibatalkan (Karantina Audit)" : void 0,
           rejectionReason: isFlagged ? serverVerification.reasons.join("; ") : void 0,
+          publicStatusNote: cleanPublicAdminNote,
           adminNotes: cleanPublicAdminNote,
           internalNotes: internalAuditNote,
           verification: serverVerification,
@@ -8518,7 +9016,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         const notifMeta = buildStatusNotificationMessage(
           prepared.status,
           prepared.assignedDepartment,
-          prepared.rejectionReason,
+          isFlagged ? buildSafePublicRejectionSummary(prepared) : void 0,
           false
         );
         const newNotification = {
@@ -8586,19 +9084,21 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       }
       if (result.mode === "idempotent") {
         res.status(200).json({
-          report: sanitizePublicReport(result.prepared),
+          report: sanitizeTrackingReport(result.prepared),
           notification: result.newNotification,
           idempotentReplay: true
         });
         return;
       }
-      const publicReport = sanitizePublicReport(result.prepared);
-      broadcastEvent("report_created", {
-        report: publicReport,
-        notification: result.newNotification
-      });
+      if (!isReportQuarantinedOrRejected(result.prepared)) {
+        const publicReport = sanitizePublicReport(result.prepared);
+        broadcastEvent("report_created", {
+          report: publicReport,
+          notification: result.newNotification
+        });
+      }
       res.status(201).json({
-        report: publicReport,
+        report: sanitizeTrackingReport(result.prepared),
         notification: result.newNotification,
         trackingToken: result.rawTrackingToken
       });
@@ -8617,6 +9117,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       const reportId = req.params.id;
       const {
         status,
+        publicStatusNote,
         adminNote,
         internalNote,
         assignedDepartment,
@@ -8738,8 +9239,9 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         }
         const nextAssignedDept = hasStaffPermission(session.role, "canAssignDept") && assignedDepartment ? assignedDepartment : existing.assignedDepartment;
         const statusInfo = STATUS_LABELS[status];
-        const defaultDescription = status === "diteruskan_ke_dinas" ? `Laporan ditugaskan secara internal kepada ${nextAssignedDept || "unit pelaksana terkait"}${nextAssignedStaffName ? ` (Petugas: ${nextAssignedStaffName})` : ""}.` : status === "ditolak" && rejectionReason ? `Laporan tidak dapat diproses: ${rejectionReason}` : statusInfo?.description || `Status diperbarui menjadi ${statusInfo?.label || status}.`;
-        const noteText = adminNote?.trim() || defaultDescription;
+        const defaultDescription = status === "diteruskan_ke_dinas" ? `Laporan telah diteruskan kepada ${nextAssignedDept || "dinas terkait"} untuk ditindaklanjuti.` : status === "ditolak" ? "Laporan tidak dapat diproses lebih lanjut setelah pemeriksaan petugas." : statusInfo?.description || `Status diperbarui menjadi ${statusInfo?.label || status}.`;
+        const requestedPublicNote = typeof publicStatusNote === "string" && publicStatusNote.trim() ? publicStatusNote.trim() : typeof adminNote === "string" && adminNote.trim() ? adminNote.trim() : "";
+        const noteText = requestedPublicNote || defaultDescription;
         const actorLabel = `${session.fullName} (${session.department || nextAssignedDept || "Posko CiGap"})`;
         const newStep = {
           id: `t-${Date.now()}-${crypto4.randomUUID().slice(0, 5)}`,
@@ -8778,6 +9280,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           priorityUpdatedAt: priorityChanged ? nowWib : existing.priorityUpdatedAt,
           priorityAssignedBy: priorityChanged ? actorLabel : existing.priorityAssignedBy,
           priorityHistory: nextPriorityHistory.length > 0 ? nextPriorityHistory : existing.priorityHistory,
+          publicStatusNote: noteText,
           adminNotes: noteText,
           internalNotes: nextInternalNotes,
           assignedDepartment: nextAssignedDept,
@@ -8802,7 +9305,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         const notifMeta = buildStatusNotificationMessage(
           status,
           updated.assignedDepartment,
-          updated.rejectionReason,
+          status === "ditolak" ? buildSafePublicRejectionSummary(updated) : void 0,
           delayTriggered && status === existing.status
         );
         const createdNotifications = [];
@@ -8862,11 +9365,15 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         res.status(400).json({ error: "Petugas yang ditugaskan tidak ditemukan atau tidak aktif." });
         return;
       }
-      const publicReport = sanitizePublicReport(outcome.updated);
-      broadcastEvent("report_updated", {
-        report: publicReport,
-        notifications: outcome.createdNotifications
-      });
+      if (isReportQuarantinedOrRejected(outcome.updated)) {
+        broadcastEvent("report_deleted", { reportId: outcome.updated.id });
+      } else {
+        const publicReport = sanitizePublicReport(outcome.updated);
+        broadcastEvent("report_updated", {
+          report: publicReport,
+          notifications: outcome.createdNotifications
+        });
+      }
       res.json({
         report: sanitizeStaffReport(outcome.updated),
         notifications: outcome.createdNotifications
@@ -8884,13 +9391,94 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
     try {
       const session = req.staffSession;
       const reportId = req.params.id;
-      const body = req.body;
-      const hasInlinePhoto = typeof body.photoUrl === "string" && body.photoUrl.startsWith("data:image/") || typeof body.resolvedPhotoUrl === "string" && body.resolvedPhotoUrl.startsWith("data:image/") || Array.isArray(body.photos) && body.photos.some((p) => typeof p?.url === "string" && p.url.startsWith("data:image/"));
+      const rawBody = req.body;
+      if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+        res.status(400).json({ error: "Payload pembaruan laporan harus berupa objek JSON yang valid." });
+        return;
+      }
+      const ALLOWED_PUT_REPORT_KEYS = /* @__PURE__ */ new Set([
+        "title",
+        "description",
+        "category",
+        "subtype",
+        "kelurahan",
+        "locationName",
+        "coordinates",
+        "urgency",
+        "isAnonymous",
+        "reporterName",
+        "photoUrl",
+        "photos",
+        "resolvedPhotoUrl",
+        "publicStatusNote",
+        "internalNotes",
+        "assignedDepartment",
+        "officerName",
+        "estimatedCompletionDate",
+        "isDelayed",
+        "delayReason"
+      ]);
+      const incomingKeys = Object.keys(rawBody);
+      const disallowedKeys = incomingKeys.filter((k) => !ALLOWED_PUT_REPORT_KEYS.has(k));
+      if (disallowedKeys.length > 0) {
+        res.status(400).json({
+          error: `Properti tidak diizinkan pada pembaruan laporan: ${disallowedKeys.slice(0, 8).join(", ")}.`,
+          disallowedFields: disallowedKeys
+        });
+        return;
+      }
+      const body = rawBody;
+      if (body.urgency !== void 0 && !hasStaffPermission(session.role, "canSetPriority")) {
+        res.status(403).json({ error: "Peran Anda tidak memiliki izin untuk mengubah prioritas laporan." });
+        return;
+      }
+      if (body.assignedDepartment !== void 0 && !hasStaffPermission(session.role, "canAssignDept")) {
+        res.status(403).json({ error: "Peran Anda tidak memiliki izin untuk mengubah disposisi dinas." });
+        return;
+      }
+      if (body.resolvedPhotoUrl !== void 0 && !hasStaffPermission(session.role, "canUploadFieldPhoto")) {
+        res.status(403).json({ error: "Peran Anda tidak memiliki izin untuk mengubah foto hasil penanganan." });
+        return;
+      }
+      const validKelurahans = [
+        "Ciputat",
+        "Cipayung",
+        "Serua",
+        "Serua Indah",
+        "Sawah Baru",
+        "Sawah",
+        "Jombang"
+      ];
+      const validUrgencies = ["rendah", "sedang", "tinggi", "darurat"];
+      if (body.kelurahan !== void 0 && !validKelurahans.includes(body.kelurahan)) {
+        res.status(400).json({ error: "Kelurahan yang dipilih tidak valid untuk wilayah Ciputat." });
+        return;
+      }
+      if (body.urgency !== void 0 && body.urgency !== null && body.urgency !== "" && !validUrgencies.includes(body.urgency)) {
+        res.status(400).json({ error: "Tingkat prioritas tidak valid." });
+        return;
+      }
+      if (body.coordinates !== void 0) {
+        const c = body.coordinates;
+        if (!c || typeof c !== "object" || typeof c.lat !== "number" || !Number.isFinite(c.lat) || typeof c.lng !== "number" || !Number.isFinite(c.lng)) {
+          res.status(400).json({ error: "Koordinat lokasi tidak valid." });
+          return;
+        }
+      }
+      const normalizedIncomingPhotos = Array.isArray(body.photos) ? body.photos.filter(
+        (p) => Boolean(p && typeof p === "object" && typeof p.url === "string")
+      ).slice(0, 10).map((p, idx) => ({
+        id: typeof p.id === "string" && p.id.trim() ? p.id.trim() : `ph-edit-${Date.now()}-${idx}`,
+        url: p.url.trim(),
+        caption: typeof p.caption === "string" && p.caption.trim() ? p.caption.trim() : void 0,
+        uploadedAt: typeof p.uploadedAt === "string" && p.uploadedAt.trim() ? p.uploadedAt.trim() : formatWibNow()
+      })) : void 0;
+      const hasInlinePhoto = typeof body.photoUrl === "string" && body.photoUrl.startsWith("data:image/") || typeof body.resolvedPhotoUrl === "string" && body.resolvedPhotoUrl.startsWith("data:image/") || Boolean(normalizedIncomingPhotos?.some((p) => p.url.startsWith("data:image/")));
       const prePersistedEditPhotos = hasInlinePhoto ? await persistInlineReportPhotosUnified(
         {
-          photoUrl: body.photoUrl,
-          photos: body.photos,
-          resolvedPhotoUrl: body.resolvedPhotoUrl
+          photoUrl: typeof body.photoUrl === "string" ? body.photoUrl : void 0,
+          photos: normalizedIncomingPhotos,
+          resolvedPhotoUrl: typeof body.resolvedPhotoUrl === "string" ? body.resolvedPhotoUrl : void 0
         },
         {
           prefixSeed: reportId,
@@ -8905,20 +9493,93 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           return { notFound: true };
         }
         const existing = currentDb.reports[idx];
+        const now = /* @__PURE__ */ new Date();
+        const nowWib = formatWibNow(now);
+        const nowIso = now.toISOString();
+        const nextUrgency = body.urgency === void 0 ? existing.urgency : body.urgency === null || body.urgency === "" ? void 0 : body.urgency;
+        const priorityChanged = body.urgency !== void 0 && nextUrgency !== existing.urgency;
+        const actorLabel = `${session.fullName} (${session.department || "Posko CiGap"})`;
+        const nextPriorityHistory = Array.isArray(existing.priorityHistory) ? [...existing.priorityHistory] : [];
+        if (priorityChanged) {
+          nextPriorityHistory.push({
+            id: `prio-${Date.now()}-${crypto4.randomUUID().slice(0, 5)}`,
+            previousPriority: existing.urgency,
+            newPriority: nextUrgency,
+            reason: "Penyesuaian melalui menu Edit Laporan petugas",
+            actor: actorLabel,
+            timestamp: nowWib,
+            createdAtIso: nowIso
+          });
+        }
+        const nextPublicNote = typeof body.publicStatusNote === "string" ? body.publicStatusNote.trim() || existing.publicStatusNote || existing.adminNotes : existing.publicStatusNote || existing.adminNotes;
+        const nextInternalNotes = typeof body.internalNotes === "string" ? body.internalNotes.trim() || void 0 : existing.internalNotes;
+        const nextIsAnonymous = typeof body.isAnonymous === "boolean" ? body.isAnonymous : existing.isAnonymous;
+        const nextIdentityMode = nextIsAnonymous ? existing.identityMode === "fully_anonymous" ? "fully_anonymous" : "anonymous_public" : "identified";
+        const nextPhotoUrl = prePersistedEditPhotos ? prePersistedEditPhotos.photoUrl || existing.photoUrl : typeof body.photoUrl === "string" ? body.photoUrl.trim() : existing.photoUrl;
+        const nextPhotos = prePersistedEditPhotos ? prePersistedEditPhotos.photos : normalizedIncomingPhotos ?? existing.photos;
+        const nextResolvedPhotoUrl = prePersistedEditPhotos ? prePersistedEditPhotos.resolvedPhotoUrl ?? existing.resolvedPhotoUrl : typeof body.resolvedPhotoUrl === "string" ? body.resolvedPhotoUrl.trim() || void 0 : existing.resolvedPhotoUrl;
+        const editStep = {
+          id: `t-edit-${Date.now()}-${crypto4.randomUUID().slice(0, 5)}`,
+          status: existing.status,
+          title: "Informasi Laporan Diperbarui",
+          description: "Perubahan data laporan disimpan oleh Posko Terpadu CiGap.",
+          timestamp: nowWib,
+          createdAtIso: nowIso,
+          actor: actorLabel
+        };
         const prepared = {
-          ...existing,
-          ...body,
-          photoUrl: prePersistedEditPhotos ? prePersistedEditPhotos.photoUrl || existing.photoUrl : body.photoUrl ?? existing.photoUrl,
-          photos: prePersistedEditPhotos ? prePersistedEditPhotos.photos : body.photos ?? existing.photos,
-          resolvedPhotoUrl: prePersistedEditPhotos ? prePersistedEditPhotos.resolvedPhotoUrl ?? existing.resolvedPhotoUrl : body.resolvedPhotoUrl ?? existing.resolvedPhotoUrl,
-          id: reportId,
-          reporterId: existing.reporterId,
+          id: existing.id,
+          title: typeof body.title === "string" && body.title.trim().length >= 3 ? body.title.trim() : existing.title,
+          description: typeof body.description === "string" && body.description.trim().length >= 5 ? body.description.trim() : existing.description,
+          category: typeof body.category === "string" && body.category.trim() ? body.category.trim() : existing.category,
+          subtype: typeof body.subtype === "string" ? body.subtype.trim() || void 0 : existing.subtype,
+          status: existing.status,
+          urgency: nextUrgency,
+          priorityUpdatedAt: priorityChanged ? nowWib : existing.priorityUpdatedAt,
+          priorityAssignedBy: priorityChanged ? actorLabel : existing.priorityAssignedBy,
+          priorityHistory: nextPriorityHistory.length > 0 ? nextPriorityHistory : existing.priorityHistory,
+          kelurahan: body.kelurahan !== void 0 ? body.kelurahan : existing.kelurahan,
+          locationName: typeof body.locationName === "string" && body.locationName.trim() ? body.locationName.trim() : existing.locationName,
+          coordinates: body.coordinates !== void 0 ? {
+            lat: Number(body.coordinates.lat),
+            lng: Number(body.coordinates.lng)
+          } : existing.coordinates,
+          reporterName: typeof body.reporterName === "string" && body.reporterName.trim() ? body.reporterName.trim() : existing.reporterName,
           reporterPhone: existing.reporterPhone,
+          reporterId: existing.reporterId,
+          isAnonymous: nextIsAnonymous,
+          identityMode: nextIdentityMode,
+          contactVerificationStatus: existing.contactVerificationStatus,
+          contactVerifiedAt: existing.contactVerifiedAt,
+          whatsappUpdatesConsent: existing.whatsappUpdatesConsent,
+          whatsappUpdatesConsentAt: existing.whatsappUpdatesConsentAt,
+          submissionSource: existing.submissionSource,
+          hasTrackingToken: existing.hasTrackingToken,
+          trackingTokenHash: existing.trackingTokenHash,
+          photoUrl: nextPhotoUrl,
+          photos: nextPhotos,
+          resolvedPhotoUrl: nextResolvedPhotoUrl,
           createdAt: existing.createdAt,
           createdAtIso: existing.createdAtIso,
-          updatedAt: formatWibNow()
+          updatedAt: nowWib,
+          estimatedCompletion: existing.estimatedCompletion,
+          estimatedCompletionDate: typeof body.estimatedCompletionDate === "string" ? body.estimatedCompletionDate.trim() || void 0 : existing.estimatedCompletionDate,
+          estimatedUpdatedAt: body.estimatedCompletionDate !== void 0 ? nowWib : existing.estimatedUpdatedAt,
+          isDelayed: typeof body.isDelayed === "boolean" ? body.isDelayed : existing.isDelayed,
+          delayReason: typeof body.delayReason === "string" ? body.delayReason.trim() || void 0 : existing.delayReason,
+          rejectionReason: existing.rejectionReason,
+          assignedDepartment: typeof body.assignedDepartment === "string" ? body.assignedDepartment.trim() || void 0 : existing.assignedDepartment,
+          assignedStaffId: existing.assignedStaffId,
+          assignedStaffName: existing.assignedStaffName,
+          officerName: typeof body.officerName === "string" ? body.officerName.trim() || void 0 : existing.officerName,
+          publicStatusNote: nextPublicNote,
+          adminNotes: nextPublicNote,
+          internalNotes: nextInternalNotes,
+          timeline: [...existing.timeline || [], editStep],
+          feedback: existing.feedback,
+          upvotes: existing.upvotes,
+          verification: existing.verification
         };
-        prepared.trackingTokenHash = existing.trackingTokenHash;
         if (prePersistedEditPhotos && prePersistedEditPhotos.createdMediaRecords.length > 0) {
           const existingMedia = Array.isArray(currentDb.mediaObjects) ? [...currentDb.mediaObjects] : [];
           const existingIds = new Set(existingMedia.map((m) => m.id));
@@ -8963,8 +9624,12 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         res.status(404).json({ error: `Laporan #${reportId} tidak ditemukan.` });
         return;
       }
-      const publicReport = sanitizePublicReport(outcome.prepared);
-      broadcastEvent("report_updated", { report: publicReport, notifications: [] });
+      if (isReportQuarantinedOrRejected(outcome.prepared)) {
+        broadcastEvent("report_deleted", { reportId: outcome.prepared.id });
+      } else {
+        const publicReport = sanitizePublicReport(outcome.prepared);
+        broadcastEvent("report_updated", { report: publicReport, notifications: [] });
+      }
       res.json({ report: sanitizeStaffReport(outcome.prepared) });
     } catch (err) {
       if (err instanceof InlineMediaStorageError) {
@@ -9160,7 +9825,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       const outcome = await withDatabaseWriteLock(async () => {
         const currentDb = await loadDatabaseUnified();
         const idx = currentDb.reports.findIndex((r) => r.id === reportId);
-        if (idx === -1) {
+        if (idx === -1 || isReportQuarantinedOrRejected(currentDb.reports[idx])) {
           return { notFound: true };
         }
         const supports = Array.isArray(currentDb.supports) ? currentDb.supports : [];
@@ -9233,7 +9898,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       const updated = await withDatabaseWriteLock(async () => {
         const currentDb = await loadDatabaseUnified();
         const idx = currentDb.reports.findIndex((r) => r.id === reportId);
-        if (idx === -1) return null;
+        if (idx === -1 || isReportQuarantinedOrRejected(currentDb.reports[idx])) return null;
         currentDb.reports[idx] = {
           ...currentDb.reports[idx],
           feedback
@@ -9315,13 +9980,13 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         db = resetDb;
         return resetDb;
       });
-      const publicReports = nextDb.reports.map(sanitizePublicReport);
+      const publicReports = nextDb.reports.filter((r) => !isReportQuarantinedOrRejected(r)).map((r) => sanitizePublicReport(r));
       broadcastEvent("reports_reset", {
         reports: publicReports,
-        notifications: nextDb.notifications
+        notifications: filterPublicNotifications(nextDb.notifications, nextDb.reports)
       });
       res.json({
-        reports: nextDb.reports.map(sanitizeStaffReport),
+        reports: nextDb.reports.map((r) => sanitizeStaffReport(r)),
         notifications: nextDb.notifications
       });
     } catch (err) {
@@ -9331,7 +9996,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
   });
   app2.get("/api/notifications", async (_req, res) => {
     db = await loadDatabaseUnified();
-    res.json({ notifications: db.notifications });
+    res.json({ notifications: filterPublicNotifications(db.notifications, db.reports) });
   });
   app2.patch("/api/notifications/:id/read", requireAdminAuth, async (req, res) => {
     try {

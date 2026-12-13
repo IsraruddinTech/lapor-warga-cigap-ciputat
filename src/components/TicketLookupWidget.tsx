@@ -231,7 +231,9 @@ export const TicketLookupWidget: React.FC<TicketLookupWidgetProps> = ({
                       <div>
                         <div className="font-extrabold">Laporan Ditolak</div>
                         <p className="text-[11px] mt-0.5">
-                          {searchedReport.rejectionReason ||
+                          {searchedReport.publicRejectionSummary ||
+                            searchedReport.rejectionReason ||
+                            searchedReport.publicStatusNote ||
                             searchedReport.adminNotes ||
                             'Laporan tidak dapat diproses lebih lanjut setelah verifikasi petugas.'}
                         </p>

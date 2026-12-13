@@ -85,7 +85,10 @@ export function getEstimationSummary(report: ReportItem): EstimationSummary {
       remainingText: 'Laporan tidak diproses lebih lanjut (Ditolak).',
       isDelayed: false,
       delayNotice: null,
-      disclaimer: report.rejectionReason || 'Laporan ditolak setelah verifikasi petugas.',
+      disclaimer:
+        report.publicRejectionSummary ||
+        report.rejectionReason ||
+        'Laporan ditolak setelah verifikasi petugas.',
     };
   }
 
@@ -183,8 +186,8 @@ export function getReportPhotos(report: ReportItem): ReportPhoto[] {
  * Formats reporter display name safely for public map views (hides phone/email/address).
  */
 export function getPublicReporterDisplay(report: ReportItem): string {
-  if (report.isAnonymous) return 'Warga Ciputat (Anonim)';
-  const name = (report.reporterName || 'Warga Ciputat').trim();
+  if (report.isAnonymous) return 'Warga Anonim';
+  const name = (report.reporterDisplayName || report.reporterName || 'Warga Ciputat').trim();
   return name;
 }
 

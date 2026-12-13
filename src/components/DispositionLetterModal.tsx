@@ -169,7 +169,9 @@ export const DispositionLetterModal: React.FC<DispositionLetterModalProps> = ({
                     Nama Pelapor / Kontak
                   </td>
                   <td className="p-2.5 font-semibold">
-                    {report.isAnonymous ? 'Anonim (Privasi Dilindungi Undang-Undang)' : report.reporterName}
+                    {report.isAnonymous
+                      ? 'Anonim (Privasi Dilindungi Undang-Undang)'
+                      : report.reporterName || report.reporterDisplayName || 'Warga Ciputat'}
                     {report.reporterPhone && ` • Telp: ${report.reporterPhone}`}
                   </td>
                 </tr>
@@ -273,7 +275,7 @@ export const DispositionLetterModal: React.FC<DispositionLetterModalProps> = ({
               Instruksi / Arahan Pimpinan Posko CIGAP:
             </div>
             <p className="text-xs text-slate-800 italic">
-              {report.adminNotes || 'Segera laksanakan perbaikan/penanganan di titik lokasi sesuai SOP tanggap darurat Kecamatan Ciputat. Laporkan dokumentasi hasil perbaikan setelah tuntas.'}
+              {report.publicStatusNote || report.adminNotes || 'Segera laksanakan perbaikan/penanganan di titik lokasi sesuai SOP tanggap darurat Kecamatan Ciputat. Laporkan dokumentasi hasil perbaikan setelah tuntas.'}
             </p>
           </div>
 

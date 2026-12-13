@@ -642,13 +642,21 @@ async function main() {
     assert.ok(addr && typeof addr === 'object');
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
-    await runTest('Audit I & JSON Compat: 7 legacy reports intact, /api/uploads returns { id, url } with 403/200 proxy auth', async () => {
+    await runTest('Audit I & JSON Compat: 7 legacy reports intact (6 public + 1 quarantined hidden), /api/uploads returns { id, url } with 403/200 proxy auth', async () => {
       const listRes = await fetch(`${baseUrl}/api/reports`);
       assert.equal(listRes.status, 200);
       const listJson = (await listRes.json()) as { reports: Array<{ id: string }> };
       const ids = new Set(listJson.reports.map((r) => r.id));
+      for (let i = 1; i <= 6; i += 1) {
+        assert.ok(ids.has(`CPT-2026-00${i}`), `Missing public legacy report CPT-2026-00${i}`);
+      }
+      assert.ok(!ids.has('CPT-2026-007'), 'Quarantined/rejected report CPT-2026-007 must not leak into public GET /api/reports');
+      const persistedDb = JSON.parse(
+        fs.readFileSync(path.join(tmpDataDir, 'cigap-db.json'), 'utf-8')
+      ) as { reports: Array<{ id: string }> };
+      const persistedIds = new Set(persistedDb.reports.map((r) => r.id));
       for (let i = 1; i <= 7; i += 1) {
-        assert.ok(ids.has(`CPT-2026-00${i}`), `Missing legacy report CPT-2026-00${i}`);
+        assert.ok(persistedIds.has(`CPT-2026-00${i}`), `Missing persisted legacy report CPT-2026-00${i}`);
       }
 
       const upRes = await fetch(`${baseUrl}/api/uploads`, {

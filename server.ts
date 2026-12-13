@@ -74,6 +74,14 @@ import {
 } from './server/mediaStorage.ts';
 import { runProductionPreflightCheck } from './server/preflightChecker.ts';
 import { isHardenedCloudRuntime } from './server/runtimeEnv.ts';
+import {
+  buildSafePublicRejectionSummary,
+  classifyMediaVisibility,
+  isReportQuarantinedOrRejected,
+  serializePublicReport,
+  serializeStaffReport,
+  serializeTrackingReport,
+} from './server/reportSerializers.ts';
 import type {
   AuditLogEntry,
   CitizenReporterDetail,
@@ -82,6 +90,7 @@ import type {
   IdentityMode,
   KelurahanCiputat,
   PriorityHistoryEntry,
+  PublicReportItem,
   ReportCategory,
   ReportItem,
   ReportNotification,
@@ -89,10 +98,12 @@ import type {
   ReportStatus,
   ReportTimelineStep,
   StaffDashboardSummary,
+  StaffReportItem,
   StaffRole,
   StaffUser,
   StorageStatusInfo,
   SystemSettings,
+  TrackingReportItem,
   UrgencyLevel,
   UserFeedback,
 } from './src/types.ts';
@@ -988,7 +999,10 @@ function getSupportedReportIdSet(
   return set;
 }
 
-function attachSupportFlag(report: ReportItem, supportedIds: Set<string>): ReportItem {
+function attachSupportFlag<T extends { id: string; hasSupported?: boolean }>(
+  report: T,
+  supportedIds: Set<string>
+): T {
   return {
     ...report,
     hasSupported: supportedIds.has(report.id),
@@ -1074,126 +1088,40 @@ function getClientIp(req: Request): string {
   return req.ip || req.socket?.remoteAddress || 'unknown';
 }
 
-function maskPublicReporterName(name?: string, isAnonymous?: boolean): string {
-  if (isAnonymous) return 'Warga Anonim';
-  const cleaned = (name || '').trim();
-  if (!cleaned || cleaned.toLowerCase().includes('warga')) {
-    return cleaned || 'Warga Ciputat';
-  }
-  const parts = cleaned.split(/\s+/).filter(Boolean);
-  if (parts.length === 1) {
-    const word = parts[0];
-    return word.length <= 2 ? `${word[0]}*` : `${word[0]}${'*'.repeat(Math.min(word.length - 1, 4))}`;
-  }
-  return parts
-    .map((word) =>
-      word.length <= 2 ? `${word[0]}*` : `${word[0]}${'*'.repeat(Math.min(word.length - 1, 3))}`
-    )
-    .join(' ');
+function sanitizePublicReport(
+  r: StoredReportItem,
+  options: { hasSupported?: boolean } = {}
+): PublicReportItem {
+  return serializePublicReport(r, options);
 }
 
-function sanitizePublicAdminNotes(note: string | undefined, status: ReportStatus): string | undefined {
-  if (!note) return undefined;
-  const trimmed = note.trim();
-  if (!trimmed) return undefined;
-
-  const isInternalAuditText =
-    trimmed.startsWith('PERINGATAN SISTEM:') ||
-    trimmed.includes('Skor Keaslian') ||
-    trimmed.includes('Skor Validitas') ||
-    trimmed.includes('audit posko') ||
-    trimmed.includes('DITOLAK OLEH SISTEM & PETUGAS');
-
-  if (isInternalAuditText) {
-    return status === 'ditolak'
-      ? 'Laporan tidak memenuhi ketentuan verifikasi dan tidak dapat diproses.'
-      : 'Laporan telah diterima dan sedang dalam antrean verifikasi petugas Posko CIGAP.';
-  }
-  return trimmed;
-}
-
-function resolveEffectiveIdentityMode(r: StoredReportItem): IdentityMode {
-  if (
-    r.identityMode === 'identified' ||
-    r.identityMode === 'anonymous_public' ||
-    r.identityMode === 'fully_anonymous'
-  ) {
-    return r.identityMode;
-  }
-  if (r.isAnonymous) {
-    return r.reporterPhone || r.reporterId ? 'anonymous_public' : 'fully_anonymous';
-  }
-  return 'identified';
-}
-
-function sanitizePublicReport(r: StoredReportItem): ReportItem {
-  const { trackingTokenHash: _tth, ...rest } = r;
-  const effectiveMode = resolveEffectiveIdentityMode(r);
-  const hideNameFromPublic =
-    effectiveMode === 'anonymous_public' ||
-    effectiveMode === 'fully_anonymous' ||
-    Boolean(r.isAnonymous);
-
-  // Public display shows the citizen's approved name ONLY when identityMode === 'identified'
-  // (historical reports without explicit identityMode retain privacy masking).
-  const publicReporterName = hideNameFromPublic
-    ? 'Warga Anonim'
-    : r.identityMode === 'identified'
-    ? isRealReporterName(r.reporterName)
-      ? r.reporterName
-      : 'Warga Ciputat'
-    : maskPublicReporterName(r.reporterName, r.isAnonymous);
-
-  return {
-    ...rest,
-    reporterName: publicReporterName,
-    reporterPhone: undefined,
-    reporterPhoneMasked: undefined,
-    hasReporterPhone: undefined,
-    reporterId: undefined,
-    identityMode: effectiveMode,
-    contactVerificationStatus: undefined,
-    contactVerifiedAt: undefined,
-    whatsappUpdatesConsent: undefined,
-    whatsappUpdatesConsentAt: undefined,
-    submissionSource: undefined,
-    assignedStaffId: undefined,
-    adminNotes: sanitizePublicAdminNotes(r.adminNotes, r.status),
-    internalNotes: undefined,
-    priorityUpdatedAt: undefined,
-    priorityAssignedBy: undefined,
-    priorityHistory: undefined,
-    verification: undefined,
-    hasTrackingToken: Boolean(_tth || r.hasTrackingToken),
-  };
-}
-
-function sanitizeStaffReport(r: StoredReportItem): ReportItem {
-  const { trackingTokenHash: _tth, reporterPhone, ...rest } = r;
-  const decryptedPhone = decryptContactPhone(reporterPhone);
+function sanitizeStaffReport(
+  r: StoredReportItem,
+  options: { includeInternalNotes?: boolean } = {}
+): StaffReportItem {
+  const decryptedPhone = decryptContactPhone(r.reporterPhone);
   const maskedPhone = decryptedPhone
     ? maskE164Phone(decryptedPhone) || maskPhoneNumber(decryptedPhone)
     : null;
-  const effectiveMode = resolveEffectiveIdentityMode(r);
-  const contactStatus: ContactVerificationStatus =
-    r.contactVerificationStatus ||
-    (decryptedPhone ? 'unverified' : 'none');
-
-  return {
-    ...rest,
-    identityMode: effectiveMode,
-    contactVerificationStatus: contactStatus,
-    reporterPhone: undefined, // Never return raw phone in list/detail GET; requires audited reveal-contact
-    reporterPhoneMasked: maskedPhone || undefined,
+  return serializeStaffReport(r, {
+    maskedPhone,
     hasReporterPhone: Boolean(decryptedPhone && decryptedPhone.trim().length > 0),
-    hasTrackingToken: Boolean(_tth || r.hasTrackingToken),
-  };
+    includeInternalNotes: options.includeInternalNotes !== false,
+  });
 }
 
-function sanitizeTrackingReport(r: StoredReportItem): ReportItem {
-  // Citizen-safe private token view: includes status, timeline, photos, estimation, public adminNotes,
-  // and masks/excludes sensitive phone & internal officer notes.
-  return sanitizePublicReport(r);
+function sanitizeTrackingReport(r: StoredReportItem): TrackingReportItem {
+  return serializeTrackingReport(r);
+}
+
+function filterPublicNotifications(
+  notifications: ReportNotification[],
+  reports: StoredReportItem[]
+): ReportNotification[] {
+  const quarantinedIds = new Set(
+    reports.filter((r) => isReportQuarantinedOrRejected(r)).map((r) => r.id)
+  );
+  return notifications.filter((n) => !quarantinedIds.has(n.reportId));
 }
 
 function migrateRelationalReporters(database: CigapDatabase): boolean {
@@ -1911,9 +1839,113 @@ export function createCigapServerApp(): express.Express {
 
   const requireAdminAuth = requireStaffAuth();
 
-  // Serve uploaded real evidence photos dynamically from configured uploads directory
-  app.use('/uploads', (req: Request, res: Response, next: NextFunction) => {
-    express.static(getUploadsDir(), { maxAge: '7d' })(req, res, next);
+  // Authorized legacy /uploads handler: prevents unauthenticated bypass of private media files
+  // stored in local uploads directory (e.g., med-* private objects or quarantined/unlinked files).
+  app.get('/uploads/:fileName', async (req: Request, res: Response) => {
+    const rawFileName = typeof req.params.fileName === 'string' ? req.params.fileName.trim() : '';
+    if (
+      !rawFileName ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(rawFileName) ||
+      rawFileName.includes('..') ||
+      rawFileName.includes('/') ||
+      rawFileName.includes('\\')
+    ) {
+      res.status(400).json({ error: 'Nama berkas unggahan tidak valid.' });
+      return;
+    }
+
+    const uploadsBaseDir = path.resolve(getUploadsDir());
+    const resolvedFilePath = path.resolve(uploadsBaseDir, rawFileName);
+    if (!resolvedFilePath.startsWith(uploadsBaseDir + path.sep)) {
+      res.status(400).json({ error: 'Path berkas tidak valid.' });
+      return;
+    }
+
+    try {
+      const snapshot = await loadDatabaseUnified();
+      const legacyUrl = `/uploads/${rawFileName}`;
+
+      // Private mediaObjects stored on local disk (e.g., med-*) MUST NEVER bypass /api/media/:id auth
+      const matchingMediaObj = (snapshot.mediaObjects || []).find(
+        (m) =>
+          m.blobPathname === rawFileName ||
+          path.basename(m.blobPathname || '') === rawFileName ||
+          rawFileName.startsWith(`${m.id}.`)
+      );
+      if (matchingMediaObj) {
+        const staffSession = await getValidAdminSession(req);
+        const linkedReport = matchingMediaObj.reportId
+          ? snapshot.reports.find((r) => r.id === matchingMediaObj.reportId)
+          : null;
+        const staffAllowed = Boolean(
+          staffSession &&
+            (!hasStaffPermission(staffSession.role, 'onlyAssignedReports') ||
+              (matchingMediaObj.uploadedBy && matchingMediaObj.uploadedBy === staffSession.staffId) ||
+              (linkedReport && isReportAssignedToStaff(linkedReport, staffSession)))
+        );
+        if (!staffAllowed) {
+          res.status(403).json({
+            error: 'Akses langsung ke berkas media privat ditolak. Gunakan endpoint terotorisasi.',
+          });
+          return;
+        }
+      } else {
+        // Legacy /uploads/<file> (non-mediaObject): allowed publicly ONLY if referenced on an active non-quarantined report
+        const referencedReport = snapshot.reports.find(
+          (r) =>
+            r.photoUrl === legacyUrl ||
+            r.resolvedPhotoUrl === legacyUrl ||
+            (r.photos || []).some((p) => p?.url === legacyUrl) ||
+            (r.timeline || []).some((t) => t?.photoUrl === legacyUrl)
+        );
+        const isPublicLegacyPhoto = Boolean(
+          referencedReport && !isReportQuarantinedOrRejected(referencedReport)
+        );
+
+        if (!isPublicLegacyPhoto) {
+          const staffSession = await getValidAdminSession(req);
+          const staffAllowed = Boolean(
+            staffSession &&
+              (!hasStaffPermission(staffSession.role, 'onlyAssignedReports') ||
+                (referencedReport && isReportAssignedToStaff(referencedReport, staffSession)))
+          );
+          if (!staffAllowed) {
+            res.status(403).json({
+              error: 'Akses berkas ditolak. Berkas bersifat privat atau tidak terhubung ke laporan publik.',
+            });
+            return;
+          }
+        }
+      }
+
+      if (!fs.existsSync(resolvedFilePath) || !fs.statSync(resolvedFilePath).isFile()) {
+        res.status(404).json({ error: 'Berkas unggahan tidak ditemukan.' });
+        return;
+      }
+
+      const ext = path.extname(rawFileName).toLowerCase();
+      const mimeByExt: Record<string, string> = {
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.png': 'image/png',
+        '.webp': 'image/webp',
+        '.gif': 'image/gif',
+      };
+      const contentType = mimeByExt[ext] || 'application/octet-stream';
+      const fileBuf = fs.readFileSync(resolvedFilePath);
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Length', String(fileBuf.length));
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.status(200).send(fileBuf);
+    } catch (err) {
+      console.error('Legacy upload access error:', err);
+      res.status(500).json({ error: 'Gagal memuat berkas unggahan.' });
+    }
+  });
+
+  app.use('/uploads', (_req: Request, res: Response) => {
+    res.status(403).json({ error: 'Akses direktori unggahan ditolak.' });
   });
 
   // SSE Clients for real-time updates
@@ -2692,26 +2724,27 @@ export function createCigapServerApp(): express.Express {
 
       let authorized = hasValidPreviewToken;
       const staffSession = await getValidAdminSession(req);
+      let linkedReport: StoredReportItem | null = null;
+
+      if (record.reportId) {
+        const snapshot = currentDbSnapshot || (await loadDatabaseUnified());
+        currentDbSnapshot = snapshot;
+        linkedReport = snapshot.reports.find((r) => r.id === record!.reportId) || null;
+      }
 
       if (!authorized && staffSession) {
         if (!hasStaffPermission(staffSession.role, 'onlyAssignedReports')) {
           authorized = true;
         } else if (record.uploadedBy && record.uploadedBy === staffSession.staffId) {
           authorized = true;
-        } else if (record.reportId) {
-          const snapshot = currentDbSnapshot || (await loadDatabaseUnified());
-          const linkedReport = snapshot.reports.find((r) => r.id === record!.reportId);
-          if (linkedReport && isReportAssignedToStaff(linkedReport, staffSession)) {
-            authorized = true;
-          }
+        } else if (linkedReport && isReportAssignedToStaff(linkedReport, staffSession)) {
+          authorized = true;
         }
       }
 
-      if (!authorized && record.reportId) {
-        const snapshot = currentDbSnapshot || (await loadDatabaseUnified());
-        const linkedReport = snapshot.reports.find((r) => r.id === record!.reportId);
-        // Quarantined / rejected reports MUST NOT expose evidence publicly
-        if (linkedReport && linkedReport.status !== 'ditolak') {
+      if (!authorized) {
+        const visibility = classifyMediaVisibility(record, linkedReport);
+        if (visibility.isPubliclyAccessible) {
           authorized = true;
         }
       }
@@ -3494,16 +3527,18 @@ export function createCigapServerApp(): express.Express {
     }
   });
 
-  // List all reports + notifications (strictly public-safe for citizen portal)
+  // List all published reports + public notifications (strict allowlist, excludes quarantined/rejected)
   app.get('/api/reports', async (req: Request, res: Response) => {
     try {
       db = await loadDatabaseUnified();
       const supporterHash = getOrCreateSupporterHash(req, res);
       const supportedIds = getSupportedReportIdSet(db.supports, supporterHash);
-      const baseReports = db.reports.map(sanitizePublicReport);
+      const publicReports = db.reports
+        .filter((r) => !isReportQuarantinedOrRejected(r))
+        .map((r) => sanitizePublicReport(r, { hasSupported: supportedIds.has(r.id) }));
       res.json({
-        reports: baseReports.map((r) => attachSupportFlag(r, supportedIds)),
-        notifications: db.notifications,
+        reports: publicReports,
+        notifications: filterPublicNotifications(db.notifications, db.reports),
         updatedAt: db.updatedAt,
       });
     } catch (err) {
@@ -3512,12 +3547,12 @@ export function createCigapServerApp(): express.Express {
     }
   });
 
-  // Get single report by ID (public citizen view; never leaks phone or internalNotes)
+  // Get single published report by ID (strict allowlist; quarantined/rejected reports are hidden from public)
   app.get('/api/reports/:id', async (req: Request, res: Response) => {
     try {
       db = await loadDatabaseUnified();
       const report = db.reports.find((r) => r.id === req.params.id);
-      if (!report) {
+      if (!report || isReportQuarantinedOrRejected(report)) {
         res.status(404).json({ error: `Laporan #${req.params.id} tidak ditemukan.` });
         return;
       }
@@ -3525,7 +3560,7 @@ export function createCigapServerApp(): express.Express {
       const supportedIds = getSupportedReportIdSet(db.supports, supporterHash);
       const reportNotifications = db.notifications.filter((n) => n.reportId === report.id);
       res.json({
-        report: attachSupportFlag(sanitizePublicReport(report), supportedIds),
+        report: sanitizePublicReport(report, { hasSupported: supportedIds.has(report.id) }),
         notifications: reportNotifications,
       });
     } catch (err) {
@@ -3579,10 +3614,23 @@ export function createCigapServerApp(): express.Express {
       return;
     }
 
+    const safeNotifications = currentDb.notifications
+      .filter((n) => n.reportId === report.id)
+      .map((n) =>
+        n.status === 'ditolak'
+          ? {
+              ...n,
+              message:
+                buildSafePublicRejectionSummary(report) ||
+                'Laporan tidak dapat diproses lebih lanjut setelah pemeriksaan petugas.',
+            }
+          : n
+      );
+
     res.json({
       verifiedByToken: true,
       report: sanitizeTrackingReport(report),
-      notifications: currentDb.notifications.filter((n) => n.reportId === report.id),
+      notifications: safeNotifications,
     });
   });
 
@@ -3714,17 +3762,17 @@ export function createCigapServerApp(): express.Express {
     const sortedRecent = [...scopedReports]
       .sort((a, b) => (b.createdAtIso || '').localeCompare(a.createdAtIso || ''))
       .slice(0, 6)
-      .map(sanitizeStaffReport);
+      .map((r) => sanitizeStaffReport(r));
 
     const verificationQueue = scopedReports
       .filter((r) => r.status === 'diterima' || r.status === 'diverifikasi')
       .slice(0, 6)
-      .map(sanitizeStaffReport);
+      .map((r) => sanitizeStaffReport(r));
 
     const overdueReports = scopedReports
       .filter(isReportOverdue)
       .slice(0, 6)
-      .map(sanitizeStaffReport);
+      .map((r) => sanitizeStaffReport(r));
 
     const recentActivities = hasStaffPermission(session.role, 'canViewAudit')
       ? (currentDb.auditLogs || []).slice(0, 10)
@@ -3754,7 +3802,7 @@ export function createCigapServerApp(): express.Express {
     const currentDb = await loadDatabaseUnified();
     const scoped = getScopedReportsForSession(currentDb, session);
     res.json({
-      reports: scoped.map(sanitizeStaffReport),
+      reports: scoped.map((r) => sanitizeStaffReport(r)),
       notifications: currentDb.notifications,
       updatedAt: currentDb.updatedAt,
     });
@@ -4020,7 +4068,7 @@ export function createCigapServerApp(): express.Express {
         kategori_list: Array.from(new Set(anonymousWithoutProfileReports.map((r) => r.category))),
         created_at: oldestAnon?.createdAtIso || currentDb.updatedAt,
         updated_at: latestAnon?.createdAtIso || currentDb.updatedAt,
-        reports: anonymousWithoutProfileReports.map(sanitizeStaffReport),
+        reports: anonymousWithoutProfileReports.map((r) => sanitizeStaffReport(r)),
       };
       res.json({ reporter: detail });
       return;
@@ -4035,7 +4083,7 @@ export function createCigapServerApp(): express.Express {
     const linkedReports = currentDb.reports
       .filter((r) => r.reporterId === targetId)
       .sort((a, b) => (b.createdAtIso || '').localeCompare(a.createdAtIso || ''))
-      .map(sanitizeStaffReport);
+      .map((r) => sanitizeStaffReport(r));
 
     const detail: CitizenReporterDetail = {
       ...summary,
@@ -4798,6 +4846,7 @@ export function createCigapServerApp(): express.Express {
           resolvedPhotoUrl: undefined,
           estimatedCompletion: isFlagged ? 'Dibatalkan (Karantina Audit)' : undefined,
           rejectionReason: isFlagged ? serverVerification.reasons.join('; ') : undefined,
+          publicStatusNote: cleanPublicAdminNote,
           adminNotes: cleanPublicAdminNote,
           internalNotes: internalAuditNote,
           verification: serverVerification,
@@ -4811,7 +4860,7 @@ export function createCigapServerApp(): express.Express {
         const notifMeta = buildStatusNotificationMessage(
           prepared.status,
           prepared.assignedDepartment,
-          prepared.rejectionReason,
+          isFlagged ? buildSafePublicRejectionSummary(prepared) : undefined,
           false
         );
 
@@ -4891,21 +4940,23 @@ export function createCigapServerApp(): express.Express {
 
       if (result.mode === 'idempotent') {
         res.status(200).json({
-          report: sanitizePublicReport(result.prepared),
+          report: sanitizeTrackingReport(result.prepared),
           notification: result.newNotification,
           idempotentReplay: true,
         });
         return;
       }
 
-      const publicReport = sanitizePublicReport(result.prepared);
-      broadcastEvent('report_created', {
-        report: publicReport,
-        notification: result.newNotification,
-      });
+      if (!isReportQuarantinedOrRejected(result.prepared)) {
+        const publicReport = sanitizePublicReport(result.prepared);
+        broadcastEvent('report_created', {
+          report: publicReport,
+          notification: result.newNotification,
+        });
+      }
 
       res.status(201).json({
-        report: publicReport,
+        report: sanitizeTrackingReport(result.prepared),
         notification: result.newNotification,
         trackingToken: result.rawTrackingToken,
       });
@@ -4926,6 +4977,7 @@ export function createCigapServerApp(): express.Express {
       const reportId = req.params.id;
       const {
         status,
+        publicStatusNote,
         adminNote,
         internalNote,
         assignedDepartment,
@@ -4940,6 +4992,7 @@ export function createCigapServerApp(): express.Express {
         priorityReason,
       } = req.body as {
         status: ReportStatus;
+        publicStatusNote?: string;
         adminNote?: string;
         internalNote?: string;
         assignedDepartment?: string;
@@ -5090,12 +5143,18 @@ export function createCigapServerApp(): express.Express {
         const statusInfo = STATUS_LABELS[status];
         const defaultDescription =
           status === 'diteruskan_ke_dinas'
-            ? `Laporan ditugaskan secara internal kepada ${nextAssignedDept || 'unit pelaksana terkait'}${nextAssignedStaffName ? ` (Petugas: ${nextAssignedStaffName})` : ''}.`
-            : status === 'ditolak' && rejectionReason
-            ? `Laporan tidak dapat diproses: ${rejectionReason}`
+            ? `Laporan telah diteruskan kepada ${nextAssignedDept || 'dinas terkait'} untuk ditindaklanjuti.`
+            : status === 'ditolak'
+            ? 'Laporan tidak dapat diproses lebih lanjut setelah pemeriksaan petugas.'
             : statusInfo?.description || `Status diperbarui menjadi ${statusInfo?.label || status}.`;
 
-        const noteText = adminNote?.trim() || defaultDescription;
+        const requestedPublicNote =
+          typeof publicStatusNote === 'string' && publicStatusNote.trim()
+            ? publicStatusNote.trim()
+            : typeof adminNote === 'string' && adminNote.trim()
+            ? adminNote.trim()
+            : '';
+        const noteText = requestedPublicNote || defaultDescription;
 
         const actorLabel = `${session.fullName} (${session.department || nextAssignedDept || 'Posko CiGap'})`;
 
@@ -5152,6 +5211,7 @@ export function createCigapServerApp(): express.Express {
           priorityUpdatedAt: priorityChanged ? nowWib : existing.priorityUpdatedAt,
           priorityAssignedBy: priorityChanged ? actorLabel : existing.priorityAssignedBy,
           priorityHistory: nextPriorityHistory.length > 0 ? nextPriorityHistory : existing.priorityHistory,
+          publicStatusNote: noteText,
           adminNotes: noteText,
           internalNotes: nextInternalNotes,
           assignedDepartment: nextAssignedDept,
@@ -5193,7 +5253,7 @@ export function createCigapServerApp(): express.Express {
         const notifMeta = buildStatusNotificationMessage(
           status,
           updated.assignedDepartment,
-          updated.rejectionReason,
+          status === 'ditolak' ? buildSafePublicRejectionSummary(updated) : undefined,
           delayTriggered && status === existing.status
         );
 
@@ -5259,11 +5319,15 @@ export function createCigapServerApp(): express.Express {
         return;
       }
 
-      const publicReport = sanitizePublicReport(outcome.updated);
-      broadcastEvent('report_updated', {
-        report: publicReport,
-        notifications: outcome.createdNotifications,
-      });
+      if (isReportQuarantinedOrRejected(outcome.updated)) {
+        broadcastEvent('report_deleted', { reportId: outcome.updated.id });
+      } else {
+        const publicReport = sanitizePublicReport(outcome.updated);
+        broadcastEvent('report_updated', {
+          report: publicReport,
+          notifications: outcome.createdNotifications,
+        });
+      }
 
       res.json({
         report: sanitizeStaffReport(outcome.updated),
@@ -5279,26 +5343,160 @@ export function createCigapServerApp(): express.Express {
     }
   });
 
-  // Update full report (EditReportModal - SUPER_ADMIN & ADMIN_POSKO only, preserves server secrets)
+  // Update report fields (EditReportModal - SUPER_ADMIN & ADMIN_POSKO only)
+  // Strictly validates an allowlist of editable fields (zero `{ ...existing, ...body }` mass assignment).
   app.put('/api/reports/:id', requireStaffAuth('canEditReport'), async (req: Request, res: Response) => {
     try {
       const session = (req as Request & { staffSession: StoredAdminSession }).staffSession;
       const reportId = req.params.id;
-      const body = req.body as Partial<ReportItem>;
+      const rawBody = req.body;
+
+      if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+        res.status(400).json({ error: 'Payload pembaruan laporan harus berupa objek JSON yang valid.' });
+        return;
+      }
+
+      const ALLOWED_PUT_REPORT_KEYS = new Set([
+        'title',
+        'description',
+        'category',
+        'subtype',
+        'kelurahan',
+        'locationName',
+        'coordinates',
+        'urgency',
+        'isAnonymous',
+        'reporterName',
+        'photoUrl',
+        'photos',
+        'resolvedPhotoUrl',
+        'publicStatusNote',
+        'internalNotes',
+        'assignedDepartment',
+        'officerName',
+        'estimatedCompletionDate',
+        'isDelayed',
+        'delayReason',
+      ]);
+
+      const incomingKeys = Object.keys(rawBody as Record<string, unknown>);
+      const disallowedKeys = incomingKeys.filter((k) => !ALLOWED_PUT_REPORT_KEYS.has(k));
+      if (disallowedKeys.length > 0) {
+        res.status(400).json({
+          error: `Properti tidak diizinkan pada pembaruan laporan: ${disallowedKeys.slice(0, 8).join(', ')}.`,
+          disallowedFields: disallowedKeys,
+        });
+        return;
+      }
+
+      const body = rawBody as {
+        title?: unknown;
+        description?: unknown;
+        category?: unknown;
+        subtype?: unknown;
+        kelurahan?: unknown;
+        locationName?: unknown;
+        coordinates?: unknown;
+        urgency?: unknown;
+        isAnonymous?: unknown;
+        reporterName?: unknown;
+        photoUrl?: unknown;
+        photos?: unknown;
+        resolvedPhotoUrl?: unknown;
+        publicStatusNote?: unknown;
+        internalNotes?: unknown;
+        assignedDepartment?: unknown;
+        officerName?: unknown;
+        estimatedCompletionDate?: unknown;
+        isDelayed?: unknown;
+        delayReason?: unknown;
+      };
+
+      // Role-level field authorization checks
+      if (body.urgency !== undefined && !hasStaffPermission(session.role, 'canSetPriority')) {
+        res.status(403).json({ error: 'Peran Anda tidak memiliki izin untuk mengubah prioritas laporan.' });
+        return;
+      }
+      if (body.assignedDepartment !== undefined && !hasStaffPermission(session.role, 'canAssignDept')) {
+        res.status(403).json({ error: 'Peran Anda tidak memiliki izin untuk mengubah disposisi dinas.' });
+        return;
+      }
+      if (body.resolvedPhotoUrl !== undefined && !hasStaffPermission(session.role, 'canUploadFieldPhoto')) {
+        res.status(403).json({ error: 'Peran Anda tidak memiliki izin untuk mengubah foto hasil penanganan.' });
+        return;
+      }
+
+      const validKelurahans: KelurahanCiputat[] = [
+        'Ciputat',
+        'Cipayung',
+        'Serua',
+        'Serua Indah',
+        'Sawah Baru',
+        'Sawah',
+        'Jombang',
+      ];
+      const validUrgencies: UrgencyLevel[] = ['rendah', 'sedang', 'tinggi', 'darurat'];
+
+      if (body.kelurahan !== undefined && !validKelurahans.includes(body.kelurahan as KelurahanCiputat)) {
+        res.status(400).json({ error: 'Kelurahan yang dipilih tidak valid untuk wilayah Ciputat.' });
+        return;
+      }
+      if (
+        body.urgency !== undefined &&
+        body.urgency !== null &&
+        body.urgency !== '' &&
+        !validUrgencies.includes(body.urgency as UrgencyLevel)
+      ) {
+        res.status(400).json({ error: 'Tingkat prioritas tidak valid.' });
+        return;
+      }
+      if (body.coordinates !== undefined) {
+        const c = body.coordinates as { lat?: unknown; lng?: unknown } | null;
+        if (
+          !c ||
+          typeof c !== 'object' ||
+          typeof c.lat !== 'number' ||
+          !Number.isFinite(c.lat) ||
+          typeof c.lng !== 'number' ||
+          !Number.isFinite(c.lng)
+        ) {
+          res.status(400).json({ error: 'Koordinat lokasi tidak valid.' });
+          return;
+        }
+      }
+
+      // Normalize validated photo array before persistence
+      const normalizedIncomingPhotos: ReportPhoto[] | undefined = Array.isArray(body.photos)
+        ? body.photos
+            .filter(
+              (p): p is { id?: unknown; url: string; caption?: unknown; uploadedAt?: unknown } =>
+                Boolean(p && typeof p === 'object' && typeof (p as { url?: unknown }).url === 'string')
+            )
+            .slice(0, 10)
+            .map((p, idx) => ({
+              id: typeof p.id === 'string' && p.id.trim() ? p.id.trim() : `ph-edit-${Date.now()}-${idx}`,
+              url: p.url.trim(),
+              caption: typeof p.caption === 'string' && p.caption.trim() ? p.caption.trim() : undefined,
+              uploadedAt:
+                typeof p.uploadedAt === 'string' && p.uploadedAt.trim()
+                  ? p.uploadedAt.trim()
+                  : formatWibNow(),
+            }))
+        : undefined;
 
       // Persist any inline data:image/* payloads via private media storage BEFORE acquiring DB lock
       const hasInlinePhoto =
         (typeof body.photoUrl === 'string' && body.photoUrl.startsWith('data:image/')) ||
         (typeof body.resolvedPhotoUrl === 'string' && body.resolvedPhotoUrl.startsWith('data:image/')) ||
-        (Array.isArray(body.photos) &&
-          body.photos.some((p) => typeof p?.url === 'string' && p.url.startsWith('data:image/')));
+        Boolean(normalizedIncomingPhotos?.some((p) => p.url.startsWith('data:image/')));
 
       const prePersistedEditPhotos = hasInlinePhoto
         ? await persistInlineReportPhotosUnified(
             {
-              photoUrl: body.photoUrl,
-              photos: body.photos,
-              resolvedPhotoUrl: body.resolvedPhotoUrl,
+              photoUrl: typeof body.photoUrl === 'string' ? body.photoUrl : undefined,
+              photos: normalizedIncomingPhotos,
+              resolvedPhotoUrl:
+                typeof body.resolvedPhotoUrl === 'string' ? body.resolvedPhotoUrl : undefined,
             },
             {
               prefixSeed: reportId,
@@ -5316,26 +5514,168 @@ export function createCigapServerApp(): express.Express {
         }
 
         const existing = currentDb.reports[idx];
+        const now = new Date();
+        const nowWib = formatWibNow(now);
+        const nowIso = now.toISOString();
+
+        const nextUrgency: UrgencyLevel | undefined =
+          body.urgency === undefined
+            ? existing.urgency
+            : body.urgency === null || body.urgency === ''
+            ? undefined
+            : (body.urgency as UrgencyLevel);
+
+        const priorityChanged = body.urgency !== undefined && nextUrgency !== existing.urgency;
+        const actorLabel = `${session.fullName} (${session.department || 'Posko CiGap'})`;
+        const nextPriorityHistory: PriorityHistoryEntry[] = Array.isArray(existing.priorityHistory)
+          ? [...existing.priorityHistory]
+          : [];
+        if (priorityChanged) {
+          nextPriorityHistory.push({
+            id: `prio-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
+            previousPriority: existing.urgency,
+            newPriority: nextUrgency,
+            reason: 'Penyesuaian melalui menu Edit Laporan petugas',
+            actor: actorLabel,
+            timestamp: nowWib,
+            createdAtIso: nowIso,
+          });
+        }
+
+        const nextPublicNote =
+          typeof body.publicStatusNote === 'string'
+            ? body.publicStatusNote.trim() || existing.publicStatusNote || existing.adminNotes
+            : existing.publicStatusNote || existing.adminNotes;
+
+        const nextInternalNotes =
+          typeof body.internalNotes === 'string'
+            ? body.internalNotes.trim() || undefined
+            : existing.internalNotes;
+
+        const nextIsAnonymous =
+          typeof body.isAnonymous === 'boolean' ? body.isAnonymous : existing.isAnonymous;
+        const nextIdentityMode: IdentityMode = nextIsAnonymous
+          ? existing.identityMode === 'fully_anonymous'
+            ? 'fully_anonymous'
+            : 'anonymous_public'
+          : 'identified';
+
+        const nextPhotoUrl = prePersistedEditPhotos
+          ? prePersistedEditPhotos.photoUrl || existing.photoUrl
+          : typeof body.photoUrl === 'string'
+          ? body.photoUrl.trim()
+          : existing.photoUrl;
+        const nextPhotos = prePersistedEditPhotos
+          ? prePersistedEditPhotos.photos
+          : normalizedIncomingPhotos ?? existing.photos;
+        const nextResolvedPhotoUrl = prePersistedEditPhotos
+          ? prePersistedEditPhotos.resolvedPhotoUrl ?? existing.resolvedPhotoUrl
+          : typeof body.resolvedPhotoUrl === 'string'
+          ? body.resolvedPhotoUrl.trim() || undefined
+          : existing.resolvedPhotoUrl;
+
+        const editStep: ReportTimelineStep = {
+          id: `t-edit-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
+          status: existing.status,
+          title: 'Informasi Laporan Diperbarui',
+          description: 'Perubahan data laporan disimpan oleh Posko Terpadu CiGap.',
+          timestamp: nowWib,
+          createdAtIso: nowIso,
+          actor: actorLabel,
+        };
+
+        // Explicit field-by-field construction (NO `{ ...existing, ...body }` mass assignment)
         const prepared: StoredReportItem = {
-          ...existing,
-          ...body,
-          photoUrl: prePersistedEditPhotos
-            ? prePersistedEditPhotos.photoUrl || existing.photoUrl
-            : body.photoUrl ?? existing.photoUrl,
-          photos: prePersistedEditPhotos
-            ? prePersistedEditPhotos.photos
-            : body.photos ?? existing.photos,
-          resolvedPhotoUrl: prePersistedEditPhotos
-            ? prePersistedEditPhotos.resolvedPhotoUrl ?? existing.resolvedPhotoUrl
-            : body.resolvedPhotoUrl ?? existing.resolvedPhotoUrl,
-          id: reportId,
-          reporterId: existing.reporterId,
+          id: existing.id,
+          title:
+            typeof body.title === 'string' && body.title.trim().length >= 3
+              ? body.title.trim()
+              : existing.title,
+          description:
+            typeof body.description === 'string' && body.description.trim().length >= 5
+              ? body.description.trim()
+              : existing.description,
+          category:
+            typeof body.category === 'string' && body.category.trim()
+              ? (body.category.trim() as ReportCategory)
+              : existing.category,
+          subtype:
+            typeof body.subtype === 'string'
+              ? body.subtype.trim() || undefined
+              : existing.subtype,
+          status: existing.status,
+          urgency: nextUrgency,
+          priorityUpdatedAt: priorityChanged ? nowWib : existing.priorityUpdatedAt,
+          priorityAssignedBy: priorityChanged ? actorLabel : existing.priorityAssignedBy,
+          priorityHistory:
+            nextPriorityHistory.length > 0 ? nextPriorityHistory : existing.priorityHistory,
+          kelurahan:
+            body.kelurahan !== undefined
+              ? (body.kelurahan as KelurahanCiputat)
+              : existing.kelurahan,
+          locationName:
+            typeof body.locationName === 'string' && body.locationName.trim()
+              ? body.locationName.trim()
+              : existing.locationName,
+          coordinates:
+            body.coordinates !== undefined
+              ? {
+                  lat: Number((body.coordinates as { lat: number; lng: number }).lat),
+                  lng: Number((body.coordinates as { lat: number; lng: number }).lng),
+                }
+              : existing.coordinates,
+          reporterName:
+            typeof body.reporterName === 'string' && body.reporterName.trim()
+              ? body.reporterName.trim()
+              : existing.reporterName,
           reporterPhone: existing.reporterPhone,
+          reporterId: existing.reporterId,
+          isAnonymous: nextIsAnonymous,
+          identityMode: nextIdentityMode,
+          contactVerificationStatus: existing.contactVerificationStatus,
+          contactVerifiedAt: existing.contactVerifiedAt,
+          whatsappUpdatesConsent: existing.whatsappUpdatesConsent,
+          whatsappUpdatesConsentAt: existing.whatsappUpdatesConsentAt,
+          submissionSource: existing.submissionSource,
+          hasTrackingToken: existing.hasTrackingToken,
+          trackingTokenHash: existing.trackingTokenHash,
+          photoUrl: nextPhotoUrl,
+          photos: nextPhotos,
+          resolvedPhotoUrl: nextResolvedPhotoUrl,
           createdAt: existing.createdAt,
           createdAtIso: existing.createdAtIso,
-          updatedAt: formatWibNow(),
+          updatedAt: nowWib,
+          estimatedCompletion: existing.estimatedCompletion,
+          estimatedCompletionDate:
+            typeof body.estimatedCompletionDate === 'string'
+              ? body.estimatedCompletionDate.trim() || undefined
+              : existing.estimatedCompletionDate,
+          estimatedUpdatedAt:
+            body.estimatedCompletionDate !== undefined ? nowWib : existing.estimatedUpdatedAt,
+          isDelayed: typeof body.isDelayed === 'boolean' ? body.isDelayed : existing.isDelayed,
+          delayReason:
+            typeof body.delayReason === 'string'
+              ? body.delayReason.trim() || undefined
+              : existing.delayReason,
+          rejectionReason: existing.rejectionReason,
+          assignedDepartment:
+            typeof body.assignedDepartment === 'string'
+              ? body.assignedDepartment.trim() || undefined
+              : existing.assignedDepartment,
+          assignedStaffId: existing.assignedStaffId,
+          assignedStaffName: existing.assignedStaffName,
+          officerName:
+            typeof body.officerName === 'string'
+              ? body.officerName.trim() || undefined
+              : existing.officerName,
+          publicStatusNote: nextPublicNote,
+          adminNotes: nextPublicNote,
+          internalNotes: nextInternalNotes,
+          timeline: [...(existing.timeline || []), editStep],
+          feedback: existing.feedback,
+          upvotes: existing.upvotes,
+          verification: existing.verification,
         };
-        prepared.trackingTokenHash = existing.trackingTokenHash;
 
         if (prePersistedEditPhotos && prePersistedEditPhotos.createdMediaRecords.length > 0) {
           const existingMedia = Array.isArray(currentDb.mediaObjects)
@@ -5388,8 +5728,12 @@ export function createCigapServerApp(): express.Express {
         return;
       }
 
-      const publicReport = sanitizePublicReport(outcome.prepared);
-      broadcastEvent('report_updated', { report: publicReport, notifications: [] });
+      if (isReportQuarantinedOrRejected(outcome.prepared)) {
+        broadcastEvent('report_deleted', { reportId: outcome.prepared.id });
+      } else {
+        const publicReport = sanitizePublicReport(outcome.prepared);
+        broadcastEvent('report_updated', { report: publicReport, notifications: [] });
+      }
       res.json({ report: sanitizeStaffReport(outcome.prepared) });
     } catch (err) {
       if (err instanceof InlineMediaStorageError) {
@@ -5627,7 +5971,7 @@ export function createCigapServerApp(): express.Express {
       const outcome = await withDatabaseWriteLock(async () => {
         const currentDb = await loadDatabaseUnified();
         const idx = currentDb.reports.findIndex((r) => r.id === reportId);
-        if (idx === -1) {
+        if (idx === -1 || isReportQuarantinedOrRejected(currentDb.reports[idx])) {
           return { notFound: true as const };
         }
 
@@ -5712,7 +6056,7 @@ export function createCigapServerApp(): express.Express {
       const updated = await withDatabaseWriteLock(async () => {
         const currentDb = await loadDatabaseUnified();
         const idx = currentDb.reports.findIndex((r) => r.id === reportId);
-        if (idx === -1) return null;
+        if (idx === -1 || isReportQuarantinedOrRejected(currentDb.reports[idx])) return null;
 
         currentDb.reports[idx] = {
           ...currentDb.reports[idx],
@@ -5803,13 +6147,15 @@ export function createCigapServerApp(): express.Express {
         return resetDb;
       });
 
-      const publicReports = nextDb.reports.map(sanitizePublicReport);
+      const publicReports = nextDb.reports
+        .filter((r) => !isReportQuarantinedOrRejected(r))
+        .map((r) => sanitizePublicReport(r));
       broadcastEvent('reports_reset', {
         reports: publicReports,
-        notifications: nextDb.notifications,
+        notifications: filterPublicNotifications(nextDb.notifications, nextDb.reports),
       });
       res.json({
-        reports: nextDb.reports.map(sanitizeStaffReport),
+        reports: nextDb.reports.map((r) => sanitizeStaffReport(r)),
         notifications: nextDb.notifications,
       });
     } catch (err) {
@@ -5818,10 +6164,10 @@ export function createCigapServerApp(): express.Express {
     }
   });
 
-  // Notifications endpoints
+  // Notifications endpoints (public view filters out quarantined/rejected report notifications)
   app.get('/api/notifications', async (_req: Request, res: Response) => {
     db = await loadDatabaseUnified();
-    res.json({ notifications: db.notifications });
+    res.json({ notifications: filterPublicNotifications(db.notifications, db.reports) });
   });
 
   app.patch('/api/notifications/:id/read', requireAdminAuth, async (req: Request, res: Response) => {

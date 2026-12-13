@@ -14,13 +14,17 @@ export function generateAdminWhatsAppUrl(report: ReportItem, customNote?: string
 
   const statusLabel = STATUS_LABELS[report.status]?.label || report.status;
   const dept = report.assignedDepartment || 'Posko Terpadu CIGAP Kecamatan Ciputat';
-  const notes = customNote || report.adminNotes || 'Laporan telah diverifikasi dan sedang dalam penanganan petugas teknis lapangan.';
+  const notes =
+    customNote ||
+    report.publicStatusNote ||
+    report.adminNotes ||
+    'Laporan telah diverifikasi dan sedang dalam penanganan petugas teknis lapangan.';
 
   const message = 
 `*PEMBERITAHUAN RESMI SISTEM CIGAP CIPUTAT*
 _Pemerintah Kota Tangerang Selatan - Kecamatan Ciputat_
 
-Yth. Bpk/Ibu *${report.isAnonymous ? 'Warga Ciputat' : report.reporterName}*,
+Yth. Bpk/Ibu *${report.isAnonymous ? 'Warga Ciputat' : report.reporterName || report.reporterDisplayName || 'Warga Ciputat'}*,
 
 Berikut informasi terkini mengenai laporan pengaduan Anda:
 ━━━━━━━━━━━━━━━━━━━━

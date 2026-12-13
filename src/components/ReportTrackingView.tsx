@@ -408,7 +408,7 @@ export const ReportTrackingView: React.FC<ReportTrackingProps> = ({
 
                   <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
                     <span className="text-slate-500 font-medium">
-                      Pelapor: {item.reporterName}
+                      Pelapor: {item.reporterDisplayName || item.reporterName || (item.isAnonymous ? 'Warga Anonim' : 'Warga Ciputat')}
                     </span>
                     {(() => {
                       const isSupported = Boolean(item.hasSupported);
@@ -639,9 +639,9 @@ export const ReportTrackingView: React.FC<ReportTrackingProps> = ({
                 <p className={`${elderlyMode ? 'text-base font-normal' : 'text-xs sm:text-sm'} text-slate-700 dark:text-slate-300 leading-relaxed`}>
                   {activeReport.description}
                 </p>
-                {activeReport.adminNotes && (
+                {(activeReport.publicStatusNote || activeReport.adminNotes) && (
                   <div className={`mt-2 pt-2 border-t border-slate-200 dark:border-slate-700 text-xs ${themeColors.textAccent} font-medium`}>
-                    <strong>Catatan Petugas:</strong> {activeReport.adminNotes}
+                    <strong>Catatan Status:</strong> {activeReport.publicStatusNote || activeReport.adminNotes}
                   </div>
                 )}
               </div>

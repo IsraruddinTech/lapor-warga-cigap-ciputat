@@ -97,6 +97,71 @@ export interface FakeReportVerification {
   rejectionReason?: string;
 }
 
+export interface PublicReportPhoto {
+  id: string;
+  url: string;
+  caption?: string;
+  uploadedAt: string;
+}
+
+export interface PublicReportTimelineStep {
+  id: string;
+  status: ReportStatus;
+  title: string;
+  description: string;
+  timestamp: string;
+  createdAtIso?: string;
+  actor: string;
+  photoUrl?: string;
+}
+
+/**
+ * Strictly allowlisted public report contract returned by GET /api/reports,
+ * GET /api/reports/:id, and SSE GET /api/events.
+ */
+export interface PublicReportItem {
+  id: string;
+  title: string;
+  description: string;
+  category: ReportCategory;
+  subtype?: string;
+  status: ReportStatus;
+  urgency?: UrgencyLevel;
+  kelurahan: KelurahanCiputat;
+  locationName: string;
+  coordinates: {
+    lat: number;
+    lng: number;
+  };
+  isAnonymous: boolean;
+  reporterDisplayName: string;
+  assignedDepartment?: string;
+  publicStatusNote?: string;
+  photoUrl: string;
+  photos: PublicReportPhoto[];
+  resolvedPhotoUrl?: string;
+  estimatedCompletion?: string;
+  estimatedCompletionDate?: string;
+  estimatedUpdatedAt?: string;
+  isDelayed?: boolean;
+  delayReason?: string;
+  timeline: PublicReportTimelineStep[];
+  feedback?: UserFeedback;
+  upvotes: number;
+  hasSupported?: boolean;
+  createdAt: string;
+  createdAtIso?: string;
+  updatedAt?: string;
+}
+
+/**
+ * Strictly allowlisted citizen tracking contract returned by GET /api/tracking/lookup
+ * after ticket + secret tracking token verification.
+ */
+export interface TrackingReportItem extends PublicReportItem {
+  publicRejectionSummary?: string;
+}
+
 export interface ReportItem {
   id: string; // e.g. "CPT-2026-081"
   title: string;
@@ -114,7 +179,8 @@ export interface ReportItem {
     lat: number;
     lng: number;
   };
-  reporterName: string;
+  reporterName?: string; // Staff/internal record name (not emitted in public allowlist)
+  reporterDisplayName?: string; // Public-safe display name ("Warga Anonim" when anonymous)
   reporterPhone?: string;
   reporterPhoneMasked?: string;
   hasReporterPhone?: boolean;
@@ -139,11 +205,13 @@ export interface ReportItem {
   isDelayed?: boolean;
   delayReason?: string;
   rejectionReason?: string;
+  publicRejectionSummary?: string; // Safe rejection summary for verified tracking lookup
   assignedDepartment?: string;
   assignedStaffId?: string;
   assignedStaffName?: string;
-  officerName?: string; // Publicly displayable officer/coordinator name if available
-  adminNotes?: string; // Public-facing status progress note
+  officerName?: string; // Staff operational coordinator name (not emitted in public allowlist)
+  publicStatusNote?: string; // Public-facing status progress note
+  adminNotes?: string; // Staff operational field alias (never emitted in public allowlist)
   internalNotes?: string; // Internal officer/audit notes (never exposed publicly)
   timeline: ReportTimelineStep[];
   feedback?: UserFeedback;
@@ -151,6 +219,8 @@ export interface ReportItem {
   hasSupported?: boolean;
   verification?: FakeReportVerification;
 }
+
+export type StaffReportItem = ReportItem;
 
 export type StaffRole =
   | 'SUPER_ADMIN'

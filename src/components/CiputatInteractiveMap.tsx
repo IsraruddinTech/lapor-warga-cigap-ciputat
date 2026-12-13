@@ -933,10 +933,10 @@ export const CiputatInteractiveMap: React.FC<CiputatMapProps> = ({
                   </div>
                 )}
 
-                {activeReport.adminNotes && (
+                {(activeReport.publicStatusNote || activeReport.adminNotes) && (
                   <div className="pt-2.5 border-t border-slate-200/70 dark:border-slate-700/70 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-                    <span className="font-bold text-slate-900 dark:text-white">Catatan Petugas: </span>
-                    {activeReport.adminNotes}
+                    <span className="font-bold text-slate-900 dark:text-white">Catatan Status: </span>
+                    {activeReport.publicStatusNote || activeReport.adminNotes}
                   </div>
                 )}
               </div>
@@ -991,12 +991,12 @@ export const CiputatInteractiveMap: React.FC<CiputatMapProps> = ({
                     </div>
                   )}
 
-                  {(doneStep?.description || activeReport.adminNotes) && (
+                  {(doneStep?.description || activeReport.publicStatusNote || activeReport.adminNotes) && (
                     <div className="pt-2 border-t border-emerald-200/70 dark:border-emerald-800/70 text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
                       <span className="font-bold text-emerald-900 dark:text-emerald-300">
                         Catatan Hasil Penyelesaian:{' '}
                       </span>
-                      {doneStep?.description || activeReport.adminNotes}
+                      {doneStep?.description || activeReport.publicStatusNote || activeReport.adminNotes}
                     </div>
                   )}
                 </div>
