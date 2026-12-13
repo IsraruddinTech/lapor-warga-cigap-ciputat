@@ -24,9 +24,239 @@ import {
   isHardenedCloudRuntime,
   type DeploymentEnvironment,
 } from './runtimeEnv.ts';
+import {
+  STATIC_ASSETS_MANIFEST,
+  type StaticAssetsManifest,
+} from './generated/staticAssetsManifest.ts';
 import { INITIAL_REPORTS } from '../src/data/mockReports.ts';
 
 export type PreflightItemStatus = 'READY' | 'NOT CONFIGURED' | 'INVALID' | 'NEEDS REVIEW';
+
+export type StaticAssetVerificationSource = 'build_manifest' | 'local_filesystem';
+
+export interface StaticAssetVerificationOptions {
+  rootDir: string;
+  isVercel?: boolean;
+  staticManifest?: StaticAssetsManifest;
+}
+
+export interface StaticAssetVerificationResult {
+  source: StaticAssetVerificationSource;
+  manifestGenerated: boolean;
+  expectedUniqueCount: number;
+  verifiedCount: number;
+  missingCount: number;
+  missingAssets: string[];
+  invalidPaths: string[];
+}
+
+export interface ReportStaticPhotoSource {
+  photoUrl?: string | null;
+  resolvedPhotoUrl?: string | null;
+  photos?: Array<{ url?: string | null }> | null;
+}
+
+const STATIC_IMAGE_PUBLIC_PREFIX = '/assets/images/';
+const SAFE_STATIC_IMAGE_BASENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/**
+ * Strictly validates a static image filename (basename only, zero path separators or traversal).
+ */
+export function isValidStaticImageBasename(fileName: string): boolean {
+  if (!fileName || typeof fileName !== 'string') return false;
+  if (/[\x00-\x1f\x7f]/.test(fileName)) return false;
+  if (
+    fileName.includes('/') ||
+    fileName.includes('\\') ||
+    fileName.includes('..') ||
+    fileName.includes('%') ||
+    fileName.includes('?') ||
+    fileName.includes('#')
+  ) {
+    return false;
+  }
+  if (path.posix.basename(fileName) !== fileName || path.win32.basename(fileName) !== fileName) {
+    return false;
+  }
+  return SAFE_STATIC_IMAGE_BASENAME_RE.test(fileName);
+}
+
+/**
+ * Extracts and validates the basename from a `/assets/images/<file>` URL.
+ * Returns `null` for any non-matching prefix, nested path, encoded sequence, or path traversal attempt.
+ */
+export function extractSafeStaticImageBasename(rawUrl: string): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  if (!rawUrl.startsWith(STATIC_IMAGE_PUBLIC_PREFIX)) return null;
+  const remainder = rawUrl.slice(STATIC_IMAGE_PUBLIC_PREFIX.length);
+  if (!isValidStaticImageBasename(remainder)) return null;
+  return remainder;
+}
+
+function isStaticImageCandidateUrl(rawUrl: unknown): rawUrl is string {
+  if (typeof rawUrl !== 'string') return false;
+  const value = rawUrl.trim();
+  if (!value) return false;
+  if (value.startsWith(STATIC_IMAGE_PUBLIC_PREFIX)) return true;
+  // Also capture malformed traversal attempts targeting assets/images/ so they are explicitly flagged,
+  // while skipping external HTTP(S), data URLs, and private /api/media/ proxy URLs.
+  if (
+    value.includes('assets/images/') &&
+    !value.startsWith('http://') &&
+    !value.startsWith('https://') &&
+    !value.startsWith('data:') &&
+    !value.startsWith('/api/media/')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Collects unique static image asset references across `photoUrl`, `resolvedPhotoUrl`, and `photos[].url`.
+ */
+export function collectStaticImageUrlsFromReports(
+  reports: readonly ReportStaticPhotoSource[]
+): string[] {
+  const uniqueUrls = new Set<string>();
+  for (const report of reports) {
+    if (isStaticImageCandidateUrl(report.photoUrl)) {
+      uniqueUrls.add(report.photoUrl);
+    }
+    if (isStaticImageCandidateUrl(report.resolvedPhotoUrl)) {
+      uniqueUrls.add(report.resolvedPhotoUrl);
+    }
+    for (const photo of report.photos || []) {
+      if (isStaticImageCandidateUrl(photo?.url)) {
+        uniqueUrls.add(photo.url);
+      }
+    }
+  }
+  return Array.from(uniqueUrls);
+}
+
+function buildValidManifestFileNameSet(manifest: StaticAssetsManifest | undefined): {
+  generated: boolean;
+  fileNames: Set<string>;
+} {
+  const fileNames = new Set<string>();
+  if (!manifest || manifest.generated !== true || !Array.isArray(manifest.entries)) {
+    return { generated: false, fileNames };
+  }
+  for (const entry of manifest.entries) {
+    if (!entry || typeof entry.fileName !== 'string' || typeof entry.publicPath !== 'string') {
+      continue;
+    }
+    if (!isValidStaticImageBasename(entry.fileName)) continue;
+    if (entry.publicPath !== `${STATIC_IMAGE_PUBLIC_PREFIX}${entry.fileName}`) continue;
+    if (typeof entry.sizeBytes !== 'number' || !Number.isFinite(entry.sizeBytes) || entry.sizeBytes <= 0) {
+      continue;
+    }
+    fileNames.add(entry.fileName);
+  }
+  return { generated: true, fileNames };
+}
+
+function existsAsSafeRegularFileInDir(baseDir: string, safeFileName: string): boolean {
+  const resolvedDir = path.resolve(baseDir);
+  const resolvedFile = path.resolve(resolvedDir, safeFileName);
+  if (!resolvedFile.startsWith(resolvedDir + path.sep)) {
+    return false;
+  }
+  try {
+    return fs.statSync(resolvedFile).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Unified static image verifier shared by both PostgreSQL and JSON preflight paths:
+ * - On Vercel Serverless (`isVercel === true`): verifies strictly against the build-time
+ *   `STATIC_ASSETS_MANIFEST` generated from `dist/assets/images` (NEVER touches `public/assets/images` on disk).
+ * - Locally / CLI (`isVercel === false`): checks real regular files under `public/assets/images`
+ *   and `dist/assets/images` with strict basename & path-traversal containment.
+ * - Counts each unique asset strictly once; empty/un-generated manifest never claims availability.
+ */
+export function verifyStaticImageAssets(
+  rawUrls: Iterable<string>,
+  options: StaticAssetVerificationOptions
+): StaticAssetVerificationResult {
+  const isVercel =
+    typeof options.isVercel === 'boolean'
+      ? options.isVercel
+      : getDeploymentEnvironmentDetails().isVercel;
+
+  // Deduplicate inputs (valid URLs by canonical safe basename, invalid URLs by exact string)
+  const uniqueTargets = new Map<string, { rawUrl: string; safeBasename: string | null }>();
+  for (const rawUrl of rawUrls) {
+    if (typeof rawUrl !== 'string' || rawUrl.length === 0) continue;
+    const safeBasename = extractSafeStaticImageBasename(rawUrl);
+    const dedupeKey = safeBasename ? `valid:${safeBasename}` : `invalid:${rawUrl}`;
+    if (!uniqueTargets.has(dedupeKey)) {
+      uniqueTargets.set(dedupeKey, { rawUrl, safeBasename });
+    }
+  }
+
+  const missingAssets: string[] = [];
+  const invalidPaths: string[] = [];
+
+  if (isVercel) {
+    const manifest = options.staticManifest ?? STATIC_ASSETS_MANIFEST;
+    const { generated, fileNames } = buildValidManifestFileNameSet(manifest);
+
+    for (const target of uniqueTargets.values()) {
+      if (!target.safeBasename) {
+        invalidPaths.push(target.rawUrl);
+        missingAssets.push(target.rawUrl);
+        continue;
+      }
+      if (!generated || !fileNames.has(target.safeBasename)) {
+        missingAssets.push(`${STATIC_IMAGE_PUBLIC_PREFIX}${target.safeBasename}`);
+      }
+    }
+
+    const expectedUniqueCount = uniqueTargets.size;
+    return {
+      source: 'build_manifest',
+      manifestGenerated: generated,
+      expectedUniqueCount,
+      verifiedCount: Math.max(0, expectedUniqueCount - missingAssets.length),
+      missingCount: missingAssets.length,
+      missingAssets,
+      invalidPaths,
+    };
+  }
+
+  const publicImagesDir = path.join(options.rootDir, 'public', 'assets', 'images');
+  const distImagesDir = path.join(options.rootDir, 'dist', 'assets', 'images');
+
+  for (const target of uniqueTargets.values()) {
+    if (!target.safeBasename) {
+      invalidPaths.push(target.rawUrl);
+      missingAssets.push(target.rawUrl);
+      continue;
+    }
+    const foundLocally =
+      existsAsSafeRegularFileInDir(publicImagesDir, target.safeBasename) ||
+      existsAsSafeRegularFileInDir(distImagesDir, target.safeBasename);
+
+    if (!foundLocally) {
+      missingAssets.push(`${STATIC_IMAGE_PUBLIC_PREFIX}${target.safeBasename}`);
+    }
+  }
+
+  const expectedUniqueCount = uniqueTargets.size;
+  return {
+    source: 'local_filesystem',
+    manifestGenerated: false,
+    expectedUniqueCount,
+    verifiedCount: Math.max(0, expectedUniqueCount - missingAssets.length),
+    missingCount: missingAssets.length,
+    missingAssets,
+    invalidPaths,
+  };
+}
 
 export interface PreflightCheckItem {
   id:
@@ -84,7 +314,16 @@ export interface ProductionPreflightReport {
   }>;
 }
 
-function inspectLegacyJsonIntegrity(dataDir: string, rootDir: string): {
+export interface LegacyIntegrityCheckOptions {
+  isVercel?: boolean;
+  staticManifest?: StaticAssetsManifest;
+}
+
+export function inspectLegacyJsonIntegrity(
+  dataDir: string,
+  rootDir: string,
+  options: LegacyIntegrityCheckOptions = {}
+): {
   status: PreflightItemStatus;
   summary: string;
   actionHint?: string;
@@ -92,7 +331,6 @@ function inspectLegacyJsonIntegrity(dataDir: string, rootDir: string): {
 } {
   const dbPath = path.join(dataDir, 'cigap-db.json');
   const uploadsDir = path.join(dataDir, 'uploads');
-  const staticImagesDir = path.join(rootDir, 'public', 'assets', 'images');
 
   if (!fs.existsSync(dbPath)) {
     return {
@@ -107,7 +345,12 @@ function inspectLegacyJsonIntegrity(dataDir: string, rootDir: string): {
     const rawBuf = fs.readFileSync(dbPath);
     const sha256Short = crypto.createHash('sha256').update(rawBuf).digest('hex').slice(0, 16);
     const parsed = JSON.parse(rawBuf.toString('utf-8')) as {
-      reports?: Array<{ id: string; photos?: Array<{ url?: string }> }>;
+      reports?: Array<{
+        id: string;
+        photoUrl?: string;
+        resolvedPhotoUrl?: string;
+        photos?: Array<{ url?: string }>;
+      }>;
       reporters?: Array<{ id_pelapor: string }>;
       auditLogs?: unknown[];
     };
@@ -126,15 +369,13 @@ function inspectLegacyJsonIntegrity(dataDir: string, rootDir: string): {
     const presentLegacyCount = expectedIds.filter((id) => idSet.has(id)).length;
     const hasPlp001 = reporters.some((r) => r.id_pelapor === 'PLP-2026-001');
 
-    let missingStaticAssets = 0;
-    for (const r of reports) {
-      for (const p of r.photos || []) {
-        if (p?.url?.startsWith('/assets/images/')) {
-          const filePath = path.join(staticImagesDir, path.basename(p.url));
-          if (!fs.existsSync(filePath)) missingStaticAssets += 1;
-        }
-      }
-    }
+    const uniqueStaticUrls = collectStaticImageUrlsFromReports(reports);
+    const staticCheck = verifyStaticImageAssets(uniqueStaticUrls, {
+      rootDir,
+      isVercel: options.isVercel,
+      staticManifest: options.staticManifest,
+    });
+    const missingStaticAssets = staticCheck.missingCount;
 
     const localUploadCount = fs.existsSync(uploadsDir)
       ? fs.readdirSync(uploadsDir, { withFileTypes: true }).filter((e) => e.isFile()).length
@@ -151,6 +392,10 @@ function inspectLegacyJsonIntegrity(dataDir: string, rootDir: string): {
           hasPlp001,
           localUploadCount,
           sha256Prefix: sha256Short,
+          missingStaticAssets: 0,
+          staticAssetSource: staticCheck.source,
+          expectedStaticAssets: staticCheck.expectedUniqueCount,
+          invalidStaticAssetPaths: staticCheck.invalidPaths.length,
         },
       };
     }
@@ -158,13 +403,19 @@ function inspectLegacyJsonIntegrity(dataDir: string, rootDir: string): {
     return {
       status: 'NEEDS REVIEW',
       summary: `Integritas data lama perlu diperiksa: ${presentLegacyCount}/7 laporan awal, PLP-2026-001=${hasPlp001 ? 'ada' : 'tidak ada'}, foto statis hilang=${missingStaticAssets}.`,
-      actionHint: 'Jalankan backup & verifikasi data/cigap-db.json sebelum migrasi.',
+      actionHint:
+        staticCheck.source === 'build_manifest' && !staticCheck.manifestGenerated && missingStaticAssets > 0
+          ? 'Build-time static asset manifest belum terbentuk. Jalankan "npm run build" agar dist/assets/images terverifikasi sebelum bundle API.'
+          : 'Jalankan backup & verifikasi data/cigap-db.json sebelum migrasi.',
       meta: {
         reportsCount: reports.length,
         reportersCount: reporters.length,
         legacySevenComplete: presentLegacyCount === 7,
         hasPlp001,
         missingStaticAssets,
+        staticAssetSource: staticCheck.source,
+        expectedStaticAssets: staticCheck.expectedUniqueCount,
+        invalidStaticAssetPaths: staticCheck.invalidPaths.length,
       },
     };
   } catch {
@@ -177,33 +428,10 @@ function inspectLegacyJsonIntegrity(dataDir: string, rootDir: string): {
   }
 }
 
-function countMissingStaticSeedAssets(rootDir: string): number {
-  const staticImagesDir = path.join(rootDir, 'public', 'assets', 'images');
-  const expectedStaticUrls = new Set<string>();
-  for (const r of INITIAL_REPORTS) {
-    if (r.photoUrl?.startsWith('/assets/images/')) {
-      expectedStaticUrls.add(r.photoUrl);
-    }
-    if (r.resolvedPhotoUrl?.startsWith('/assets/images/')) {
-      expectedStaticUrls.add(r.resolvedPhotoUrl);
-    }
-    for (const p of r.photos || []) {
-      if (p?.url?.startsWith('/assets/images/')) {
-        expectedStaticUrls.add(p.url);
-      }
-    }
-  }
-  let missing = 0;
-  for (const url of expectedStaticUrls) {
-    const filePath = path.join(staticImagesDir, path.basename(url));
-    if (!fs.existsSync(filePath)) missing += 1;
-  }
-  return missing;
-}
-
 export function inspectLegacyPostgresIntegrity(
   pgHealth: PostgresHealthReport,
-  rootDir: string
+  rootDir: string,
+  options: LegacyIntegrityCheckOptions = {}
 ): {
   status: PreflightItemStatus;
   summary: string;
@@ -245,7 +473,13 @@ export function inspectLegacyPostgresIntegrity(
 
   const hasCpt001To007 = Boolean(pgHealth.legacyBaselinePresent?.hasCpt001To007);
   const hasPlp001 = Boolean(pgHealth.legacyBaselinePresent?.hasPlp001);
-  const missingStaticAssets = countMissingStaticSeedAssets(rootDir);
+  const expectedSeedStaticUrls = collectStaticImageUrlsFromReports(INITIAL_REPORTS);
+  const staticCheck = verifyStaticImageAssets(expectedSeedStaticUrls, {
+    rootDir,
+    isVercel: options.isVercel,
+    staticManifest: options.staticManifest,
+  });
+  const missingStaticAssets = staticCheck.missingCount;
   const reportsCount = pgHealth.counts?.reports ?? 0;
   const reportersCount = pgHealth.counts?.reporters ?? 0;
 
@@ -260,6 +494,9 @@ export function inspectLegacyPostgresIntegrity(
         legacySevenComplete: true,
         hasPlp001: true,
         missingStaticAssets: 0,
+        staticAssetSource: staticCheck.source,
+        expectedStaticAssets: staticCheck.expectedUniqueCount,
+        invalidStaticAssetPaths: staticCheck.invalidPaths.length,
       },
     };
   }
@@ -268,7 +505,11 @@ export function inspectLegacyPostgresIntegrity(
     status: 'NEEDS REVIEW',
     summary: `Baseline data historis PostgreSQL belum lengkap: CPT-2026-001..007=${hasCpt001To007 ? 'lengkap (7/7)' : 'TIDAK LENGKAP'}, PLP-2026-001=${hasPlp001 ? 'ada' : 'tidak ada'}, foto statis hilang=${missingStaticAssets}.`,
     actionHint:
-      'Jalankan skrip migrasi idempoten (scripts/migrate-json-to-postgres.ts) agar 7 laporan awal CPT-2026-001..007 dan PLP-2026-001 terimpor utuh ke PostgreSQL.',
+      hasCpt001To007 && hasPlp001 && missingStaticAssets > 0
+        ? staticCheck.source === 'build_manifest' && !staticCheck.manifestGenerated
+          ? 'Build-time static asset manifest belum terbentuk. Jalankan "npm run build" agar dist/assets/images terverifikasi sebelum bundle API.'
+          : 'Pastikan seluruh 8 gambar statis laporan awal tersedia di dist/assets/images saat build.'
+        : 'Jalankan skrip migrasi idempoten (scripts/migrate-json-to-postgres.ts) agar 7 laporan awal CPT-2026-001..007 dan PLP-2026-001 terimpor utuh ke PostgreSQL.',
     meta: {
       source: 'postgresql',
       reportsCount,
@@ -276,6 +517,9 @@ export function inspectLegacyPostgresIntegrity(
       legacySevenComplete: hasCpt001To007,
       hasPlp001,
       missingStaticAssets,
+      staticAssetSource: staticCheck.source,
+      expectedStaticAssets: staticCheck.expectedUniqueCount,
+      invalidStaticAssetPaths: staticCheck.invalidPaths.length,
     },
   };
 }
@@ -289,6 +533,7 @@ export async function runProductionPreflightCheck(options: {
   dataDir?: string;
   rootDir?: string;
   fetchImpl?: typeof fetch;
+  staticManifest?: StaticAssetsManifest;
 } = {}): Promise<ProductionPreflightReport> {
   const checkedAt = new Date().toISOString();
   // Explicitly separate deployment environment label from runtime security hardening
@@ -319,8 +564,14 @@ export async function runProductionPreflightCheck(options: {
   const otpRuntime = getWhatsAppOtpRuntimeStatus();
   const storageDriver = getConfiguredStorageDriver();
   const legacyCheck = isPostgresDriverEnabled()
-    ? inspectLegacyPostgresIntegrity(pgHealth, rootDir)
-    : inspectLegacyJsonIntegrity(dataDir, rootDir);
+    ? inspectLegacyPostgresIntegrity(pgHealth, rootDir, {
+        isVercel,
+        staticManifest: options.staticManifest,
+      })
+    : inspectLegacyJsonIntegrity(dataDir, rootDir, {
+        isVercel,
+        staticManifest: options.staticManifest,
+      });
   const pgActive = isPostgresDriverEnabled() && pgHealth.connected && pgHealth.schemaValid;
 
   const items: PreflightCheckItem[] = [];

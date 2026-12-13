@@ -4051,10 +4051,225 @@ async function checkPostgresHealthAndSchema() {
 import crypto3 from "crypto";
 import fs2 from "fs";
 import path2 from "path";
-function inspectLegacyJsonIntegrity(dataDir, rootDir) {
+
+// server/generated/staticAssetsManifest.ts
+var STATIC_ASSETS_MANIFEST = {
+  version: 1,
+  generated: true,
+  generatedAt: "2026-12-13T03:36:13.550Z",
+  sourceDir: "dist/assets/images",
+  entries: [
+    {
+      "fileName": "cigap_logo.jpg",
+      "publicPath": "/assets/images/cigap_logo.jpg",
+      "sizeBytes": 285489,
+      "sha256": "11943351ebfe2b26acd40d9f83eab6213ab5aedf8383ea70bf8abba7c70bb32c"
+    },
+    {
+      "fileName": "drainage.jpg",
+      "publicPath": "/assets/images/drainage.jpg",
+      "sizeBytes": 1088263,
+      "sha256": "ac9ecdce5090942e9d22bac26c9ed1c9d0a8d72531c12d4c49ac9f0e5236a1b9"
+    },
+    {
+      "fileName": "drainage_canal_evidence_1789879710573.jpg",
+      "publicPath": "/assets/images/drainage_canal_evidence_1789879710573.jpg",
+      "sizeBytes": 1088263,
+      "sha256": "ac9ecdce5090942e9d22bac26c9ed1c9d0a8d72531c12d4c49ac9f0e5236a1b9"
+    },
+    {
+      "fileName": "min_ci.jpg",
+      "publicPath": "/assets/images/min_ci.jpg",
+      "sizeBytes": 398474,
+      "sha256": "9748b8a0c27b44cfd6bf96af8768959922b0cfa4ebbfad075647c826006aca30"
+    },
+    {
+      "fileName": "min_ci_mascot_1789476967593.jpg",
+      "publicPath": "/assets/images/min_ci_mascot_1789476967593.jpg",
+      "sizeBytes": 653320,
+      "sha256": "8d4145ed055147baa3de18884f3edd58d45d99125d330c95c5e9e21ecb41047b"
+    },
+    {
+      "fileName": "pothole.jpg",
+      "publicPath": "/assets/images/pothole.jpg",
+      "sizeBytes": 1103979,
+      "sha256": "dfd89ab4b0d15608fca52de0ed3eabc50066b61911067d3a8cb625ef14672a88"
+    },
+    {
+      "fileName": "road_pothole_evidence_1789879667430.jpg",
+      "publicPath": "/assets/images/road_pothole_evidence_1789879667430.jpg",
+      "sizeBytes": 1103979,
+      "sha256": "dfd89ab4b0d15608fca52de0ed3eabc50066b61911067d3a8cb625ef14672a88"
+    },
+    {
+      "fileName": "streetlight.jpg",
+      "publicPath": "/assets/images/streetlight.jpg",
+      "sizeBytes": 923466,
+      "sha256": "011345ab79555ab083d19dc1197c468a7759db9b060fda719c914bc162bd3d68"
+    },
+    {
+      "fileName": "streetlight_pju_evidence_1789879679606.jpg",
+      "publicPath": "/assets/images/streetlight_pju_evidence_1789879679606.jpg",
+      "sizeBytes": 923466,
+      "sha256": "011345ab79555ab083d19dc1197c468a7759db9b060fda719c914bc162bd3d68"
+    },
+    {
+      "fileName": "waste.jpg",
+      "publicPath": "/assets/images/waste.jpg",
+      "sizeBytes": 1042518,
+      "sha256": "50961eceb9c1ab6833c9a5e9646b2bda6ac0334d13b9b76c787db5fbd9463a74"
+    },
+    {
+      "fileName": "waste_cleanup_evidence_1789879692850.jpg",
+      "publicPath": "/assets/images/waste_cleanup_evidence_1789879692850.jpg",
+      "sizeBytes": 1042518,
+      "sha256": "50961eceb9c1ab6833c9a5e9646b2bda6ac0334d13b9b76c787db5fbd9463a74"
+    }
+  ]
+};
+
+// server/preflightChecker.ts
+var STATIC_IMAGE_PUBLIC_PREFIX = "/assets/images/";
+var SAFE_STATIC_IMAGE_BASENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+function isValidStaticImageBasename(fileName) {
+  if (!fileName || typeof fileName !== "string") return false;
+  if (/[\x00-\x1f\x7f]/.test(fileName)) return false;
+  if (fileName.includes("/") || fileName.includes("\\") || fileName.includes("..") || fileName.includes("%") || fileName.includes("?") || fileName.includes("#")) {
+    return false;
+  }
+  if (path2.posix.basename(fileName) !== fileName || path2.win32.basename(fileName) !== fileName) {
+    return false;
+  }
+  return SAFE_STATIC_IMAGE_BASENAME_RE.test(fileName);
+}
+function extractSafeStaticImageBasename(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  if (!rawUrl.startsWith(STATIC_IMAGE_PUBLIC_PREFIX)) return null;
+  const remainder = rawUrl.slice(STATIC_IMAGE_PUBLIC_PREFIX.length);
+  if (!isValidStaticImageBasename(remainder)) return null;
+  return remainder;
+}
+function isStaticImageCandidateUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return false;
+  const value = rawUrl.trim();
+  if (!value) return false;
+  if (value.startsWith(STATIC_IMAGE_PUBLIC_PREFIX)) return true;
+  if (value.includes("assets/images/") && !value.startsWith("http://") && !value.startsWith("https://") && !value.startsWith("data:") && !value.startsWith("/api/media/")) {
+    return true;
+  }
+  return false;
+}
+function collectStaticImageUrlsFromReports(reports) {
+  const uniqueUrls = /* @__PURE__ */ new Set();
+  for (const report of reports) {
+    if (isStaticImageCandidateUrl(report.photoUrl)) {
+      uniqueUrls.add(report.photoUrl);
+    }
+    if (isStaticImageCandidateUrl(report.resolvedPhotoUrl)) {
+      uniqueUrls.add(report.resolvedPhotoUrl);
+    }
+    for (const photo of report.photos || []) {
+      if (isStaticImageCandidateUrl(photo?.url)) {
+        uniqueUrls.add(photo.url);
+      }
+    }
+  }
+  return Array.from(uniqueUrls);
+}
+function buildValidManifestFileNameSet(manifest) {
+  const fileNames = /* @__PURE__ */ new Set();
+  if (!manifest || manifest.generated !== true || !Array.isArray(manifest.entries)) {
+    return { generated: false, fileNames };
+  }
+  for (const entry of manifest.entries) {
+    if (!entry || typeof entry.fileName !== "string" || typeof entry.publicPath !== "string") {
+      continue;
+    }
+    if (!isValidStaticImageBasename(entry.fileName)) continue;
+    if (entry.publicPath !== `${STATIC_IMAGE_PUBLIC_PREFIX}${entry.fileName}`) continue;
+    if (typeof entry.sizeBytes !== "number" || !Number.isFinite(entry.sizeBytes) || entry.sizeBytes <= 0) {
+      continue;
+    }
+    fileNames.add(entry.fileName);
+  }
+  return { generated: true, fileNames };
+}
+function existsAsSafeRegularFileInDir(baseDir, safeFileName) {
+  const resolvedDir = path2.resolve(baseDir);
+  const resolvedFile = path2.resolve(resolvedDir, safeFileName);
+  if (!resolvedFile.startsWith(resolvedDir + path2.sep)) {
+    return false;
+  }
+  try {
+    return fs2.statSync(resolvedFile).isFile();
+  } catch {
+    return false;
+  }
+}
+function verifyStaticImageAssets(rawUrls, options) {
+  const isVercel = typeof options.isVercel === "boolean" ? options.isVercel : getDeploymentEnvironmentDetails().isVercel;
+  const uniqueTargets = /* @__PURE__ */ new Map();
+  for (const rawUrl of rawUrls) {
+    if (typeof rawUrl !== "string" || rawUrl.length === 0) continue;
+    const safeBasename = extractSafeStaticImageBasename(rawUrl);
+    const dedupeKey = safeBasename ? `valid:${safeBasename}` : `invalid:${rawUrl}`;
+    if (!uniqueTargets.has(dedupeKey)) {
+      uniqueTargets.set(dedupeKey, { rawUrl, safeBasename });
+    }
+  }
+  const missingAssets = [];
+  const invalidPaths = [];
+  if (isVercel) {
+    const manifest = options.staticManifest ?? STATIC_ASSETS_MANIFEST;
+    const { generated, fileNames } = buildValidManifestFileNameSet(manifest);
+    for (const target of uniqueTargets.values()) {
+      if (!target.safeBasename) {
+        invalidPaths.push(target.rawUrl);
+        missingAssets.push(target.rawUrl);
+        continue;
+      }
+      if (!generated || !fileNames.has(target.safeBasename)) {
+        missingAssets.push(`${STATIC_IMAGE_PUBLIC_PREFIX}${target.safeBasename}`);
+      }
+    }
+    const expectedUniqueCount2 = uniqueTargets.size;
+    return {
+      source: "build_manifest",
+      manifestGenerated: generated,
+      expectedUniqueCount: expectedUniqueCount2,
+      verifiedCount: Math.max(0, expectedUniqueCount2 - missingAssets.length),
+      missingCount: missingAssets.length,
+      missingAssets,
+      invalidPaths
+    };
+  }
+  const publicImagesDir = path2.join(options.rootDir, "public", "assets", "images");
+  const distImagesDir = path2.join(options.rootDir, "dist", "assets", "images");
+  for (const target of uniqueTargets.values()) {
+    if (!target.safeBasename) {
+      invalidPaths.push(target.rawUrl);
+      missingAssets.push(target.rawUrl);
+      continue;
+    }
+    const foundLocally = existsAsSafeRegularFileInDir(publicImagesDir, target.safeBasename) || existsAsSafeRegularFileInDir(distImagesDir, target.safeBasename);
+    if (!foundLocally) {
+      missingAssets.push(`${STATIC_IMAGE_PUBLIC_PREFIX}${target.safeBasename}`);
+    }
+  }
+  const expectedUniqueCount = uniqueTargets.size;
+  return {
+    source: "local_filesystem",
+    manifestGenerated: false,
+    expectedUniqueCount,
+    verifiedCount: Math.max(0, expectedUniqueCount - missingAssets.length),
+    missingCount: missingAssets.length,
+    missingAssets,
+    invalidPaths
+  };
+}
+function inspectLegacyJsonIntegrity(dataDir, rootDir, options = {}) {
   const dbPath = path2.join(dataDir, "cigap-db.json");
   const uploadsDir = path2.join(dataDir, "uploads");
-  const staticImagesDir = path2.join(rootDir, "public", "assets", "images");
   if (!fs2.existsSync(dbPath)) {
     return {
       status: "NEEDS REVIEW",
@@ -4081,15 +4296,13 @@ function inspectLegacyJsonIntegrity(dataDir, rootDir) {
     const idSet = new Set(reports.map((r) => r.id));
     const presentLegacyCount = expectedIds.filter((id) => idSet.has(id)).length;
     const hasPlp001 = reporters.some((r) => r.id_pelapor === "PLP-2026-001");
-    let missingStaticAssets = 0;
-    for (const r of reports) {
-      for (const p of r.photos || []) {
-        if (p?.url?.startsWith("/assets/images/")) {
-          const filePath = path2.join(staticImagesDir, path2.basename(p.url));
-          if (!fs2.existsSync(filePath)) missingStaticAssets += 1;
-        }
-      }
-    }
+    const uniqueStaticUrls = collectStaticImageUrlsFromReports(reports);
+    const staticCheck = verifyStaticImageAssets(uniqueStaticUrls, {
+      rootDir,
+      isVercel: options.isVercel,
+      staticManifest: options.staticManifest
+    });
+    const missingStaticAssets = staticCheck.missingCount;
     const localUploadCount = fs2.existsSync(uploadsDir) ? fs2.readdirSync(uploadsDir, { withFileTypes: true }).filter((e) => e.isFile()).length : 0;
     if (presentLegacyCount === 7 && hasPlp001 && missingStaticAssets === 0) {
       return {
@@ -4101,20 +4314,27 @@ function inspectLegacyJsonIntegrity(dataDir, rootDir) {
           legacySevenComplete: true,
           hasPlp001,
           localUploadCount,
-          sha256Prefix: sha256Short
+          sha256Prefix: sha256Short,
+          missingStaticAssets: 0,
+          staticAssetSource: staticCheck.source,
+          expectedStaticAssets: staticCheck.expectedUniqueCount,
+          invalidStaticAssetPaths: staticCheck.invalidPaths.length
         }
       };
     }
     return {
       status: "NEEDS REVIEW",
       summary: `Integritas data lama perlu diperiksa: ${presentLegacyCount}/7 laporan awal, PLP-2026-001=${hasPlp001 ? "ada" : "tidak ada"}, foto statis hilang=${missingStaticAssets}.`,
-      actionHint: "Jalankan backup & verifikasi data/cigap-db.json sebelum migrasi.",
+      actionHint: staticCheck.source === "build_manifest" && !staticCheck.manifestGenerated && missingStaticAssets > 0 ? 'Build-time static asset manifest belum terbentuk. Jalankan "npm run build" agar dist/assets/images terverifikasi sebelum bundle API.' : "Jalankan backup & verifikasi data/cigap-db.json sebelum migrasi.",
       meta: {
         reportsCount: reports.length,
         reportersCount: reporters.length,
         legacySevenComplete: presentLegacyCount === 7,
         hasPlp001,
-        missingStaticAssets
+        missingStaticAssets,
+        staticAssetSource: staticCheck.source,
+        expectedStaticAssets: staticCheck.expectedUniqueCount,
+        invalidStaticAssetPaths: staticCheck.invalidPaths.length
       }
     };
   } catch {
@@ -4126,30 +4346,7 @@ function inspectLegacyJsonIntegrity(dataDir, rootDir) {
     };
   }
 }
-function countMissingStaticSeedAssets(rootDir) {
-  const staticImagesDir = path2.join(rootDir, "public", "assets", "images");
-  const expectedStaticUrls = /* @__PURE__ */ new Set();
-  for (const r of INITIAL_REPORTS) {
-    if (r.photoUrl?.startsWith("/assets/images/")) {
-      expectedStaticUrls.add(r.photoUrl);
-    }
-    if (r.resolvedPhotoUrl?.startsWith("/assets/images/")) {
-      expectedStaticUrls.add(r.resolvedPhotoUrl);
-    }
-    for (const p of r.photos || []) {
-      if (p?.url?.startsWith("/assets/images/")) {
-        expectedStaticUrls.add(p.url);
-      }
-    }
-  }
-  let missing = 0;
-  for (const url of expectedStaticUrls) {
-    const filePath = path2.join(staticImagesDir, path2.basename(url));
-    if (!fs2.existsSync(filePath)) missing += 1;
-  }
-  return missing;
-}
-function inspectLegacyPostgresIntegrity(pgHealth, rootDir) {
+function inspectLegacyPostgresIntegrity(pgHealth, rootDir, options = {}) {
   if (!pgHealth.connected) {
     return {
       status: "INVALID",
@@ -4183,7 +4380,13 @@ function inspectLegacyPostgresIntegrity(pgHealth, rootDir) {
   }
   const hasCpt001To007 = Boolean(pgHealth.legacyBaselinePresent?.hasCpt001To007);
   const hasPlp001 = Boolean(pgHealth.legacyBaselinePresent?.hasPlp001);
-  const missingStaticAssets = countMissingStaticSeedAssets(rootDir);
+  const expectedSeedStaticUrls = collectStaticImageUrlsFromReports(INITIAL_REPORTS);
+  const staticCheck = verifyStaticImageAssets(expectedSeedStaticUrls, {
+    rootDir,
+    isVercel: options.isVercel,
+    staticManifest: options.staticManifest
+  });
+  const missingStaticAssets = staticCheck.missingCount;
   const reportsCount = pgHealth.counts?.reports ?? 0;
   const reportersCount = pgHealth.counts?.reporters ?? 0;
   if (hasCpt001To007 && hasPlp001 && missingStaticAssets === 0) {
@@ -4196,21 +4399,27 @@ function inspectLegacyPostgresIntegrity(pgHealth, rootDir) {
         reportersCount,
         legacySevenComplete: true,
         hasPlp001: true,
-        missingStaticAssets: 0
+        missingStaticAssets: 0,
+        staticAssetSource: staticCheck.source,
+        expectedStaticAssets: staticCheck.expectedUniqueCount,
+        invalidStaticAssetPaths: staticCheck.invalidPaths.length
       }
     };
   }
   return {
     status: "NEEDS REVIEW",
     summary: `Baseline data historis PostgreSQL belum lengkap: CPT-2026-001..007=${hasCpt001To007 ? "lengkap (7/7)" : "TIDAK LENGKAP"}, PLP-2026-001=${hasPlp001 ? "ada" : "tidak ada"}, foto statis hilang=${missingStaticAssets}.`,
-    actionHint: "Jalankan skrip migrasi idempoten (scripts/migrate-json-to-postgres.ts) agar 7 laporan awal CPT-2026-001..007 dan PLP-2026-001 terimpor utuh ke PostgreSQL.",
+    actionHint: hasCpt001To007 && hasPlp001 && missingStaticAssets > 0 ? staticCheck.source === "build_manifest" && !staticCheck.manifestGenerated ? 'Build-time static asset manifest belum terbentuk. Jalankan "npm run build" agar dist/assets/images terverifikasi sebelum bundle API.' : "Pastikan seluruh 8 gambar statis laporan awal tersedia di dist/assets/images saat build." : "Jalankan skrip migrasi idempoten (scripts/migrate-json-to-postgres.ts) agar 7 laporan awal CPT-2026-001..007 dan PLP-2026-001 terimpor utuh ke PostgreSQL.",
     meta: {
       source: "postgresql",
       reportsCount,
       reportersCount,
       legacySevenComplete: hasCpt001To007,
       hasPlp001,
-      missingStaticAssets
+      missingStaticAssets,
+      staticAssetSource: staticCheck.source,
+      expectedStaticAssets: staticCheck.expectedUniqueCount,
+      invalidStaticAssetPaths: staticCheck.invalidPaths.length
     }
   };
 }
@@ -4232,7 +4441,13 @@ async function runProductionPreflightCheck(options = {}) {
   const mediaStatus = getMediaStorageStatus();
   const otpRuntime = getWhatsAppOtpRuntimeStatus();
   const storageDriver = getConfiguredStorageDriver();
-  const legacyCheck = isPostgresDriverEnabled() ? inspectLegacyPostgresIntegrity(pgHealth, rootDir) : inspectLegacyJsonIntegrity(dataDir, rootDir);
+  const legacyCheck = isPostgresDriverEnabled() ? inspectLegacyPostgresIntegrity(pgHealth, rootDir, {
+    isVercel,
+    staticManifest: options.staticManifest
+  }) : inspectLegacyJsonIntegrity(dataDir, rootDir, {
+    isVercel,
+    staticManifest: options.staticManifest
+  });
   const pgActive = isPostgresDriverEnabled() && pgHealth.connected && pgHealth.schemaValid;
   const items = [];
   {
