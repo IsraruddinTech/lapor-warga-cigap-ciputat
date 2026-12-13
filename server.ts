@@ -46,7 +46,8 @@ import {
   checkAndConsumePgRateLimit,
   deleteStaffSessionInPg,
   getActivePgTxClient,
-  getMediaObjectFromPg,
+  getLegacyUploadAccessContextFromPg,
+  getMediaAccessContextFromPg,
   getStaffSessionFromPg,
   isPostgresDriverEnabled,
   loadSnapshotFromPostgres,
@@ -77,6 +78,7 @@ import { isHardenedCloudRuntime } from './server/runtimeEnv.ts';
 import {
   buildSafePublicRejectionSummary,
   classifyMediaVisibility,
+  isMediaIdReferencedOnReport,
   isReportQuarantinedOrRejected,
   serializePublicReport,
   serializeStaffReport,
@@ -282,7 +284,52 @@ const TRACKING_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000; // 5 menit
 const UPLOAD_RATE_LIMIT_MAX = 15;
 const UPLOAD_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000; // 10 menit
 const IDEMPOTENCY_TTL_MS = 10 * 60 * 1000; // 10 menit
+const MEDIA_PREVIEW_TOKEN_TTL_MS = 30 * 60 * 1000; // 30 menit (maksimal untuk pratinjau pra-submit)
 const MAX_AUDIT_LOGS = 2000;
+
+function isUsingEphemeralVercelTmpStorage(): boolean {
+  return Boolean(process.env.VERCEL) && !isPostgresDriverEnabled() && !process.env.CIGAP_DATA_DIR?.trim();
+}
+
+function applyNoStoreMediaHeaders(res: Response): void {
+  res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate, max-age=0');
+  res.setHeader('CDN-Cache-Control', 'no-store');
+  res.setHeader('Vercel-CDN-Cache-Control', 'no-store');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Vary', 'Cookie');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.removeHeader('ETag');
+}
+
+function sendNoStoreMediaJson(res: Response, statusCode: number, payload: Record<string, unknown>): void {
+  const body = JSON.stringify(payload);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Length', String(Buffer.byteLength(body, 'utf8')));
+  applyNoStoreMediaHeaders(res);
+  res.status(statusCode).end(body);
+}
+
+function isPreviewTokenWithinTtl(createdAt: string | undefined, nowMs: number = Date.now()): boolean {
+  if (!createdAt || typeof createdAt !== 'string') return false;
+  const createdMs = Date.parse(createdAt);
+  if (!Number.isFinite(createdMs)) return false;
+  const ageMs = nowMs - createdMs;
+  return ageMs >= -60_000 && ageMs <= MEDIA_PREVIEW_TOKEN_TTL_MS;
+}
+
+function isLegacyUrlReferencedOnReport(report: StoredReportItem, legacyUrl: string): boolean {
+  const stripQuery = (u: string | undefined | null): string =>
+    typeof u === 'string' ? u.trim().split('?')[0].split('#')[0] : '';
+  if (stripQuery(report.photoUrl) === legacyUrl) return true;
+  if (stripQuery(report.resolvedPhotoUrl) === legacyUrl) return true;
+  if (Array.isArray(report.photos) && report.photos.some((p) => stripQuery(p?.url) === legacyUrl)) {
+    return true;
+  }
+  if (Array.isArray(report.timeline) && report.timeline.some((t) => stripQuery(t?.photoUrl) === legacyUrl)) {
+    return true;
+  }
+  return false;
+}
 
 const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   serviceAreaName: 'Kecamatan Ciputat, Kota Tangerang Selatan',
@@ -1842,6 +1889,7 @@ export function createCigapServerApp(): express.Express {
   // Authorized legacy /uploads handler: prevents unauthenticated bypass of private media files
   // stored in local uploads directory (e.g., med-* private objects or quarantined/unlinked files).
   app.get('/uploads/:fileName', async (req: Request, res: Response) => {
+    applyNoStoreMediaHeaders(res);
     const rawFileName = typeof req.params.fileName === 'string' ? req.params.fileName.trim() : '';
     if (
       !rawFileName ||
@@ -1850,56 +1898,77 @@ export function createCigapServerApp(): express.Express {
       rawFileName.includes('/') ||
       rawFileName.includes('\\')
     ) {
-      res.status(400).json({ error: 'Nama berkas unggahan tidak valid.' });
+      sendNoStoreMediaJson(res, 400, { error: 'Nama berkas unggahan tidak valid.' });
       return;
     }
 
     const uploadsBaseDir = path.resolve(getUploadsDir());
     const resolvedFilePath = path.resolve(uploadsBaseDir, rawFileName);
     if (!resolvedFilePath.startsWith(uploadsBaseDir + path.sep)) {
-      res.status(400).json({ error: 'Path berkas tidak valid.' });
+      sendNoStoreMediaJson(res, 400, { error: 'Path berkas tidak valid.' });
       return;
     }
 
     try {
-      const snapshot = await loadDatabaseUnified();
       const legacyUrl = `/uploads/${rawFileName}`;
+      let matchingMediaObjects: PgMediaObjectRecord[] = [];
+      let referencedReports: StoredReportItem[] = [];
+
+      if (isPostgresDriverEnabled()) {
+        try {
+          const ctx = await getLegacyUploadAccessContextFromPg(legacyUrl, rawFileName);
+          matchingMediaObjects = ctx.matchingMediaObjects;
+          referencedReports = ctx.referencedReports;
+        } catch (pgErr) {
+          console.error('Legacy upload PG authorization query failed (fail-closed):', pgErr);
+          sendNoStoreMediaJson(res, 503, {
+            error: 'Gagal memverifikasi otorisasi berkas pada basis data.',
+          });
+          return;
+        }
+      } else {
+        const snapshot = await loadDatabaseUnified();
+        matchingMediaObjects = (snapshot.mediaObjects || []).filter(
+          (m) =>
+            m.blobPathname === rawFileName ||
+            path.basename(m.blobPathname || '') === rawFileName ||
+            rawFileName.startsWith(`${m.id}.`)
+        );
+        const mediaReportIds = new Set(
+          matchingMediaObjects
+            .map((m) => m.reportId)
+            .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        );
+        referencedReports = snapshot.reports.filter(
+          (r) => mediaReportIds.has(r.id) || isLegacyUrlReferencedOnReport(r, legacyUrl)
+        );
+      }
 
       // Private mediaObjects stored on local disk (e.g., med-*) MUST NEVER bypass /api/media/:id auth
-      const matchingMediaObj = (snapshot.mediaObjects || []).find(
-        (m) =>
-          m.blobPathname === rawFileName ||
-          path.basename(m.blobPathname || '') === rawFileName ||
-          rawFileName.startsWith(`${m.id}.`)
-      );
-      if (matchingMediaObj) {
+      if (matchingMediaObjects.length > 0 || rawFileName.startsWith('med-')) {
         const staffSession = await getValidAdminSession(req);
-        const linkedReport = matchingMediaObj.reportId
-          ? snapshot.reports.find((r) => r.id === matchingMediaObj.reportId)
-          : null;
         const staffAllowed = Boolean(
           staffSession &&
             (!hasStaffPermission(staffSession.role, 'onlyAssignedReports') ||
-              (matchingMediaObj.uploadedBy && matchingMediaObj.uploadedBy === staffSession.staffId) ||
-              (linkedReport && isReportAssignedToStaff(linkedReport, staffSession)))
+              matchingMediaObjects.some((m) => m.uploadedBy && m.uploadedBy === staffSession.staffId) ||
+              referencedReports.some((r) => isReportAssignedToStaff(r, staffSession)))
         );
         if (!staffAllowed) {
-          res.status(403).json({
+          sendNoStoreMediaJson(res, 403, {
             error: 'Akses langsung ke berkas media privat ditolak. Gunakan endpoint terotorisasi.',
           });
           return;
         }
       } else {
-        // Legacy /uploads/<file> (non-mediaObject): allowed publicly ONLY if referenced on an active non-quarantined report
-        const referencedReport = snapshot.reports.find(
-          (r) =>
-            r.photoUrl === legacyUrl ||
-            r.resolvedPhotoUrl === legacyUrl ||
-            (r.photos || []).some((p) => p?.url === legacyUrl) ||
-            (r.timeline || []).some((t) => t?.photoUrl === legacyUrl)
+        // Legacy /uploads/<file> (non-mediaObject): allowed publicly ONLY if ALL referencing reports
+        // are active (non-rejected/non-quarantined) and NOT relying on ephemeral Vercel /tmp JSON.
+        const hasAnyRejectedOrQuarantined = referencedReports.some((r) =>
+          isReportQuarantinedOrRejected(r)
         );
         const isPublicLegacyPhoto = Boolean(
-          referencedReport && !isReportQuarantinedOrRejected(referencedReport)
+          !isUsingEphemeralVercelTmpStorage() &&
+            referencedReports.length > 0 &&
+            !hasAnyRejectedOrQuarantined
         );
 
         if (!isPublicLegacyPhoto) {
@@ -1907,10 +1976,10 @@ export function createCigapServerApp(): express.Express {
           const staffAllowed = Boolean(
             staffSession &&
               (!hasStaffPermission(staffSession.role, 'onlyAssignedReports') ||
-                (referencedReport && isReportAssignedToStaff(referencedReport, staffSession)))
+                referencedReports.some((r) => isReportAssignedToStaff(r, staffSession)))
           );
           if (!staffAllowed) {
-            res.status(403).json({
+            sendNoStoreMediaJson(res, 403, {
               error: 'Akses berkas ditolak. Berkas bersifat privat atau tidak terhubung ke laporan publik.',
             });
             return;
@@ -1919,7 +1988,7 @@ export function createCigapServerApp(): express.Express {
       }
 
       if (!fs.existsSync(resolvedFilePath) || !fs.statSync(resolvedFilePath).isFile()) {
-        res.status(404).json({ error: 'Berkas unggahan tidak ditemukan.' });
+        sendNoStoreMediaJson(res, 404, { error: 'Berkas unggahan tidak ditemukan.' });
         return;
       }
 
@@ -1935,17 +2004,16 @@ export function createCigapServerApp(): express.Express {
       const fileBuf = fs.readFileSync(resolvedFilePath);
       res.setHeader('Content-Type', contentType);
       res.setHeader('Content-Length', String(fileBuf.length));
-      res.setHeader('Cache-Control', 'private, max-age=300');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.status(200).send(fileBuf);
+      applyNoStoreMediaHeaders(res);
+      res.status(200).end(fileBuf);
     } catch (err) {
       console.error('Legacy upload access error:', err);
-      res.status(500).json({ error: 'Gagal memuat berkas unggahan.' });
+      sendNoStoreMediaJson(res, 500, { error: 'Gagal memuat berkas unggahan.' });
     }
   });
 
   app.use('/uploads', (_req: Request, res: Response) => {
-    res.status(403).json({ error: 'Akses direktori unggahan ditolak.' });
+    sendNoStoreMediaJson(res, 403, { error: 'Akses direktori unggahan ditolak.' });
   });
 
   // SSE Clients for real-time updates
@@ -2688,69 +2756,96 @@ export function createCigapServerApp(): express.Express {
   });
 
   // Authorized backend media proxy for private Vercel Blob / S3 / local disk photos
-  // Enforces: staff RBAC, signed preview token (?t=), or published non-quarantined report visibility.
+  // Enforces fail-closed relational authorization:
+  // 1. Direct relational PostgreSQL query across media_objects, laporan_foto, laporan, and laporan_timeline.
+  // 2. Staff RBAC check.
+  // 3. Report status & quarantine check across ALL referencing reports BEFORE any preview token check.
+  // 4. Short-lived (<= 30m) preview token (?t=) valid ONLY while strictly unlinked to any report.
+  // 5. Strict no-store cache headers (browser + CDN + Vercel Edge) and no ETag.
   app.get('/api/media/:mediaId', async (req: Request, res: Response) => {
+    applyNoStoreMediaHeaders(res);
     const mediaId = typeof req.params.mediaId === 'string' ? req.params.mediaId.trim() : '';
     if (!/^med-[a-zA-Z0-9_-]{4,64}$/.test(mediaId)) {
-      res.status(400).json({ error: 'ID media tidak valid.' });
+      sendNoStoreMediaJson(res, 400, { error: 'ID media tidak valid.' });
       return;
     }
 
     try {
       let record: PgMediaObjectRecord | null = null;
-      let currentDbSnapshot: CigapDatabase | null = null;
+      let linkedReports: StoredReportItem[] = [];
 
       if (isPostgresDriverEnabled()) {
-        record = await getMediaObjectFromPg(mediaId);
+        try {
+          const ctx = await getMediaAccessContextFromPg(mediaId);
+          record = ctx.record;
+          linkedReports = ctx.linkedReports;
+        } catch (pgErr) {
+          console.error('Media proxy PG authorization query failed (fail-closed):', pgErr);
+          sendNoStoreMediaJson(res, 503, {
+            error: 'Gagal memverifikasi otorisasi media pada basis data.',
+          });
+          return;
+        }
       } else {
-        currentDbSnapshot = await loadDatabaseUnified();
-        record = (currentDbSnapshot.mediaObjects || []).find((m) => m.id === mediaId) || null;
+        const snapshot = await loadDatabaseUnified();
+        record = (snapshot.mediaObjects || []).find((m) => m.id === mediaId) || null;
+        if (record) {
+          const ownerReportId = record.reportId?.trim() || null;
+          linkedReports = snapshot.reports.filter(
+            (r) =>
+              (ownerReportId !== null && r.id === ownerReportId) ||
+              isMediaIdReferencedOnReport(r, mediaId)
+          );
+        }
       }
 
       if (!record) {
-        res.status(404).json({ error: 'Media tidak ditemukan.' });
+        sendNoStoreMediaJson(res, 404, { error: 'Media tidak ditemukan.' });
         return;
       }
 
-      const previewToken = typeof req.query.t === 'string' ? req.query.t.trim() : '';
-      const hasValidPreviewToken = Boolean(
-        previewToken &&
-          record.accessTokenHash &&
-          timingSafeHexEquals(
-            crypto.createHash('sha256').update(previewToken, 'utf8').digest('hex'),
-            record.accessTokenHash
-          )
-      );
-
-      let authorized = hasValidPreviewToken;
+      let authorized = false;
       const staffSession = await getValidAdminSession(req);
-      let linkedReport: StoredReportItem | null = null;
 
-      if (record.reportId) {
-        const snapshot = currentDbSnapshot || (await loadDatabaseUnified());
-        currentDbSnapshot = snapshot;
-        linkedReport = snapshot.reports.find((r) => r.id === record!.reportId) || null;
-      }
-
-      if (!authorized && staffSession) {
+      if (staffSession) {
         if (!hasStaffPermission(staffSession.role, 'onlyAssignedReports')) {
           authorized = true;
         } else if (record.uploadedBy && record.uploadedBy === staffSession.staffId) {
           authorized = true;
-        } else if (linkedReport && isReportAssignedToStaff(linkedReport, staffSession)) {
+        } else if (linkedReports.some((rep) => isReportAssignedToStaff(rep, staffSession))) {
+          authorized = true;
+        }
+      }
+
+      // Always evaluate ALL linked report statuses BEFORE evaluating preview token (?t=)
+      const visibility = classifyMediaVisibility(record, linkedReports);
+      const isLinkedToAnyReport = Boolean(
+        (record.reportId && record.reportId.trim()) || linkedReports.length > 0
+      );
+
+      if (!authorized) {
+        if (!isLinkedToAnyReport && visibility.classification === 'private_unlinked') {
+          // Preview token (?t=) is valid ONLY for unlinked pre-submit uploads within 30 minutes
+          const previewToken = typeof req.query.t === 'string' ? req.query.t.trim() : '';
+          const hasValidUnlinkedPreviewToken = Boolean(
+            previewToken &&
+              record.accessTokenHash &&
+              isPreviewTokenWithinTtl(record.createdAt) &&
+              timingSafeHexEquals(
+                crypto.createHash('sha256').update(previewToken, 'utf8').digest('hex'),
+                record.accessTokenHash
+              )
+          );
+          if (hasValidUnlinkedPreviewToken) {
+            authorized = true;
+          }
+        } else if (visibility.isPubliclyAccessible && !isUsingEphemeralVercelTmpStorage()) {
           authorized = true;
         }
       }
 
       if (!authorized) {
-        const visibility = classifyMediaVisibility(record, linkedReport);
-        if (visibility.isPubliclyAccessible) {
-          authorized = true;
-        }
-      }
-
-      if (!authorized) {
-        res.status(403).json({
+        sendNoStoreMediaJson(res, 403, {
           error: 'Akses media ditolak. Media ini bersifat privat atau berada pada laporan terkarantina.',
         });
         return;
@@ -2758,22 +2853,21 @@ export function createCigapServerApp(): express.Express {
 
       const loaded = await readPrivateMediaObject(record, getUploadsDir());
       if (!loaded) {
-        res.status(404).json({ error: 'Berkas media tidak ditemukan pada penyimpanan privat.' });
+        sendNoStoreMediaJson(res, 404, { error: 'Berkas media tidak ditemukan pada penyimpanan privat.' });
         return;
       }
 
       res.setHeader('Content-Type', loaded.mimeType);
       res.setHeader('Content-Length', String(loaded.buffer.length));
-      res.setHeader('Cache-Control', 'private, max-age=300');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.status(200).send(loaded.buffer);
+      applyNoStoreMediaHeaders(res);
+      res.status(200).end(loaded.buffer);
     } catch (err) {
       if (err instanceof MediaStorageUnavailableError) {
-        res.status(503).json({ error: err.message });
+        sendNoStoreMediaJson(res, 503, { error: err.message });
         return;
       }
       console.error('Media proxy error:', err);
-      res.status(500).json({ error: 'Gagal memuat media dari penyimpanan privat.' });
+      sendNoStoreMediaJson(res, 500, { error: 'Gagal memuat media dari penyimpanan privat.' });
     }
   });
 
@@ -4880,14 +4974,19 @@ export function createCigapServerApp(): express.Express {
         currentDb.reports = [prepared, ...currentDb.reports];
         currentDb.notifications = [newNotification, ...currentDb.notifications];
 
-        // Merge newly created inline media records and link all /api/media/med-... IDs to this official report
+        // Merge newly created inline media records, link all /api/media/med-... IDs to this official report,
+        // and immediately revoke pre-submit preview tokens (accessTokenHash = null).
         if (prePersistedInline.createdMediaRecords.length > 0) {
           const existingMedia = Array.isArray(currentDb.mediaObjects)
             ? [...currentDb.mediaObjects]
             : [];
           const existingIds = new Set(existingMedia.map((m) => m.id));
           for (const rec of prePersistedInline.createdMediaRecords) {
-            const linkedRec: PgMediaObjectRecord = { ...rec, reportId: prepared.id };
+            const linkedRec: PgMediaObjectRecord = {
+              ...rec,
+              reportId: prepared.id,
+              accessTokenHash: null,
+            };
             if (!existingIds.has(linkedRec.id)) {
               existingMedia.push(linkedRec);
               existingIds.add(linkedRec.id);
@@ -4905,7 +5004,9 @@ export function createCigapServerApp(): express.Express {
         }
         if (linkedMediaIds.size > 0) {
           currentDb.mediaObjects = (currentDb.mediaObjects || []).map((m) =>
-            linkedMediaIds.has(m.id) ? { ...m, reportId: prepared.id } : m
+            linkedMediaIds.has(m.id)
+              ? { ...m, reportId: prepared.id, accessTokenHash: null }
+              : m
           );
         }
 
@@ -5097,7 +5198,11 @@ export function createCigapServerApp(): express.Express {
             ? [...currentDb.mediaObjects]
             : [];
           if (!existingMedia.some((m) => m.id === prePersistedResolvedPhoto!.mediaRecord.id)) {
-            existingMedia.push({ ...prePersistedResolvedPhoto.mediaRecord, reportId });
+            existingMedia.push({
+              ...prePersistedResolvedPhoto.mediaRecord,
+              reportId,
+              accessTokenHash: null,
+            });
           }
           currentDb.mediaObjects = existingMedia;
         } else if (finalResolvedPhoto && finalResolvedPhoto.startsWith('/api/media/')) {
@@ -5105,7 +5210,7 @@ export function createCigapServerApp(): express.Express {
           if (cleanMediaId) {
             finalResolvedPhoto = `/api/media/${cleanMediaId}`;
             currentDb.mediaObjects = (currentDb.mediaObjects || []).map((m) =>
-              m.id === cleanMediaId ? { ...m, reportId } : m
+              m.id === cleanMediaId ? { ...m, reportId, accessTokenHash: null } : m
             );
           }
         }
@@ -5249,6 +5354,15 @@ export function createCigapServerApp(): express.Express {
         };
 
         currentDb.reports[idx] = updated;
+
+        // Always revoke any residual preview token on media linked to a rejected/quarantined report
+        if (status === 'ditolak' || isReportQuarantinedOrRejected(updated)) {
+          currentDb.mediaObjects = (currentDb.mediaObjects || []).map((m) =>
+            m.reportId === updated.id || isMediaIdReferencedOnReport(updated, m.id)
+              ? { ...m, accessTokenHash: null }
+              : m
+          );
+        }
 
         const notifMeta = buildStatusNotificationMessage(
           status,
@@ -5684,14 +5798,14 @@ export function createCigapServerApp(): express.Express {
           const existingIds = new Set(existingMedia.map((m) => m.id));
           for (const rec of prePersistedEditPhotos.createdMediaRecords) {
             if (!existingIds.has(rec.id)) {
-              existingMedia.push({ ...rec, reportId });
+              existingMedia.push({ ...rec, reportId, accessTokenHash: null });
               existingIds.add(rec.id);
             }
           }
           currentDb.mediaObjects = existingMedia;
         }
 
-        // Link any /api/media/med-... URLs referenced on the edited report
+        // Link any /api/media/med-... URLs referenced on the edited report and revoke preview tokens
         const editMediaIds = new Set<string>();
         const editPrimaryMid = extractMediaIdFromUrl(prepared.photoUrl);
         if (editPrimaryMid) editMediaIds.add(editPrimaryMid);
@@ -5703,7 +5817,7 @@ export function createCigapServerApp(): express.Express {
         }
         if (editMediaIds.size > 0) {
           currentDb.mediaObjects = (currentDb.mediaObjects || []).map((m) =>
-            editMediaIds.has(m.id) ? { ...m, reportId } : m
+            editMediaIds.has(m.id) ? { ...m, reportId, accessTokenHash: null } : m
           );
         }
 
@@ -5809,7 +5923,17 @@ export function createCigapServerApp(): express.Express {
         currentDb.supports = (currentDb.supports || []).filter((s) => s.reportId !== reportId);
         currentDb.mediaObjects = (currentDb.mediaObjects || [])
           .filter((m) => !deletedMediaIdSet.has(m.id))
-          .map((m) => (m.reportId === reportId ? { ...m, reportId: null } : m));
+          .map((m) => {
+            if (m.reportId !== reportId) return m;
+            const nextOwner = remainingReports.find((other) =>
+              isMediaIdReferencedOnReport(other, m.id)
+            );
+            return {
+              ...m,
+              reportId: nextOwner ? nextOwner.id : null,
+              accessTokenHash: null,
+            };
+          });
 
         appendAuditLog(currentDb, {
           actorId: session.staffId,

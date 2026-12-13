@@ -615,8 +615,11 @@ export async function deleteStaffSessionInPg(sessionIdHash: string): Promise<voi
 /**
  * Media object registry CRUD in PostgreSQL.
  */
-export async function upsertMediaObjectInPg(record: PgMediaObjectRecord): Promise<void> {
-  const pool = getPostgresPool();
+export async function upsertMediaObjectInPg(
+  record: PgMediaObjectRecord,
+  overrideTarget?: Pool | PoolClient
+): Promise<void> {
+  const pool = overrideTarget || activePgTxClientStorage.getStore() || getPostgresPool();
   if (!pool) return;
   await pool.query(
     `INSERT INTO media_objects (
@@ -628,7 +631,8 @@ export async function upsertMediaObjectInPg(record: PgMediaObjectRecord): Promis
        blob_pathname = EXCLUDED.blob_pathname,
        original_url = COALESCE(EXCLUDED.original_url, media_objects.original_url),
        is_private = EXCLUDED.is_private,
-       report_id = COALESCE(EXCLUDED.report_id, media_objects.report_id)`,
+       report_id = EXCLUDED.report_id,
+       access_token_hash = EXCLUDED.access_token_hash`,
     [
       record.id,
       record.storageProvider,
@@ -640,47 +644,38 @@ export async function upsertMediaObjectInPg(record: PgMediaObjectRecord): Promis
       record.sha256Hash || null,
       record.kind,
       record.reportId || null,
-      record.accessTokenHash || null,
+      record.accessTokenHash ?? null,
       record.uploadedBy || null,
       new Date(record.createdAt || Date.now()),
     ]
   );
 }
 
-export async function getMediaObjectFromPg(mediaId: string): Promise<PgMediaObjectRecord | null> {
-  const pool = getPostgresPool();
-  if (!pool) return null;
-  const res = await pool.query<{
-    id: string;
-    storage_provider: PgMediaObjectRecord['storageProvider'];
-    blob_pathname: string;
-    original_url: string | null;
-    is_private: boolean;
-    mime_type: string;
-    size_bytes: number;
-    sha256_hash: string | null;
-    kind: PgMediaObjectRecord['kind'];
-    report_id: string | null;
-    access_token_hash: string | null;
-    uploaded_by: string | null;
-    created_at: Date;
-  }>(
-    `SELECT id, storage_provider, blob_pathname, original_url, is_private, mime_type,
-            size_bytes, sha256_hash, kind, report_id, access_token_hash, uploaded_by, created_at
-     FROM media_objects
-     WHERE id = $1`,
-    [mediaId]
-  );
-  if (res.rowCount === 0) return null;
-  const r = res.rows[0];
+interface RawPgMediaObjectRow {
+  id: string;
+  storage_provider: PgMediaObjectRecord['storageProvider'];
+  blob_pathname: string;
+  original_url: string | null;
+  is_private: boolean;
+  mime_type: string;
+  size_bytes: number;
+  sha256_hash: string | null;
+  kind: PgMediaObjectRecord['kind'];
+  report_id: string | null;
+  access_token_hash: string | null;
+  uploaded_by: string | null;
+  created_at: Date | string;
+}
+
+function mapPgMediaObjectRow(r: RawPgMediaObjectRow): PgMediaObjectRecord {
   return {
     id: r.id,
     storageProvider: r.storage_provider,
     blobPathname: r.blob_pathname,
     originalUrl: r.original_url || undefined,
-    isPrivate: r.is_private,
+    isPrivate: Boolean(r.is_private),
     mimeType: r.mime_type,
-    sizeBytes: r.size_bytes,
+    sizeBytes: Number(r.size_bytes || 0),
     sha256Hash: r.sha256_hash || undefined,
     kind: r.kind,
     reportId: r.report_id,
@@ -690,63 +685,14 @@ export async function getMediaObjectFromPg(mediaId: string): Promise<PgMediaObje
   };
 }
 
-/**
- * Loads full relational CiGap snapshot from PostgreSQL (used when CIGAP_STORAGE_DRIVER=postgres).
- * Automatically reuses the active locked transaction PoolClient when called inside withPgLockedMutationTransaction.
- */
-export async function loadSnapshotFromPostgres(
-  overrideTarget?: Pool | PoolClient
-): Promise<PgDatabaseSnapshot> {
-  const pool = overrideTarget || activePgTxClientStorage.getStore() || getPostgresPool();
-  if (!pool) {
-    throw new Error('PostgreSQL tidak dikonfigurasi.');
-  }
+function escapeSqlLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
 
-  const [
-    staffRes,
-    reportersRes,
-    reportsRes,
-    photosRes,
-    timelineRes,
-    supportsRes,
-    notifsRes,
-    auditRes,
-    idemRes,
-    otpRes,
-    seqRes,
-    settingsRes,
-    mediaRes,
-    webhookRes,
-  ] = await Promise.all([
-    pool.query('SELECT * FROM staff_users ORDER BY created_at ASC'),
-    pool.query('SELECT * FROM warga_pelapor ORDER BY created_at ASC'),
-    pool.query('SELECT * FROM laporan ORDER BY created_at DESC'),
-    pool.query('SELECT * FROM laporan_foto ORDER BY uploaded_at ASC'),
-    pool.query('SELECT * FROM laporan_timeline ORDER BY created_at ASC'),
-    pool.query('SELECT id_tiket, supporter_hash, created_at FROM report_supports'),
-    pool.query('SELECT * FROM notifications ORDER BY created_at DESC LIMIT 500'),
-    pool.query('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 2000'),
-    pool.query(
-      `SELECT idempotency_key, id_tiket, created_at FROM idempotency_records
-       WHERE created_at >= NOW() - INTERVAL '15 minutes'`
-    ),
-    pool.query(
-      `SELECT * FROM otp_challenges
-       WHERE sent_at >= NOW() - INTERVAL '24 hours'
-       ORDER BY sent_at ASC`
-    ),
-    pool.query('SELECT entity_type, year, last_seq FROM ticket_sequences'),
-    pool.query('SELECT * FROM system_settings WHERE id = 1'),
-    pool.query('SELECT * FROM media_objects ORDER BY created_at DESC LIMIT 2000'),
-    pool.query(
-      `SELECT event_key FROM webhook_events
-       WHERE received_at >= NOW() - INTERVAL '48 hours'
-       ORDER BY received_at DESC LIMIT 2000`
-    ),
-  ]);
-
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function hydratePgReportRows(reportRows: any[], photoRows: any[], timelineRows: any[]): Array<ReportItem & { trackingTokenHash?: string }> {
   const photosByReport = new Map<string, ReportPhoto[]>();
-  for (const row of photosRes.rows) {
+  for (const row of photoRows) {
     if (row.jenis_foto !== 'bukti_pelapor') continue;
     const list = photosByReport.get(row.id_tiket) || [];
     list.push({
@@ -759,7 +705,7 @@ export async function loadSnapshotFromPostgres(
   }
 
   const timelineByReport = new Map<string, ReportTimelineStep[]>();
-  for (const row of timelineRes.rows) {
+  for (const row of timelineRows) {
     const list = timelineByReport.get(row.id_tiket) || [];
     list.push({
       id: row.id,
@@ -774,7 +720,7 @@ export async function loadSnapshotFromPostgres(
     timelineByReport.set(row.id_tiket, list);
   }
 
-  const reports: Array<ReportItem & { trackingTokenHash?: string }> = reportsRes.rows.map((r) => {
+  return reportRows.map((r) => {
     const photos = photosByReport.get(r.id_tiket) || [];
     const primaryUrl = r.primary_photo_url || photos[0]?.url || '';
     return {
@@ -837,6 +783,266 @@ export async function loadSnapshotFromPostgres(
       timeline: timelineByReport.get(r.id_tiket) || [],
     };
   });
+}
+
+export interface PgMediaAccessContext {
+  record: PgMediaObjectRecord | null;
+  linkedReports: Array<ReportItem & { trackingTokenHash?: string }>;
+}
+
+export interface PgLegacyUploadAccessContext {
+  matchingMediaObjects: PgMediaObjectRecord[];
+  referencedReports: Array<ReportItem & { trackingTokenHash?: string }>;
+}
+
+/**
+ * Direct relational PostgreSQL query for GET /api/media/:mediaId authorization.
+ * Checks ALL referencing reports across:
+ *   1. media_objects.report_id
+ *   2. laporan_foto.url
+ *   3. laporan.primary_photo_url
+ *   4. laporan.resolved_photo_url
+ *   5. laporan_timeline.photo_url
+ * Avoids full-snapshot loading and LIMIT 2000 truncation. Throws on DB failure (caller fails closed).
+ */
+export async function getMediaAccessContextFromPg(
+  mediaId: string,
+  overrideTarget?: Pool | PoolClient
+): Promise<PgMediaAccessContext> {
+  const pool = overrideTarget || activePgTxClientStorage.getStore() || getPostgresPool();
+  if (!pool) {
+    throw new Error('PostgreSQL tidak dikonfigurasi untuk pemeriksaan akses media.');
+  }
+
+  const mediaRes = await pool.query<RawPgMediaObjectRow>(
+    `SELECT id, storage_provider, blob_pathname, original_url, is_private, mime_type,
+            size_bytes, sha256_hash, kind, report_id, access_token_hash, uploaded_by, created_at
+     FROM media_objects
+     WHERE id = $1`,
+    [mediaId]
+  );
+
+  if (mediaRes.rowCount === 0 || mediaRes.rows.length === 0) {
+    return { record: null, linkedReports: [] };
+  }
+
+  const record = mapPgMediaObjectRow(mediaRes.rows[0]);
+  const exactProxyUrl = `/api/media/${mediaId}`;
+  const queryProxyPattern = `${escapeSqlLikePattern(exactProxyUrl)}?%`;
+
+  const relRes = await pool.query<{ id_tiket: string }>(
+    `SELECT DISTINCT id_tiket
+     FROM (
+       SELECT report_id AS id_tiket
+       FROM media_objects
+       WHERE id = $1 AND report_id IS NOT NULL
+       UNION
+       SELECT id_tiket
+       FROM laporan_foto
+       WHERE url = $2 OR url LIKE $3 ESCAPE '\\'
+       UNION
+       SELECT id_tiket
+       FROM laporan
+       WHERE primary_photo_url = $2
+          OR primary_photo_url LIKE $3 ESCAPE '\\'
+          OR resolved_photo_url = $2
+          OR resolved_photo_url LIKE $3 ESCAPE '\\'
+       UNION
+       SELECT id_tiket
+       FROM laporan_timeline
+       WHERE photo_url = $2 OR photo_url LIKE $3 ESCAPE '\\'
+     ) rel
+     WHERE id_tiket IS NOT NULL AND id_tiket <> ''`,
+    [mediaId, exactProxyUrl, queryProxyPattern]
+  );
+
+  const reportIds = Array.from(
+    new Set(
+      relRes.rows
+        .map((r) => (typeof r.id_tiket === 'string' ? r.id_tiket.trim() : ''))
+        .filter((id) => id.length > 0)
+    )
+  );
+
+  if (reportIds.length === 0) {
+    return { record, linkedReports: [] };
+  }
+
+  const [reportsRes, photosRes, timelineRes] = await Promise.all([
+    pool.query('SELECT * FROM laporan WHERE id_tiket = ANY($1::text[])', [reportIds]),
+    pool.query(
+      'SELECT * FROM laporan_foto WHERE id_tiket = ANY($1::text[]) ORDER BY uploaded_at ASC',
+      [reportIds]
+    ),
+    pool.query(
+      'SELECT * FROM laporan_timeline WHERE id_tiket = ANY($1::text[]) ORDER BY created_at ASC',
+      [reportIds]
+    ),
+  ]);
+
+  return {
+    record,
+    linkedReports: hydratePgReportRows(reportsRes.rows, photosRes.rows, timelineRes.rows),
+  };
+}
+
+/**
+ * Direct relational PostgreSQL query for GET /uploads/:fileName authorization.
+ * Checks matching media_objects AND ALL reports referencing /uploads/<fileName>.
+ */
+export async function getLegacyUploadAccessContextFromPg(
+  legacyUrl: string,
+  rawFileName: string,
+  overrideTarget?: Pool | PoolClient
+): Promise<PgLegacyUploadAccessContext> {
+  const pool = overrideTarget || activePgTxClientStorage.getStore() || getPostgresPool();
+  if (!pool) {
+    throw new Error('PostgreSQL tidak dikonfigurasi untuk pemeriksaan berkas unggahan.');
+  }
+
+  const fileSuffixPattern = `%/${escapeSqlLikePattern(rawFileName)}`;
+  const stem = rawFileName.includes('.') ? rawFileName.slice(0, rawFileName.indexOf('.')) : rawFileName;
+  const queryLegacyPattern = `${escapeSqlLikePattern(legacyUrl)}?%`;
+
+  const [mediaRes, relRes] = await Promise.all([
+    pool.query<RawPgMediaObjectRow>(
+      `SELECT id, storage_provider, blob_pathname, original_url, is_private, mime_type,
+              size_bytes, sha256_hash, kind, report_id, access_token_hash, uploaded_by, created_at
+       FROM media_objects
+       WHERE blob_pathname = $1
+          OR blob_pathname LIKE $2 ESCAPE '\\'
+          OR id = $3`,
+      [rawFileName, fileSuffixPattern, stem]
+    ),
+    pool.query<{ id_tiket: string }>(
+      `SELECT DISTINCT id_tiket
+       FROM (
+         SELECT id_tiket
+         FROM laporan_foto
+         WHERE url = $1 OR url LIKE $2 ESCAPE '\\'
+         UNION
+         SELECT id_tiket
+         FROM laporan
+         WHERE primary_photo_url = $1
+            OR primary_photo_url LIKE $2 ESCAPE '\\'
+            OR resolved_photo_url = $1
+            OR resolved_photo_url LIKE $2 ESCAPE '\\'
+         UNION
+         SELECT id_tiket
+         FROM laporan_timeline
+         WHERE photo_url = $1 OR photo_url LIKE $2 ESCAPE '\\'
+       ) rel
+       WHERE id_tiket IS NOT NULL AND id_tiket <> ''`,
+      [legacyUrl, queryLegacyPattern]
+    ),
+  ]);
+
+  const matchingMediaObjects = mediaRes.rows.map(mapPgMediaObjectRow);
+  const reportIdSet = new Set<string>();
+  for (const row of relRes.rows) {
+    if (typeof row.id_tiket === 'string' && row.id_tiket.trim()) {
+      reportIdSet.add(row.id_tiket.trim());
+    }
+  }
+  for (const m of matchingMediaObjects) {
+    if (m.reportId && m.reportId.trim()) {
+      reportIdSet.add(m.reportId.trim());
+    }
+  }
+
+  const reportIds = Array.from(reportIdSet);
+  if (reportIds.length === 0) {
+    return { matchingMediaObjects, referencedReports: [] };
+  }
+
+  const [reportsRes, photosRes, timelineRes] = await Promise.all([
+    pool.query('SELECT * FROM laporan WHERE id_tiket = ANY($1::text[])', [reportIds]),
+    pool.query(
+      'SELECT * FROM laporan_foto WHERE id_tiket = ANY($1::text[]) ORDER BY uploaded_at ASC',
+      [reportIds]
+    ),
+    pool.query(
+      'SELECT * FROM laporan_timeline WHERE id_tiket = ANY($1::text[]) ORDER BY created_at ASC',
+      [reportIds]
+    ),
+  ]);
+
+  return {
+    matchingMediaObjects,
+    referencedReports: hydratePgReportRows(reportsRes.rows, photosRes.rows, timelineRes.rows),
+  };
+}
+
+export async function getMediaObjectFromPg(mediaId: string): Promise<PgMediaObjectRecord | null> {
+  const pool = getPostgresPool();
+  if (!pool) return null;
+  const res = await pool.query<RawPgMediaObjectRow>(
+    `SELECT id, storage_provider, blob_pathname, original_url, is_private, mime_type,
+            size_bytes, sha256_hash, kind, report_id, access_token_hash, uploaded_by, created_at
+     FROM media_objects
+     WHERE id = $1`,
+    [mediaId]
+  );
+  if (res.rowCount === 0) return null;
+  return mapPgMediaObjectRow(res.rows[0]);
+}
+
+/**
+ * Loads full relational CiGap snapshot from PostgreSQL (used when CIGAP_STORAGE_DRIVER=postgres).
+ * Automatically reuses the active locked transaction PoolClient when called inside withPgLockedMutationTransaction.
+ */
+export async function loadSnapshotFromPostgres(
+  overrideTarget?: Pool | PoolClient
+): Promise<PgDatabaseSnapshot> {
+  const pool = overrideTarget || activePgTxClientStorage.getStore() || getPostgresPool();
+  if (!pool) {
+    throw new Error('PostgreSQL tidak dikonfigurasi.');
+  }
+
+  const [
+    staffRes,
+    reportersRes,
+    reportsRes,
+    photosRes,
+    timelineRes,
+    supportsRes,
+    notifsRes,
+    auditRes,
+    idemRes,
+    otpRes,
+    seqRes,
+    settingsRes,
+    mediaRes,
+    webhookRes,
+  ] = await Promise.all([
+    pool.query('SELECT * FROM staff_users ORDER BY created_at ASC'),
+    pool.query('SELECT * FROM warga_pelapor ORDER BY created_at ASC'),
+    pool.query('SELECT * FROM laporan ORDER BY created_at DESC'),
+    pool.query('SELECT * FROM laporan_foto ORDER BY uploaded_at ASC'),
+    pool.query('SELECT * FROM laporan_timeline ORDER BY created_at ASC'),
+    pool.query('SELECT id_tiket, supporter_hash, created_at FROM report_supports'),
+    pool.query('SELECT * FROM notifications ORDER BY created_at DESC LIMIT 500'),
+    pool.query('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 2000'),
+    pool.query(
+      `SELECT idempotency_key, id_tiket, created_at FROM idempotency_records
+       WHERE created_at >= NOW() - INTERVAL '15 minutes'`
+    ),
+    pool.query(
+      `SELECT * FROM otp_challenges
+       WHERE sent_at >= NOW() - INTERVAL '24 hours'
+       ORDER BY sent_at ASC`
+    ),
+    pool.query('SELECT entity_type, year, last_seq FROM ticket_sequences'),
+    pool.query('SELECT * FROM system_settings WHERE id = 1'),
+    pool.query('SELECT * FROM media_objects ORDER BY created_at DESC LIMIT 2000'),
+    pool.query(
+      `SELECT event_key FROM webhook_events
+       WHERE received_at >= NOW() - INTERVAL '48 hours'
+       ORDER BY received_at DESC LIMIT 2000`
+    ),
+  ]);
+
+  const reports = hydratePgReportRows(reportsRes.rows, photosRes.rows, timelineRes.rows);
 
   const lastSequenceByYear: Record<string, number> = {};
   const lastReporterSeqByYear: Record<string, number> = {};
@@ -1180,9 +1386,12 @@ export async function syncSnapshotToPostgresTx(
     const fallbackMediaDriver = getFallbackMediaDriverFromEnv();
 
     const photos = Array.isArray(r.photos) ? r.photos : [];
+    const activePhotoRowIds: string[] = [];
     for (let idx = 0; idx < photos.length; idx += 1) {
       const p = photos[idx];
       if (!p?.url) continue;
+      const photoRowId = p.id || `ph-${r.id}-${idx + 1}`;
+      activePhotoRowIds.push(photoRowId);
       const photoMeta = resolvePhotoStorageMetadata(p.url, mediaById, fallbackMediaDriver);
       await client.query(
         `INSERT INTO laporan_foto (
@@ -1204,7 +1413,7 @@ export async function syncSnapshotToPostgresTx(
                  uploaded_at_label = COALESCE(EXCLUDED.uploaded_at_label, laporan_foto.uploaded_at_label)`
          }`,
         [
-          p.id || `ph-${r.id}-${idx + 1}`,
+          photoRowId,
           r.id,
           photoMeta.storageProvider,
           photoMeta.blobPathname,
@@ -1221,6 +1430,8 @@ export async function syncSnapshotToPostgresTx(
     }
 
     if (r.resolvedPhotoUrl) {
+      const resolvedRowId = `ph-resolved-${r.id}`;
+      activePhotoRowIds.push(resolvedRowId);
       const resolvedMeta = resolvePhotoStorageMetadata(
         r.resolvedPhotoUrl,
         mediaById,
@@ -1244,7 +1455,7 @@ export async function syncSnapshotToPostgresTx(
                  uploaded_at_label = EXCLUDED.uploaded_at_label`
          }`,
         [
-          `ph-resolved-${r.id}`,
+          resolvedRowId,
           r.id,
           resolvedMeta.storageProvider,
           resolvedMeta.blobPathname,
@@ -1257,6 +1468,18 @@ export async function syncSnapshotToPostgresTx(
           new Date(),
         ]
       );
+    }
+
+    // In runtime mode, detach obsolete laporan_foto rows for this report only (never deletes media_objects or other reports)
+    if (!options.idempotentMigrationMode) {
+      if (activePhotoRowIds.length > 0) {
+        await client.query(
+          'DELETE FROM laporan_foto WHERE id_tiket = $1 AND NOT (id = ANY($2::text[]))',
+          [r.id, activePhotoRowIds]
+        );
+      } else {
+        await client.query('DELETE FROM laporan_foto WHERE id_tiket = $1', [r.id]);
+      }
     }
 
     const timeline = Array.isArray(r.timeline) ? r.timeline : [];
@@ -1437,8 +1660,14 @@ export async function syncSnapshotToPostgresTx(
          id, storage_provider, blob_pathname, original_url, is_private,
          mime_type, size_bytes, sha256_hash, kind, report_id, access_token_hash, uploaded_by, created_at
        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-       ON CONFLICT (id) DO UPDATE SET
-         report_id = COALESCE(EXCLUDED.report_id, media_objects.report_id)`,
+       ON CONFLICT (id) ${
+         onConflictMode === 'DO NOTHING'
+           ? `DO UPDATE SET
+               report_id = COALESCE(EXCLUDED.report_id, media_objects.report_id)`
+           : `DO UPDATE SET
+               report_id = EXCLUDED.report_id,
+               access_token_hash = EXCLUDED.access_token_hash`
+       }`,
       [
         m.id,
         m.storageProvider,
@@ -1450,7 +1679,7 @@ export async function syncSnapshotToPostgresTx(
         m.sha256Hash || null,
         m.kind,
         safeRepId,
-        m.accessTokenHash || null,
+        m.accessTokenHash ?? null,
         m.uploadedBy || null,
         new Date(m.createdAt || Date.now()),
       ]

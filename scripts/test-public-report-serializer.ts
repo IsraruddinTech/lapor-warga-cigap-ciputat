@@ -1,9 +1,10 @@
 #!/usr/bin/env tsx
 /**
- * CIGAP — Public API & Data Privacy Regression Test Suite (17 Scenarios)
+ * CIGAP — Public API, Data Privacy & Private Media Authorization Regression Test Suite (32 Scenarios)
  *
  * Strictly isolated local test suite:
  * - Uses temporary CIGAP_DATA_DIR with CIGAP_STORAGE_DRIVER=json & CIGAP_MEDIA_DRIVER=local_disk
+ * - Uses mock PostgreSQL PoolClient for relational SQL query & sync verification
  * - Zero connection to Neon PostgreSQL, Production, Vercel Blob, or Meta WhatsApp
  * - Uses synthetic dummy sentinels ONLY (no real PII, no real credentials)
  */
@@ -13,12 +14,19 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import type { PoolClient } from 'pg';
 import {
   classifyMediaVisibility,
+  isReportQuarantinedOrRejected,
   serializePublicReport,
   serializeStaffReport,
   serializeTrackingReport,
 } from '../server/reportSerializers.ts';
+import {
+  getMediaAccessContextFromPg,
+  syncSnapshotToPostgresTx,
+  upsertMediaObjectInPg,
+} from '../server/postgresRepo.ts';
 
 const VALID_1X1_PNG_DATA_URL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -214,7 +222,7 @@ function openSseListener(baseUrl: string): {
 }
 
 async function main(): Promise<void> {
-  console.log('\n=== CIGAP Public API & Data Privacy Regression Suite (17 Tests) ===\n');
+  console.log('\n=== CIGAP Public API, Data Privacy & Private Media Auth Regression Suite (32 Tests) ===\n');
 
   const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cigap-public-sec-test-'));
   const prevEnv = {
@@ -288,6 +296,9 @@ async function main(): Promise<void> {
       }),
     });
     assert.equal(createFieldStaffRes.status, 201, 'Create field officer must succeed');
+    const createdFieldStaffJson = (await createFieldStaffRes.json()) as { staff?: { id: string } };
+    const fieldStaffId = createdFieldStaffJson.staff?.id || '';
+    assert.ok(fieldStaffId, 'Field officer staff ID must be returned');
 
     const fieldLoginRes = await fetch(`${baseUrl}/api/admin/login`, {
       method: 'POST',
@@ -980,6 +991,707 @@ async function main(): Promise<void> {
       assert.equal(trackStr.includes(uniqueInternal), false);
       assert.equal(trackStr.includes(SENTINEL_ADMIN_NOTE), false);
       assert.equal(trackStr.includes(SENTINEL_REJECTION_INTERNAL), false);
+    });
+
+    // =========================================================================
+    // PRIVATE MEDIA AUTHORIZATION SECURITY FIX TESTS (18–32)
+    // =========================================================================
+
+    const assertStrictNoStoreMediaHeaders = (res: globalThis.Response, contextLabel: string) => {
+      const cc = (res.headers.get('cache-control') || '').toLowerCase();
+      assert.ok(cc.includes('private'), `${contextLabel}: Cache-Control must include private (got: ${cc})`);
+      assert.ok(cc.includes('no-store'), `${contextLabel}: Cache-Control must include no-store (got: ${cc})`);
+      assert.ok(cc.includes('no-cache'), `${contextLabel}: Cache-Control must include no-cache (got: ${cc})`);
+      assert.ok(cc.includes('must-revalidate'), `${contextLabel}: Cache-Control must include must-revalidate (got: ${cc})`);
+      assert.equal(
+        (res.headers.get('cdn-cache-control') || '').toLowerCase(),
+        'no-store',
+        `${contextLabel}: CDN-Cache-Control must be no-store`
+      );
+      assert.equal(
+        (res.headers.get('vercel-cdn-cache-control') || '').toLowerCase(),
+        'no-store',
+        `${contextLabel}: Vercel-CDN-Cache-Control must be no-store`
+      );
+      assert.equal(
+        (res.headers.get('pragma') || '').toLowerCase(),
+        'no-cache',
+        `${contextLabel}: Pragma must be no-cache`
+      );
+      assert.ok(
+        (res.headers.get('vary') || '').toLowerCase().includes('cookie'),
+        `${contextLabel}: Vary must include Cookie`
+      );
+      assert.equal(
+        (res.headers.get('x-content-type-options') || '').toLowerCase(),
+        'nosniff',
+        `${contextLabel}: X-Content-Type-Options must be nosniff`
+      );
+      assert.equal(
+        res.headers.get('etag'),
+        null,
+        `${contextLabel}: ETag must NOT be sent on private media responses`
+      );
+    };
+
+    const uploadDummyPhoto = async (ipSuffix: string): Promise<{ id: string; url: string }> => {
+      const upRes = await fetch(`${baseUrl}/api/uploads`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: baseUrl,
+          'X-Forwarded-For': `10.99.1.${ipSuffix}`,
+        },
+        body: JSON.stringify({ dataUrl: VALID_1X1_PNG_DATA_URL, caption: `Uji media ${ipSuffix}` }),
+      });
+      assert.equal(upRes.status, 201, `Upload ${ipSuffix} failed with ${upRes.status}`);
+      return (await upRes.json()) as { id: string; url: string };
+    };
+
+    const createDummyReport = async (params: {
+      title: string;
+      photoUrl: string;
+      ipSuffix: string;
+    }): Promise<string> => {
+      const res = await fetch(`${baseUrl}/api/reports`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: baseUrl,
+          'X-Forwarded-For': `10.99.2.${params.ipSuffix}`,
+        },
+        body: JSON.stringify({
+          title: params.title,
+          description: 'Laporan sintetis pengujian otorisasi media privat di wilayah Kecamatan Ciputat.',
+          category: 'jalan_rusak',
+          kelurahan: 'Ciputat',
+          locationName: 'Jl. Ki Hajar Dewantara No. 12 Ciputat',
+          coordinates: { lat: -6.3145, lng: 106.7472 },
+          identityMode: 'fully_anonymous',
+          isAnonymous: true,
+          photoUrl: params.photoUrl,
+          photos: [{ id: `ph-sec-${params.ipSuffix}`, url: params.photoUrl, uploadedAt: 'now' }],
+        }),
+      });
+      assert.equal(res.status, 201, `Create report ${params.ipSuffix} failed with ${res.status}`);
+      const json = (await res.json()) as { report: { id: string } };
+      return json.report.id;
+    };
+
+    let lifecycleMedia: { id: string; url: string } = { id: '', url: '' };
+    let lifecycleReportId = '';
+
+    // TEST 18: Akses publik diizinkan pada foto laporan aktif yang dipublikasikan (200)
+    await runTest('18. Public access is allowed (200) on published active report photo', async () => {
+      lifecycleMedia = await uploadDummyPhoto('18');
+      assert.ok(lifecycleMedia.url.includes('?t='), 'Fresh unlinked upload should return signed preview URL');
+      lifecycleReportId = await createDummyReport({
+        title: 'Uji siklus foto laporan aktif menuju ditolak Ciputat',
+        photoUrl: lifecycleMedia.url,
+        ipSuffix: '18',
+      });
+
+      const pubRes = await fetch(`${baseUrl}/api/media/${lifecycleMedia.id}`);
+      assert.equal(pubRes.status, 200, 'Published active report media must be accessible to public');
+    });
+
+    // TEST 19: Laporan diterima diubah menjadi ditolak -> foto langsung tidak bisa diakses publik (403)
+    await runTest('19. Transitioning report from diterima to ditolak immediately blocks public media access (403)', async () => {
+      const rejectRes = await fetch(`${baseUrl}/api/reports/${lifecycleReportId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: superCookie,
+          'X-CSRF-Token': superCsrf,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({
+          status: 'ditolak',
+          rejectionReason: 'Laporan uji ditolak untuk verifikasi karantina media.',
+          publicStatusNote: 'Laporan ditolak setelah pemeriksaan petugas.',
+        }),
+      });
+      assert.equal(rejectRes.status, 200);
+
+      const afterRejectBare = await fetch(`${baseUrl}/api/media/${lifecycleMedia.id}`);
+      assert.equal(afterRejectBare.status, 403, 'Rejected report media must immediately return 403 to public');
+    });
+
+    // TEST 20: Media laporan ditolak dengan URL polos -> 403
+    await runTest('20. Rejected report media with bare URL (/api/media/:id) returns 403', async () => {
+      const bareRes = await fetch(`${baseUrl}/api/media/${lifecycleMedia.id}`);
+      assert.equal(bareRes.status, 403);
+      assertStrictNoStoreMediaHeaders(bareRes, 'Test 20 rejected bare URL');
+    });
+
+    // TEST 21: Media laporan ditolak dengan URL bertoken lama (?t=old-token) -> 403
+    await runTest('21. Rejected report media with old preview token (?t=old-token) returns 403 & revokes accessTokenHash', async () => {
+      const withOldTokenRes = await fetch(`${baseUrl}${lifecycleMedia.url}`);
+      assert.equal(
+        withOldTokenRes.status,
+        403,
+        'Old preview token (?t=...) MUST NEVER bypass ditolak/quarantine status'
+      );
+
+      // Verify accessTokenHash was persisted as null in DB storage
+      const dbRaw = JSON.parse(fs.readFileSync(path.join(tmpDataDir, 'cigap-db.json'), 'utf8')) as {
+        mediaObjects?: Array<{ id: string; accessTokenHash?: string | null }>;
+      };
+      const storedRec = (dbRaw.mediaObjects || []).find((m) => m.id === lifecycleMedia.id);
+      assert.ok(storedRec, 'Media record must exist in storage');
+      assert.equal(storedRec.accessTokenHash, null, 'accessTokenHash must be revoked (null) once linked/rejected');
+    });
+
+    // TEST 22: Media belum tertaut dengan preview token kedaluwarsa -> 403
+    await runTest('22. Unlinked media with expired preview token (> 30 minutes) returns 403', async () => {
+      const freshUnlinked = await uploadDummyPhoto('22');
+      // Fresh unlinked preview token (< 30m) succeeds with 200
+      const freshRes = await fetch(`${baseUrl}${freshUnlinked.url}`);
+      assert.equal(freshRes.status, 200, 'Fresh unlinked preview token within 30m should return 200');
+
+      // Age the media record createdAt by 35 minutes directly in isolated test DB
+      const dbPath = path.join(tmpDataDir, 'cigap-db.json');
+      const dbJson = JSON.parse(fs.readFileSync(dbPath, 'utf8')) as {
+        mediaObjects?: Array<{ id: string; createdAt?: string }>;
+      };
+      const expiredIso = new Date(Date.now() - 35 * 60 * 1000).toISOString();
+      dbJson.mediaObjects = (dbJson.mediaObjects || []).map((m) =>
+        m.id === freshUnlinked.id ? { ...m, createdAt: expiredIso } : m
+      );
+      fs.writeFileSync(dbPath, JSON.stringify(dbJson, null, 2), 'utf8');
+
+      const expiredRes = await fetch(`${baseUrl}${freshUnlinked.url}`);
+      assert.equal(expiredRes.status, 403, 'Expired unlinked preview token (> 30m) must return 403');
+    });
+
+    // TEST 23: Media belum tertaut tanpa token -> 403
+    await runTest('23. Unlinked media without preview token returns 403', async () => {
+      const orphan = await uploadDummyPhoto('23');
+      const res = await fetch(`${baseUrl}/api/media/${orphan.id}`);
+      assert.equal(res.status, 403);
+      assertStrictNoStoreMediaHeaders(res, 'Test 23 unlinked bare');
+    });
+
+    // TEST 24: Media yang dirujuk dua laporan di mana salah satunya ditolak -> 403 (fail-closed)
+    await runTest('24. Media referenced by two reports where one is ditolak returns 403 (fail-closed)', async () => {
+      const sharedDual = await uploadDummyPhoto('24');
+      const repActiveId = await createDummyReport({
+        title: 'Laporan aktif pertama yang merujuk foto bersama Ciputat',
+        photoUrl: sharedDual.url,
+        ipSuffix: '24a',
+      });
+      const repRejectedId = await createDummyReport({
+        title: 'Laporan kedua yang akan ditolak merujuk foto bersama Ciputat',
+        photoUrl: sharedDual.url,
+        ipSuffix: '24b',
+      });
+
+      // Both active -> 200
+      const beforeReject = await fetch(`${baseUrl}/api/media/${sharedDual.id}`);
+      assert.equal(beforeReject.status, 200);
+
+      // Reject repRejectedId while repActiveId stays diterima
+      const patchRes = await fetch(`${baseUrl}/api/reports/${repRejectedId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: superCookie,
+          'X-CSRF-Token': superCsrf,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({ status: 'ditolak', rejectionReason: 'Uji fail-closed multi-relasi.' }),
+      });
+      assert.equal(patchRes.status, 200);
+
+      // Must fail closed (403) on both bare URL and old preview token URL!
+      const afterRejectBare = await fetch(`${baseUrl}/api/media/${sharedDual.id}`);
+      assert.equal(afterRejectBare.status, 403, 'Multi-referenced media must fail closed when ANY report is ditolak');
+      const afterRejectToken = await fetch(`${baseUrl}${sharedDual.url}`);
+      assert.equal(afterRejectToken.status, 403, 'Old token must not bypass multi-referenced ditolak report');
+
+      // Direct unit check on classifyMediaVisibility with normalized casing (" DITOLAK ")
+      const vis = classifyMediaVisibility(
+        { id: sharedDual.id, reportId: repActiveId, isPrivate: true, kind: 'bukti_pelapor' },
+        [
+          {
+            id: repActiveId,
+            title: 'Active',
+            description: 'Desc',
+            category: 'lainnya',
+            status: 'diterima',
+            kelurahan: 'Ciputat',
+            locationName: 'Jl. Uji',
+            coordinates: { lat: -6.31, lng: 106.74 },
+            reporterName: 'Warga',
+            isAnonymous: true,
+            photoUrl: `/api/media/${sharedDual.id}`,
+            createdAt: 'now',
+            updatedAt: 'now',
+            upvotes: 1,
+            timeline: [],
+          },
+          {
+            id: repRejectedId,
+            title: 'Rejected',
+            description: 'Desc',
+            category: 'lainnya',
+            status: '  DITOLAK  ' as unknown as 'ditolak',
+            kelurahan: 'Ciputat',
+            locationName: 'Jl. Uji',
+            coordinates: { lat: -6.31, lng: 106.74 },
+            reporterName: 'Warga',
+            isAnonymous: true,
+            photoUrl: `/api/media/${sharedDual.id}`,
+            createdAt: 'now',
+            updatedAt: 'now',
+            upvotes: 1,
+            timeline: [],
+          },
+        ]
+      );
+      assert.equal(vis.classification, 'private_quarantined');
+      assert.equal(vis.isPubliclyAccessible, false);
+      assert.equal(isReportQuarantinedOrRejected({ status: '  DITOLAK ' as unknown as 'ditolak' }), true);
+    });
+
+    // TEST 25: Media yang masih digunakan laporan lain tidak dihapus saat satu laporan dihapus
+    await runTest('25. Shared media still used by another report is NOT deleted when one report is removed', async () => {
+      const sharedKeep = await uploadDummyPhoto('25');
+      const repKeepA = await createDummyReport({
+        title: 'Laporan A yang akan dihapus namun berbagi foto Ciputat',
+        photoUrl: sharedKeep.url,
+        ipSuffix: '25a',
+      });
+      const repKeepB = await createDummyReport({
+        title: 'Laporan B yang tetap aktif berbagi foto Ciputat',
+        photoUrl: sharedKeep.url,
+        ipSuffix: '25b',
+      });
+
+      // Delete repKeepB (the latest owner whose ID was stored in media_objects.reportId!)
+      const delB = await fetch(`${baseUrl}/api/reports/${repKeepB}`, {
+        method: 'DELETE',
+        headers: {
+          Cookie: superCookie,
+          'X-CSRF-Token': superCsrf,
+          Origin: baseUrl,
+        },
+      });
+      assert.equal(delB.status, 200);
+      const delBJson = (await delB.json()) as { mediaCleanup: { attempted: number; deleted: number } };
+      assert.equal(delBJson.mediaCleanup.attempted, 0, 'Shared media must not be attempted for deletion');
+      assert.equal(delBJson.mediaCleanup.deleted, 0);
+
+      // Media must remain intact and accessible for surviving active report repKeepA
+      const stillAccessible = await fetch(`${baseUrl}/api/media/${sharedKeep.id}`);
+      assert.equal(stillAccessible.status, 200, 'Surviving report media must remain accessible after deleting co-referencing report');
+      const repARes = await fetch(`${baseUrl}/api/reports/${repKeepA}`);
+      assert.equal(repARes.status, 200);
+    });
+
+    // TEST 26: Kegagalan query relasional PostgreSQL -> fail-closed (tidak pernah menyajikan media)
+    await runTest('26. Relational PostgreSQL query failure fails closed and queries all 5 relation sources', async () => {
+      // 26a. Throwing mock PoolClient MUST propagate error (caller returns 503, never authorized)
+      const failingClient = {
+        query: async () => {
+          throw new Error('SIMULATED_PG_CONNECTION_LOSS');
+        },
+      } as unknown as PoolClient;
+
+      await assert.rejects(
+        () => getMediaAccessContextFromPg('med-failclosed-1234', failingClient),
+        /SIMULATED_PG_CONNECTION_LOSS/
+      );
+
+      // 26b. Successful mock PoolClient verifies all 5 relational sources & returns linked reports
+      const capturedSql: string[] = [];
+      const mockPgClient = {
+        query: async (sql: string) => {
+          capturedSql.push(sql);
+          if (sql.includes('UNION') && sql.includes('laporan_foto') && sql.includes('laporan_timeline')) {
+            return {
+              rowCount: 1,
+              rows: [{ id_tiket: 'CPT-2026-010' }],
+            };
+          }
+          if (sql.includes('FROM media_objects') && sql.includes('WHERE id = $1')) {
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  id: 'med-pg-rel-001',
+                  storage_provider: 'vercel_blob',
+                  blob_pathname: 'cigap-private/med-pg-rel-001.png',
+                  original_url: null,
+                  is_private: true,
+                  mime_type: 'image/png',
+                  size_bytes: 68,
+                  sha256_hash: 'abc',
+                  kind: 'bukti_pelapor',
+                  report_id: null, // Intentionally NULL to prove laporan_foto/laporan/timeline UNION catches it!
+                  access_token_hash: null,
+                  uploaded_by: 'citizen-guest',
+                  created_at: new Date(),
+                },
+              ],
+            };
+          }
+          if (sql.includes('FROM laporan WHERE id_tiket = ANY')) {
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  id_tiket: 'CPT-2026-010',
+                  id_pelapor: null,
+                  judul: 'Laporan Ditolak Uji PG',
+                  deskripsi: 'Deskripsi',
+                  kategori: 'lainnya',
+                  subkategori: null,
+                  status: 'ditolak',
+                  prioritas: null,
+                  priority_updated_at: null,
+                  priority_assigned_by: null,
+                  priority_history_json: [],
+                  kelurahan: 'Ciputat',
+                  lokasi_alamat: 'Jl. Uji PG',
+                  latitude: -6.31,
+                  longitude: 106.74,
+                  nama_pelapor_tampil: 'Warga Anonim',
+                  kontak_privat: null,
+                  is_anonim: true,
+                  identity_mode: 'fully_anonymous',
+                  reporter_contact_verification_status: 'none',
+                  contact_verified_at: null,
+                  whatsapp_updates_consent: false,
+                  whatsapp_updates_consent_at: null,
+                  sumber_pengiriman: 'portal_warga_web',
+                  tracking_token_hash: null,
+                  primary_photo_url: '/api/media/med-pg-rel-001',
+                  resolved_photo_url: null,
+                  dinas_disposisi: null,
+                  assigned_staff_id: null,
+                  assigned_staff_name: null,
+                  nama_koordinator: null,
+                  estimated_completion_text: null,
+                  estimasi_selesai: null,
+                  estimated_updated_at: null,
+                  is_terlambat: false,
+                  alasan_terlambat: null,
+                  alasan_penolakan: 'Ditolak',
+                  catatan_publik: null,
+                  catatan_internal: null,
+                  verification_json: null,
+                  feedback_json: null,
+                  upvotes_count: 1,
+                  created_at_label: 'now',
+                  updated_at_label: 'now',
+                  created_at: new Date(),
+                  updated_at: new Date(),
+                },
+              ],
+            };
+          }
+          if (sql.includes('FROM laporan_foto WHERE id_tiket = ANY')) {
+            return {
+              rowCount: 1,
+              rows: [
+                {
+                  id: 'ph-pg-1',
+                  id_tiket: 'CPT-2026-010',
+                  jenis_foto: 'bukti_pelapor',
+                  url: '/api/media/med-pg-rel-001',
+                  caption: null,
+                  uploaded_at_label: 'now',
+                  uploaded_at: new Date(),
+                },
+              ],
+            };
+          }
+          return { rowCount: 0, rows: [] };
+        },
+      } as unknown as PoolClient;
+
+      const pgCtx = await getMediaAccessContextFromPg('med-pg-rel-001', mockPgClient);
+      assert.ok(pgCtx.record);
+      assert.equal(pgCtx.linkedReports.length, 1);
+      assert.equal(pgCtx.linkedReports[0].id, 'CPT-2026-010');
+      assert.equal(pgCtx.linkedReports[0].status, 'ditolak');
+      const unionSql = capturedSql.find((q) => q.includes('UNION')) || '';
+      assert.ok(unionSql.includes('media_objects'), 'UNION query must inspect media_objects.report_id');
+      assert.ok(unionSql.includes('laporan_foto'), 'UNION query must inspect laporan_foto');
+      assert.ok(unionSql.includes('primary_photo_url'), 'UNION query must inspect laporan.primary_photo_url');
+      assert.ok(unionSql.includes('resolved_photo_url'), 'UNION query must inspect laporan.resolved_photo_url');
+      assert.ok(unionSql.includes('laporan_timeline'), 'UNION query must inspect laporan_timeline.photo_url');
+
+      const vis = classifyMediaVisibility(pgCtx.record, pgCtx.linkedReports);
+      assert.equal(vis.classification, 'private_quarantined');
+      assert.equal(vis.isPubliclyAccessible, false);
+    });
+
+    // TEST 27: Header respons media memuat no-store, CDN-Cache-Control, Vercel-CDN-Cache-Control, Pragma, Vary: Cookie, dan tanpa ETag
+    await runTest('27. Media responses include strict no-store CDN/Vercel cache headers, Vary: Cookie, and NO ETag', async () => {
+      const okMediaRes = await fetch(`${baseUrl}/api/media/${publicMedia.id}`);
+      assert.equal(okMediaRes.status, 200);
+      assertStrictNoStoreMediaHeaders(okMediaRes, 'Test 27 HTTP 200 public media');
+
+      const denyMediaRes = await fetch(`${baseUrl}/api/media/${lifecycleMedia.id}`);
+      assert.equal(denyMediaRes.status, 403);
+      assertStrictNoStoreMediaHeaders(denyMediaRes, 'Test 27 HTTP 403 denied media');
+    });
+
+    // TEST 28: Route legacy /uploads tidak bisa membypass otorisasi
+    await runTest('28. Legacy /uploads route blocks med-* bypass, path traversal, and multi-referenced rejected legacy files', async () => {
+      const uploadsDir = path.join(tmpDataDir, 'uploads');
+      fs.mkdirSync(uploadsDir, { recursive: true });
+      const legacySharedFile = 'legacy-shared-dual.png';
+      const pngBytes = Buffer.from(VALID_1X1_PNG_DATA_URL.split(',')[1], 'base64');
+      fs.writeFileSync(path.join(uploadsDir, legacySharedFile), pngBytes);
+
+      const legacyUrl = `/uploads/${legacySharedFile}`;
+      // Attach legacy file to BOTH an active report AND a rejected report
+      const legActiveId = await createDummyReport({
+        title: 'Laporan aktif memakai foto legacy bersama Ciputat',
+        photoUrl: legacyUrl,
+        ipSuffix: '28a',
+      });
+      const legRejectedId = await createDummyReport({
+        title: 'Laporan ditolak memakai foto legacy bersama Ciputat',
+        photoUrl: legacyUrl,
+        ipSuffix: '28b',
+      });
+
+      // Before rejecting legRejectedId -> 200 with strict no-store & no ETag
+      const okLegacyRes = await fetch(`${baseUrl}${legacyUrl}`);
+      assert.equal(okLegacyRes.status, 200);
+      assertStrictNoStoreMediaHeaders(okLegacyRes, 'Test 28 HTTP 200 active legacy upload');
+
+      // Reject legRejectedId -> even though legActiveId is still active, legacy file MUST now return 403!
+      const rejRes = await fetch(`${baseUrl}/api/reports/${legRejectedId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: superCookie,
+          'X-CSRF-Token': superCsrf,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({ status: 'ditolak', rejectionReason: 'Uji legacy fail-closed' }),
+      });
+      assert.equal(rejRes.status, 200);
+
+      const blockedLegacyRes = await fetch(`${baseUrl}${legacyUrl}`);
+      assert.equal(blockedLegacyRes.status, 403, 'Legacy /uploads file referenced by any rejected report must return 403');
+      assertStrictNoStoreMediaHeaders(blockedLegacyRes, 'Test 28 HTTP 403 rejected legacy upload');
+
+      // Path traversal & direct med-* file bypass must be blocked
+      const travRes = await fetch(`${baseUrl}/uploads/..%2Fcigap-db.json`);
+      assert.ok(travRes.status === 400 || travRes.status === 403, `Path traversal must be blocked, got ${travRes.status}`);
+
+      const medBypassRes = await fetch(`${baseUrl}/uploads/${lifecycleMedia.id}.png`);
+      assert.equal(medBypassRes.status, 403, 'Direct /uploads/med-*.png must never bypass authorization');
+      assert.ok(legActiveId.startsWith('CPT-'));
+    });
+
+    // TEST 29: Petugas tanpa hak akses ditolak pada media privat/terkarantina (403)
+    await runTest('29. Unauthorized staff role (unassigned PETUGAS_LAPANGAN) is rejected (403) on quarantined/private media', async () => {
+      // lifecycleReportId is rejected and NOT assigned to fieldCookie (PETUGAS_LAPANGAN)
+      const unassignedFieldRes = await fetch(`${baseUrl}/api/media/${lifecycleMedia.id}`, {
+        headers: { Cookie: fieldCookie },
+      });
+      assert.equal(
+        unassignedFieldRes.status,
+        403,
+        'PETUGAS_LAPANGAN must receive 403 on quarantined media of unassigned report'
+      );
+    });
+
+    // TEST 30: Petugas berwenang tetap bisa mengakses media privat/terkarantina (200)
+    await runTest('30. Authorized staff (SUPER_ADMIN and assigned PETUGAS_LAPANGAN) can access quarantined/private media (200)', async () => {
+      // SUPER_ADMIN can inspect quarantined media -> 200
+      const superRes = await fetch(`${baseUrl}/api/media/${lifecycleMedia.id}`, {
+        headers: { Cookie: superCookie },
+      });
+      assert.equal(superRes.status, 200, 'SUPER_ADMIN must access quarantined media');
+      assertStrictNoStoreMediaHeaders(superRes, 'Test 30 SUPER_ADMIN quarantined media');
+
+      // Assign lifecycleReportId to fieldStaffId, then verify assigned PETUGAS_LAPANGAN gets 200
+      const assignRes = await fetch(`${baseUrl}/api/reports/${lifecycleReportId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: superCookie,
+          'X-CSRF-Token': superCsrf,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({
+          status: 'ditolak',
+          assignedStaffId: fieldStaffId,
+          rejectionReason: 'Penugasan verifikasi lapangan untuk laporan ditolak.',
+        }),
+      });
+      assert.equal(assignRes.status, 200);
+
+      const assignedFieldRes = await fetch(`${baseUrl}/api/media/${lifecycleMedia.id}`, {
+        headers: { Cookie: fieldCookie },
+      });
+      assert.equal(
+        assignedFieldRes.status,
+        200,
+        'Assigned PETUGAS_LAPANGAN must access quarantined media of assigned report'
+      );
+    });
+
+    // TEST 31: Perubahan status laporan ke karantina langsung efektif meski foto sempat diakses publik sebelumnya
+    await runTest('31. Quarantine status change takes immediate effect even after prior public fetch (no stale cache/ETag)', async () => {
+      const immediateMedia = await uploadDummyPhoto('31');
+      const immediateReportId = await createDummyReport({
+        title: 'Laporan uji efektivitas segera perubahan status ke ditolak Ciputat',
+        photoUrl: immediateMedia.url,
+        ipSuffix: '31',
+      });
+
+      // Step 1: Fetch publicly twice before rejection
+      const firstFetch = await fetch(`${baseUrl}/api/media/${immediateMedia.id}`);
+      assert.equal(firstFetch.status, 200);
+      assertStrictNoStoreMediaHeaders(firstFetch, 'Test 31 pre-reject fetch');
+
+      // Step 2: Reject report via PATCH
+      const rejectPatch = await fetch(`${baseUrl}/api/reports/${immediateReportId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: superCookie,
+          'X-CSRF-Token': superCsrf,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({ status: 'ditolak', rejectionReason: 'Dikarantina segera.' }),
+      });
+      assert.equal(rejectPatch.status, 200);
+
+      // Step 3: Immediately re-fetch exact same URL + old preview URL -> both MUST be 403 right away
+      const secondFetch = await fetch(`${baseUrl}/api/media/${immediateMedia.id}`);
+      assert.equal(secondFetch.status, 403, 'Re-fetching exact URL after rejection must immediately return 403');
+      const secondTokenFetch = await fetch(`${baseUrl}${immediateMedia.url}`);
+      assert.equal(secondTokenFetch.status, 403, 'Re-fetching old preview token URL after rejection must return 403');
+    });
+
+    // TEST 32: Sinkronisasi PostgreSQL menyimpan revokasi access_token_hash = NULL dan membersihkan laporan_foto terlepas dengan aman
+    await runTest('32. PostgreSQL sync & upsert persist access_token_hash = NULL revocation and safely detach obsolete laporan_foto rows', async () => {
+      const queries: Array<{ sql: string; params: unknown[] }> = [];
+      const recordingClient = {
+        query: async (sql: string, params: unknown[] = []) => {
+          queries.push({ sql, params });
+          return { rowCount: 1, rows: [] };
+        },
+      } as unknown as PoolClient;
+
+      // 32a. Direct upsertMediaObjectInPg persists access_token_hash = EXCLUDED.access_token_hash (NULL)
+      await upsertMediaObjectInPg(
+        {
+          id: 'med-revoke-pg-1',
+          storageProvider: 'vercel_blob',
+          blobPathname: 'cigap-private/med-revoke-pg-1.png',
+          isPrivate: true,
+          mimeType: 'image/png',
+          sizeBytes: 68,
+          kind: 'bukti_pelapor',
+          reportId: 'CPT-2026-010',
+          accessTokenHash: null,
+          uploadedBy: 'citizen-guest',
+          createdAt: new Date().toISOString(),
+        },
+        recordingClient
+      );
+
+      const upsertCall = queries.find((q) => q.sql.includes('INSERT INTO media_objects'));
+      assert.ok(upsertCall, 'upsertMediaObjectInPg must execute INSERT INTO media_objects');
+      assert.ok(
+        upsertCall.sql.includes('access_token_hash = EXCLUDED.access_token_hash'),
+        'upsertMediaObjectInPg ON CONFLICT must overwrite access_token_hash with EXCLUDED.access_token_hash'
+      );
+      assert.equal(upsertCall.params[10], null, 'Revoked access_token_hash parameter must be null');
+
+      // 32b. syncSnapshotToPostgresTx in runtime mode persists NULL access_token_hash & cleans detached laporan_foto ONLY for that ticket
+      queries.length = 0;
+      await syncSnapshotToPostgresTx(
+        recordingClient,
+        {
+          reports: [
+            {
+              id: 'CPT-2026-010',
+              title: 'Laporan Uji Revokasi PG',
+              description: 'Deskripsi laporan uji revokasi PG.',
+              category: 'lainnya',
+              status: 'ditolak',
+              kelurahan: 'Ciputat',
+              locationName: 'Jl. Uji PG',
+              coordinates: { lat: -6.31, lng: 106.74 },
+              reporterName: 'Warga Anonim',
+              isAnonymous: true,
+              photoUrl: '/api/media/med-revoke-pg-1',
+              photos: [{ id: 'ph-active-1', url: '/api/media/med-revoke-pg-1', uploadedAt: 'now' }],
+              createdAt: 'now',
+              updatedAt: 'now',
+              upvotes: 1,
+              timeline: [],
+            },
+          ],
+          notifications: [],
+          supports: [],
+          reporters: [],
+          staffUsers: [],
+          auditLogs: [],
+          idempotencyRecords: [],
+          otpChallenges: [],
+          mediaObjects: [
+            {
+              id: 'med-revoke-pg-1',
+              storageProvider: 'vercel_blob',
+              blobPathname: 'cigap-private/med-revoke-pg-1.png',
+              isPrivate: true,
+              mimeType: 'image/png',
+              sizeBytes: 68,
+              kind: 'bukti_pelapor',
+              reportId: 'CPT-2026-010',
+              accessTokenHash: null,
+              uploadedBy: 'citizen-guest',
+              createdAt: new Date().toISOString(),
+            },
+          ],
+          webhookEventKeys: [],
+          lastSequenceByYear: { '2026': 10 },
+          lastReporterSeqByYear: {},
+          systemSettings: {
+            serviceAreaName: 'Ciputat',
+            autoQuarantineThreshold: 40,
+            defaultSlaDays: 3,
+            allowAnonymousContact: true,
+            updatedAt: new Date().toISOString(),
+            updatedBy: 'test',
+          },
+          updatedAt: new Date().toISOString(),
+        },
+        { idempotentMigrationMode: false }
+      );
+
+      const syncMediaCall = queries.find((q) => q.sql.includes('INSERT INTO media_objects'));
+      assert.ok(syncMediaCall, 'syncSnapshotToPostgresTx must upsert media_objects');
+      assert.ok(
+        syncMediaCall.sql.includes('access_token_hash = EXCLUDED.access_token_hash'),
+        'Runtime syncSnapshotToPostgresTx must persist access_token_hash = EXCLUDED.access_token_hash'
+      );
+      assert.equal(syncMediaCall.params[10], null);
+
+      const detachPhotoCall = queries.find((q) =>
+        q.sql.includes('DELETE FROM laporan_foto WHERE id_tiket = $1 AND NOT (id = ANY($2::text[]))')
+      );
+      assert.ok(
+        detachPhotoCall,
+        'Runtime syncSnapshotToPostgresTx must safely detach obsolete laporan_foto rows per ticket'
+      );
+      assert.deepEqual(detachPhotoCall.params, ['CPT-2026-010', ['ph-active-1']]);
+
+      const deleteMediaCall = queries.find((q) => q.sql.includes('DELETE FROM media_objects'));
+      assert.equal(deleteMediaCall, undefined, 'Detaching laporan_foto must NEVER delete media_objects rows');
     });
   } finally {
     if (sseListener) {

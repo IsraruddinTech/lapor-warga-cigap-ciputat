@@ -77,10 +77,18 @@ const INTERNAL_NOTE_MARKERS = [
 const PHONE_LEAK_RE = /(?:\+62|62|0)8[\d\s-]{7,14}/g;
 const EMAIL_LEAK_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 
-export function isReportQuarantinedOrRejected(r: Pick<StoredReportRecord, 'status' | 'verification'>): boolean {
-  if (r.status === 'ditolak') return true;
+export function isReportQuarantinedOrRejected(
+  r: Pick<StoredReportRecord, 'status' | 'verification'> | null | undefined
+): boolean {
+  if (!r) return true;
+  const normalizedStatus = typeof r.status === 'string' ? r.status.trim().toLowerCase() : '';
+  if (!normalizedStatus || normalizedStatus === 'ditolak') return true;
   if (r.verification?.isSuspectedFake === true) return true;
-  if (r.verification?.fraudAction === 'ditolak_hoaks') return true;
+  const normalizedFraudAction =
+    typeof r.verification?.fraudAction === 'string'
+      ? r.verification.fraudAction.trim().toLowerCase()
+      : '';
+  if (normalizedFraudAction === 'ditolak_hoaks') return true;
   return false;
 }
 
@@ -388,30 +396,70 @@ export function isMediaIdReferencedOnReport(report: StoredReportRecord, mediaId:
 }
 
 /**
- * Explicit public vs private media visibility classification based on existing metadata
- * (`media_objects.report_id` + report quarantine/rejection status + active report reference).
+ * Explicit public vs private media visibility classification based on ALL linked reports
+ * (`media_objects.report_id`, `laporan_foto`, `laporan.primary_photo_url`, `laporan.resolved_photo_url`,
+ * and `laporan_timeline.photo_url`).
+ *
+ * Fail-closed rules:
+ * 1. If no valid report is linked -> private_unlinked (or private_quarantined if reportId points to missing report).
+ * 2. If record.reportId is set but missing from linkedReports -> private_quarantined (unverifiable owner).
+ * 3. If ANY linked/referencing report is `ditolak` or quarantined -> private_quarantined.
+ * 4. If NO linked report actively references record.id -> private_unreferenced.
  */
 export function classifyMediaVisibility(
   record: Pick<PgMediaObjectRecord, 'id' | 'reportId' | 'isPrivate' | 'kind'>,
-  linkedReport: StoredReportRecord | null | undefined
+  linkedReports: StoredReportRecord | readonly StoredReportRecord[] | null | undefined
 ): MediaVisibilityAssessment {
-  if (!record.reportId) {
-    return {
-      classification: 'private_unlinked',
-      isPubliclyAccessible: false,
-      reason: 'Media belum terhubung ke laporan publik yang diterbitkan.',
-    };
-  }
+  const reportsList: StoredReportRecord[] = Array.isArray(linkedReports)
+    ? (linkedReports as readonly StoredReportRecord[]).filter((rep): rep is StoredReportRecord =>
+        Boolean(rep)
+      )
+    : linkedReports
+    ? [linkedReports as StoredReportRecord]
+    : [];
 
-  if (!linkedReport || isReportQuarantinedOrRejected(linkedReport)) {
+  const normalizedRecordReportId =
+    typeof record.reportId === 'string' && record.reportId.trim() ? record.reportId.trim() : null;
+
+  if (reportsList.length === 0) {
+    if (!normalizedRecordReportId) {
+      return {
+        classification: 'private_unlinked',
+        isPubliclyAccessible: false,
+        reason: 'Media belum terhubung ke laporan publik yang diterbitkan.',
+      };
+    }
     return {
       classification: 'private_quarantined',
       isPubliclyAccessible: false,
-      reason: 'Media milik laporan yang ditolak atau sedang dalam karantina.',
+      reason: 'Laporan pemilik media tidak ditemukan atau tidak dapat diverifikasi.',
     };
   }
 
-  if (!isMediaIdReferencedOnReport(linkedReport, record.id)) {
+  if (
+    normalizedRecordReportId &&
+    !reportsList.some((rep) => rep.id === normalizedRecordReportId)
+  ) {
+    return {
+      classification: 'private_quarantined',
+      isPubliclyAccessible: false,
+      reason: 'Status laporan pemilik media tidak dapat diverifikasi secara lengkap.',
+    };
+  }
+
+  // Fail-closed: if ANY report referencing this media is rejected or quarantined, block public access
+  if (reportsList.some((rep) => isReportQuarantinedOrRejected(rep))) {
+    return {
+      classification: 'private_quarantined',
+      isPubliclyAccessible: false,
+      reason: 'Media terhubung dengan laporan yang ditolak atau sedang dalam karantina.',
+    };
+  }
+
+  const hasActiveReference = reportsList.some((rep) =>
+    isMediaIdReferencedOnReport(rep, record.id)
+  );
+  if (!hasActiveReference) {
     return {
       classification: 'private_unreferenced',
       isPubliclyAccessible: false,

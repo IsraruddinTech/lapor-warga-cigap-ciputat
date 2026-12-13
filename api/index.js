@@ -3163,8 +3163,8 @@ async function deleteStaffSessionInPg(sessionIdHash) {
     [sessionIdHash]
   );
 }
-async function upsertMediaObjectInPg(record) {
-  const pool = getPostgresPool();
+async function upsertMediaObjectInPg(record, overrideTarget) {
+  const pool = overrideTarget || activePgTxClientStorage.getStore() || getPostgresPool();
   if (!pool) return;
   await pool.query(
     `INSERT INTO media_objects (
@@ -3176,7 +3176,8 @@ async function upsertMediaObjectInPg(record) {
        blob_pathname = EXCLUDED.blob_pathname,
        original_url = COALESCE(EXCLUDED.original_url, media_objects.original_url),
        is_private = EXCLUDED.is_private,
-       report_id = COALESCE(EXCLUDED.report_id, media_objects.report_id)`,
+       report_id = EXCLUDED.report_id,
+       access_token_hash = EXCLUDED.access_token_hash`,
     [
       record.id,
       record.storageProvider,
@@ -3188,32 +3189,21 @@ async function upsertMediaObjectInPg(record) {
       record.sha256Hash || null,
       record.kind,
       record.reportId || null,
-      record.accessTokenHash || null,
+      record.accessTokenHash ?? null,
       record.uploadedBy || null,
       new Date(record.createdAt || Date.now())
     ]
   );
 }
-async function getMediaObjectFromPg(mediaId) {
-  const pool = getPostgresPool();
-  if (!pool) return null;
-  const res = await pool.query(
-    `SELECT id, storage_provider, blob_pathname, original_url, is_private, mime_type,
-            size_bytes, sha256_hash, kind, report_id, access_token_hash, uploaded_by, created_at
-     FROM media_objects
-     WHERE id = $1`,
-    [mediaId]
-  );
-  if (res.rowCount === 0) return null;
-  const r = res.rows[0];
+function mapPgMediaObjectRow(r) {
   return {
     id: r.id,
     storageProvider: r.storage_provider,
     blobPathname: r.blob_pathname,
     originalUrl: r.original_url || void 0,
-    isPrivate: r.is_private,
+    isPrivate: Boolean(r.is_private),
     mimeType: r.mime_type,
-    sizeBytes: r.size_bytes,
+    sizeBytes: Number(r.size_bytes || 0),
     sha256Hash: r.sha256_hash || void 0,
     kind: r.kind,
     reportId: r.report_id,
@@ -3222,55 +3212,12 @@ async function getMediaObjectFromPg(mediaId) {
     createdAt: new Date(r.created_at).toISOString()
   };
 }
-async function loadSnapshotFromPostgres(overrideTarget) {
-  const pool = overrideTarget || activePgTxClientStorage.getStore() || getPostgresPool();
-  if (!pool) {
-    throw new Error("PostgreSQL tidak dikonfigurasi.");
-  }
-  const [
-    staffRes,
-    reportersRes,
-    reportsRes,
-    photosRes,
-    timelineRes,
-    supportsRes,
-    notifsRes,
-    auditRes,
-    idemRes,
-    otpRes,
-    seqRes,
-    settingsRes,
-    mediaRes,
-    webhookRes
-  ] = await Promise.all([
-    pool.query("SELECT * FROM staff_users ORDER BY created_at ASC"),
-    pool.query("SELECT * FROM warga_pelapor ORDER BY created_at ASC"),
-    pool.query("SELECT * FROM laporan ORDER BY created_at DESC"),
-    pool.query("SELECT * FROM laporan_foto ORDER BY uploaded_at ASC"),
-    pool.query("SELECT * FROM laporan_timeline ORDER BY created_at ASC"),
-    pool.query("SELECT id_tiket, supporter_hash, created_at FROM report_supports"),
-    pool.query("SELECT * FROM notifications ORDER BY created_at DESC LIMIT 500"),
-    pool.query("SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 2000"),
-    pool.query(
-      `SELECT idempotency_key, id_tiket, created_at FROM idempotency_records
-       WHERE created_at >= NOW() - INTERVAL '15 minutes'`
-    ),
-    pool.query(
-      `SELECT * FROM otp_challenges
-       WHERE sent_at >= NOW() - INTERVAL '24 hours'
-       ORDER BY sent_at ASC`
-    ),
-    pool.query("SELECT entity_type, year, last_seq FROM ticket_sequences"),
-    pool.query("SELECT * FROM system_settings WHERE id = 1"),
-    pool.query("SELECT * FROM media_objects ORDER BY created_at DESC LIMIT 2000"),
-    pool.query(
-      `SELECT event_key FROM webhook_events
-       WHERE received_at >= NOW() - INTERVAL '48 hours'
-       ORDER BY received_at DESC LIMIT 2000`
-    )
-  ]);
+function escapeSqlLikePattern(raw) {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+function hydratePgReportRows(reportRows, photoRows, timelineRows) {
   const photosByReport = /* @__PURE__ */ new Map();
-  for (const row of photosRes.rows) {
+  for (const row of photoRows) {
     if (row.jenis_foto !== "bukti_pelapor") continue;
     const list = photosByReport.get(row.id_tiket) || [];
     list.push({
@@ -3282,7 +3229,7 @@ async function loadSnapshotFromPostgres(overrideTarget) {
     photosByReport.set(row.id_tiket, list);
   }
   const timelineByReport = /* @__PURE__ */ new Map();
-  for (const row of timelineRes.rows) {
+  for (const row of timelineRows) {
     const list = timelineByReport.get(row.id_tiket) || [];
     list.push({
       id: row.id,
@@ -3296,7 +3243,7 @@ async function loadSnapshotFromPostgres(overrideTarget) {
     });
     timelineByReport.set(row.id_tiket, list);
   }
-  const reports = reportsRes.rows.map((r) => {
+  return reportRows.map((r) => {
     const photos = photosByReport.get(r.id_tiket) || [];
     const primaryUrl = r.primary_photo_url || photos[0]?.url || "";
     return {
@@ -3350,6 +3297,194 @@ async function loadSnapshotFromPostgres(overrideTarget) {
       timeline: timelineByReport.get(r.id_tiket) || []
     };
   });
+}
+async function getMediaAccessContextFromPg(mediaId, overrideTarget) {
+  const pool = overrideTarget || activePgTxClientStorage.getStore() || getPostgresPool();
+  if (!pool) {
+    throw new Error("PostgreSQL tidak dikonfigurasi untuk pemeriksaan akses media.");
+  }
+  const mediaRes = await pool.query(
+    `SELECT id, storage_provider, blob_pathname, original_url, is_private, mime_type,
+            size_bytes, sha256_hash, kind, report_id, access_token_hash, uploaded_by, created_at
+     FROM media_objects
+     WHERE id = $1`,
+    [mediaId]
+  );
+  if (mediaRes.rowCount === 0 || mediaRes.rows.length === 0) {
+    return { record: null, linkedReports: [] };
+  }
+  const record = mapPgMediaObjectRow(mediaRes.rows[0]);
+  const exactProxyUrl = `/api/media/${mediaId}`;
+  const queryProxyPattern = `${escapeSqlLikePattern(exactProxyUrl)}?%`;
+  const relRes = await pool.query(
+    `SELECT DISTINCT id_tiket
+     FROM (
+       SELECT report_id AS id_tiket
+       FROM media_objects
+       WHERE id = $1 AND report_id IS NOT NULL
+       UNION
+       SELECT id_tiket
+       FROM laporan_foto
+       WHERE url = $2 OR url LIKE $3 ESCAPE '\\'
+       UNION
+       SELECT id_tiket
+       FROM laporan
+       WHERE primary_photo_url = $2
+          OR primary_photo_url LIKE $3 ESCAPE '\\'
+          OR resolved_photo_url = $2
+          OR resolved_photo_url LIKE $3 ESCAPE '\\'
+       UNION
+       SELECT id_tiket
+       FROM laporan_timeline
+       WHERE photo_url = $2 OR photo_url LIKE $3 ESCAPE '\\'
+     ) rel
+     WHERE id_tiket IS NOT NULL AND id_tiket <> ''`,
+    [mediaId, exactProxyUrl, queryProxyPattern]
+  );
+  const reportIds = Array.from(
+    new Set(
+      relRes.rows.map((r) => typeof r.id_tiket === "string" ? r.id_tiket.trim() : "").filter((id) => id.length > 0)
+    )
+  );
+  if (reportIds.length === 0) {
+    return { record, linkedReports: [] };
+  }
+  const [reportsRes, photosRes, timelineRes] = await Promise.all([
+    pool.query("SELECT * FROM laporan WHERE id_tiket = ANY($1::text[])", [reportIds]),
+    pool.query(
+      "SELECT * FROM laporan_foto WHERE id_tiket = ANY($1::text[]) ORDER BY uploaded_at ASC",
+      [reportIds]
+    ),
+    pool.query(
+      "SELECT * FROM laporan_timeline WHERE id_tiket = ANY($1::text[]) ORDER BY created_at ASC",
+      [reportIds]
+    )
+  ]);
+  return {
+    record,
+    linkedReports: hydratePgReportRows(reportsRes.rows, photosRes.rows, timelineRes.rows)
+  };
+}
+async function getLegacyUploadAccessContextFromPg(legacyUrl, rawFileName, overrideTarget) {
+  const pool = overrideTarget || activePgTxClientStorage.getStore() || getPostgresPool();
+  if (!pool) {
+    throw new Error("PostgreSQL tidak dikonfigurasi untuk pemeriksaan berkas unggahan.");
+  }
+  const fileSuffixPattern = `%/${escapeSqlLikePattern(rawFileName)}`;
+  const stem = rawFileName.includes(".") ? rawFileName.slice(0, rawFileName.indexOf(".")) : rawFileName;
+  const queryLegacyPattern = `${escapeSqlLikePattern(legacyUrl)}?%`;
+  const [mediaRes, relRes] = await Promise.all([
+    pool.query(
+      `SELECT id, storage_provider, blob_pathname, original_url, is_private, mime_type,
+              size_bytes, sha256_hash, kind, report_id, access_token_hash, uploaded_by, created_at
+       FROM media_objects
+       WHERE blob_pathname = $1
+          OR blob_pathname LIKE $2 ESCAPE '\\'
+          OR id = $3`,
+      [rawFileName, fileSuffixPattern, stem]
+    ),
+    pool.query(
+      `SELECT DISTINCT id_tiket
+       FROM (
+         SELECT id_tiket
+         FROM laporan_foto
+         WHERE url = $1 OR url LIKE $2 ESCAPE '\\'
+         UNION
+         SELECT id_tiket
+         FROM laporan
+         WHERE primary_photo_url = $1
+            OR primary_photo_url LIKE $2 ESCAPE '\\'
+            OR resolved_photo_url = $1
+            OR resolved_photo_url LIKE $2 ESCAPE '\\'
+         UNION
+         SELECT id_tiket
+         FROM laporan_timeline
+         WHERE photo_url = $1 OR photo_url LIKE $2 ESCAPE '\\'
+       ) rel
+       WHERE id_tiket IS NOT NULL AND id_tiket <> ''`,
+      [legacyUrl, queryLegacyPattern]
+    )
+  ]);
+  const matchingMediaObjects = mediaRes.rows.map(mapPgMediaObjectRow);
+  const reportIdSet = /* @__PURE__ */ new Set();
+  for (const row of relRes.rows) {
+    if (typeof row.id_tiket === "string" && row.id_tiket.trim()) {
+      reportIdSet.add(row.id_tiket.trim());
+    }
+  }
+  for (const m of matchingMediaObjects) {
+    if (m.reportId && m.reportId.trim()) {
+      reportIdSet.add(m.reportId.trim());
+    }
+  }
+  const reportIds = Array.from(reportIdSet);
+  if (reportIds.length === 0) {
+    return { matchingMediaObjects, referencedReports: [] };
+  }
+  const [reportsRes, photosRes, timelineRes] = await Promise.all([
+    pool.query("SELECT * FROM laporan WHERE id_tiket = ANY($1::text[])", [reportIds]),
+    pool.query(
+      "SELECT * FROM laporan_foto WHERE id_tiket = ANY($1::text[]) ORDER BY uploaded_at ASC",
+      [reportIds]
+    ),
+    pool.query(
+      "SELECT * FROM laporan_timeline WHERE id_tiket = ANY($1::text[]) ORDER BY created_at ASC",
+      [reportIds]
+    )
+  ]);
+  return {
+    matchingMediaObjects,
+    referencedReports: hydratePgReportRows(reportsRes.rows, photosRes.rows, timelineRes.rows)
+  };
+}
+async function loadSnapshotFromPostgres(overrideTarget) {
+  const pool = overrideTarget || activePgTxClientStorage.getStore() || getPostgresPool();
+  if (!pool) {
+    throw new Error("PostgreSQL tidak dikonfigurasi.");
+  }
+  const [
+    staffRes,
+    reportersRes,
+    reportsRes,
+    photosRes,
+    timelineRes,
+    supportsRes,
+    notifsRes,
+    auditRes,
+    idemRes,
+    otpRes,
+    seqRes,
+    settingsRes,
+    mediaRes,
+    webhookRes
+  ] = await Promise.all([
+    pool.query("SELECT * FROM staff_users ORDER BY created_at ASC"),
+    pool.query("SELECT * FROM warga_pelapor ORDER BY created_at ASC"),
+    pool.query("SELECT * FROM laporan ORDER BY created_at DESC"),
+    pool.query("SELECT * FROM laporan_foto ORDER BY uploaded_at ASC"),
+    pool.query("SELECT * FROM laporan_timeline ORDER BY created_at ASC"),
+    pool.query("SELECT id_tiket, supporter_hash, created_at FROM report_supports"),
+    pool.query("SELECT * FROM notifications ORDER BY created_at DESC LIMIT 500"),
+    pool.query("SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 2000"),
+    pool.query(
+      `SELECT idempotency_key, id_tiket, created_at FROM idempotency_records
+       WHERE created_at >= NOW() - INTERVAL '15 minutes'`
+    ),
+    pool.query(
+      `SELECT * FROM otp_challenges
+       WHERE sent_at >= NOW() - INTERVAL '24 hours'
+       ORDER BY sent_at ASC`
+    ),
+    pool.query("SELECT entity_type, year, last_seq FROM ticket_sequences"),
+    pool.query("SELECT * FROM system_settings WHERE id = 1"),
+    pool.query("SELECT * FROM media_objects ORDER BY created_at DESC LIMIT 2000"),
+    pool.query(
+      `SELECT event_key FROM webhook_events
+       WHERE received_at >= NOW() - INTERVAL '48 hours'
+       ORDER BY received_at DESC LIMIT 2000`
+    )
+  ]);
+  const reports = hydratePgReportRows(reportsRes.rows, photosRes.rows, timelineRes.rows);
   const lastSequenceByYear = {};
   const lastReporterSeqByYear = {};
   for (const row of seqRes.rows) {
@@ -3644,9 +3779,12 @@ async function syncSnapshotToPostgresTx(client, snapshot, options = {}) {
     const mediaById = new Map((snapshot.mediaObjects || []).map((m) => [m.id, m]));
     const fallbackMediaDriver = getFallbackMediaDriverFromEnv();
     const photos = Array.isArray(r.photos) ? r.photos : [];
+    const activePhotoRowIds = [];
     for (let idx = 0; idx < photos.length; idx += 1) {
       const p = photos[idx];
       if (!p?.url) continue;
+      const photoRowId = p.id || `ph-${r.id}-${idx + 1}`;
+      activePhotoRowIds.push(photoRowId);
       const photoMeta = resolvePhotoStorageMetadata(p.url, mediaById, fallbackMediaDriver);
       await client.query(
         `INSERT INTO laporan_foto (
@@ -3664,7 +3802,7 @@ async function syncSnapshotToPostgresTx(client, snapshot, options = {}) {
                  caption = COALESCE(EXCLUDED.caption, laporan_foto.caption),
                  uploaded_at_label = COALESCE(EXCLUDED.uploaded_at_label, laporan_foto.uploaded_at_label)`}`,
         [
-          p.id || `ph-${r.id}-${idx + 1}`,
+          photoRowId,
           r.id,
           photoMeta.storageProvider,
           photoMeta.blobPathname,
@@ -3680,6 +3818,8 @@ async function syncSnapshotToPostgresTx(client, snapshot, options = {}) {
       );
     }
     if (r.resolvedPhotoUrl) {
+      const resolvedRowId = `ph-resolved-${r.id}`;
+      activePhotoRowIds.push(resolvedRowId);
       const resolvedMeta = resolvePhotoStorageMetadata(
         r.resolvedPhotoUrl,
         mediaById,
@@ -3699,7 +3839,7 @@ async function syncSnapshotToPostgresTx(client, snapshot, options = {}) {
                  size_bytes = COALESCE(EXCLUDED.size_bytes, laporan_foto.size_bytes),
                  uploaded_at_label = EXCLUDED.uploaded_at_label`}`,
         [
-          `ph-resolved-${r.id}`,
+          resolvedRowId,
           r.id,
           resolvedMeta.storageProvider,
           resolvedMeta.blobPathname,
@@ -3712,6 +3852,16 @@ async function syncSnapshotToPostgresTx(client, snapshot, options = {}) {
           /* @__PURE__ */ new Date()
         ]
       );
+    }
+    if (!options.idempotentMigrationMode) {
+      if (activePhotoRowIds.length > 0) {
+        await client.query(
+          "DELETE FROM laporan_foto WHERE id_tiket = $1 AND NOT (id = ANY($2::text[]))",
+          [r.id, activePhotoRowIds]
+        );
+      } else {
+        await client.query("DELETE FROM laporan_foto WHERE id_tiket = $1", [r.id]);
+      }
     }
     const timeline = Array.isArray(r.timeline) ? r.timeline : [];
     for (let tIdx = 0; tIdx < timeline.length; tIdx += 1) {
@@ -3867,8 +4017,10 @@ async function syncSnapshotToPostgresTx(client, snapshot, options = {}) {
          id, storage_provider, blob_pathname, original_url, is_private,
          mime_type, size_bytes, sha256_hash, kind, report_id, access_token_hash, uploaded_by, created_at
        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-       ON CONFLICT (id) DO UPDATE SET
-         report_id = COALESCE(EXCLUDED.report_id, media_objects.report_id)`,
+       ON CONFLICT (id) ${onConflictMode === "DO NOTHING" ? `DO UPDATE SET
+               report_id = COALESCE(EXCLUDED.report_id, media_objects.report_id)` : `DO UPDATE SET
+               report_id = EXCLUDED.report_id,
+               access_token_hash = EXCLUDED.access_token_hash`}`,
       [
         m.id,
         m.storageProvider,
@@ -3880,7 +4032,7 @@ async function syncSnapshotToPostgresTx(client, snapshot, options = {}) {
         m.sha256Hash || null,
         m.kind,
         safeRepId,
-        m.accessTokenHash || null,
+        m.accessTokenHash ?? null,
         m.uploadedBy || null,
         new Date(m.createdAt || Date.now())
       ]
@@ -4057,7 +4209,7 @@ import path2 from "path";
 var STATIC_ASSETS_MANIFEST = {
   version: 1,
   generated: true,
-  generatedAt: "2026-12-13T04:41:19.347Z",
+  generatedAt: "2026-12-13T05:45:58.184Z",
   sourceDir: "dist/assets/images",
   entries: [
     {
@@ -4995,9 +5147,12 @@ var INTERNAL_NOTE_MARKERS = [
 var PHONE_LEAK_RE = /(?:\+62|62|0)8[\d\s-]{7,14}/g;
 var EMAIL_LEAK_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 function isReportQuarantinedOrRejected(r) {
-  if (r.status === "ditolak") return true;
+  if (!r) return true;
+  const normalizedStatus = typeof r.status === "string" ? r.status.trim().toLowerCase() : "";
+  if (!normalizedStatus || normalizedStatus === "ditolak") return true;
   if (r.verification?.isSuspectedFake === true) return true;
-  if (r.verification?.fraudAction === "ditolak_hoaks") return true;
+  const normalizedFraudAction = typeof r.verification?.fraudAction === "string" ? r.verification.fraudAction.trim().toLowerCase() : "";
+  if (normalizedFraudAction === "ditolak_hoaks") return true;
   return false;
 }
 function isRealReporterName(raw) {
@@ -5176,22 +5331,43 @@ function isMediaIdReferencedOnReport(report, mediaId) {
   }
   return false;
 }
-function classifyMediaVisibility(record, linkedReport) {
-  if (!record.reportId) {
-    return {
-      classification: "private_unlinked",
-      isPubliclyAccessible: false,
-      reason: "Media belum terhubung ke laporan publik yang diterbitkan."
-    };
-  }
-  if (!linkedReport || isReportQuarantinedOrRejected(linkedReport)) {
+function classifyMediaVisibility(record, linkedReports) {
+  const reportsList = Array.isArray(linkedReports) ? linkedReports.filter(
+    (rep) => Boolean(rep)
+  ) : linkedReports ? [linkedReports] : [];
+  const normalizedRecordReportId = typeof record.reportId === "string" && record.reportId.trim() ? record.reportId.trim() : null;
+  if (reportsList.length === 0) {
+    if (!normalizedRecordReportId) {
+      return {
+        classification: "private_unlinked",
+        isPubliclyAccessible: false,
+        reason: "Media belum terhubung ke laporan publik yang diterbitkan."
+      };
+    }
     return {
       classification: "private_quarantined",
       isPubliclyAccessible: false,
-      reason: "Media milik laporan yang ditolak atau sedang dalam karantina."
+      reason: "Laporan pemilik media tidak ditemukan atau tidak dapat diverifikasi."
     };
   }
-  if (!isMediaIdReferencedOnReport(linkedReport, record.id)) {
+  if (normalizedRecordReportId && !reportsList.some((rep) => rep.id === normalizedRecordReportId)) {
+    return {
+      classification: "private_quarantined",
+      isPubliclyAccessible: false,
+      reason: "Status laporan pemilik media tidak dapat diverifikasi secara lengkap."
+    };
+  }
+  if (reportsList.some((rep) => isReportQuarantinedOrRejected(rep))) {
+    return {
+      classification: "private_quarantined",
+      isPubliclyAccessible: false,
+      reason: "Media terhubung dengan laporan yang ditolak atau sedang dalam karantina."
+    };
+  }
+  const hasActiveReference = reportsList.some(
+    (rep) => isMediaIdReferencedOnReport(rep, record.id)
+  );
+  if (!hasActiveReference) {
     return {
       classification: "private_unreferenced",
       isPubliclyAccessible: false,
@@ -5512,7 +5688,46 @@ var TRACKING_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1e3;
 var UPLOAD_RATE_LIMIT_MAX = 15;
 var UPLOAD_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1e3;
 var IDEMPOTENCY_TTL_MS = 10 * 60 * 1e3;
+var MEDIA_PREVIEW_TOKEN_TTL_MS = 30 * 60 * 1e3;
 var MAX_AUDIT_LOGS = 2e3;
+function isUsingEphemeralVercelTmpStorage() {
+  return Boolean(process.env.VERCEL) && !isPostgresDriverEnabled() && !process.env.CIGAP_DATA_DIR?.trim();
+}
+function applyNoStoreMediaHeaders(res) {
+  res.setHeader("Cache-Control", "private, no-store, no-cache, must-revalidate, max-age=0");
+  res.setHeader("CDN-Cache-Control", "no-store");
+  res.setHeader("Vercel-CDN-Cache-Control", "no-store");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Vary", "Cookie");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.removeHeader("ETag");
+}
+function sendNoStoreMediaJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Content-Length", String(Buffer.byteLength(body, "utf8")));
+  applyNoStoreMediaHeaders(res);
+  res.status(statusCode).end(body);
+}
+function isPreviewTokenWithinTtl(createdAt, nowMs = Date.now()) {
+  if (!createdAt || typeof createdAt !== "string") return false;
+  const createdMs = Date.parse(createdAt);
+  if (!Number.isFinite(createdMs)) return false;
+  const ageMs = nowMs - createdMs;
+  return ageMs >= -6e4 && ageMs <= MEDIA_PREVIEW_TOKEN_TTL_MS;
+}
+function isLegacyUrlReferencedOnReport(report, legacyUrl) {
+  const stripQuery = (u) => typeof u === "string" ? u.trim().split("?")[0].split("#")[0] : "";
+  if (stripQuery(report.photoUrl) === legacyUrl) return true;
+  if (stripQuery(report.resolvedPhotoUrl) === legacyUrl) return true;
+  if (Array.isArray(report.photos) && report.photos.some((p) => stripQuery(p?.url) === legacyUrl)) {
+    return true;
+  }
+  if (Array.isArray(report.timeline) && report.timeline.some((t) => stripQuery(t?.photoUrl) === legacyUrl)) {
+    return true;
+  }
+  return false;
+}
 var DEFAULT_SYSTEM_SETTINGS = {
   serviceAreaName: "Kecamatan Ciputat, Kota Tangerang Selatan",
   autoQuarantineThreshold: 40,
@@ -6698,49 +6913,71 @@ function createCigapServerApp() {
   };
   const requireAdminAuth = requireStaffAuth();
   app2.get("/uploads/:fileName", async (req, res) => {
+    applyNoStoreMediaHeaders(res);
     const rawFileName = typeof req.params.fileName === "string" ? req.params.fileName.trim() : "";
     if (!rawFileName || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(rawFileName) || rawFileName.includes("..") || rawFileName.includes("/") || rawFileName.includes("\\")) {
-      res.status(400).json({ error: "Nama berkas unggahan tidak valid." });
+      sendNoStoreMediaJson(res, 400, { error: "Nama berkas unggahan tidak valid." });
       return;
     }
     const uploadsBaseDir = path3.resolve(getUploadsDir());
     const resolvedFilePath = path3.resolve(uploadsBaseDir, rawFileName);
     if (!resolvedFilePath.startsWith(uploadsBaseDir + path3.sep)) {
-      res.status(400).json({ error: "Path berkas tidak valid." });
+      sendNoStoreMediaJson(res, 400, { error: "Path berkas tidak valid." });
       return;
     }
     try {
-      const snapshot = await loadDatabaseUnified();
       const legacyUrl = `/uploads/${rawFileName}`;
-      const matchingMediaObj = (snapshot.mediaObjects || []).find(
-        (m) => m.blobPathname === rawFileName || path3.basename(m.blobPathname || "") === rawFileName || rawFileName.startsWith(`${m.id}.`)
-      );
-      if (matchingMediaObj) {
+      let matchingMediaObjects = [];
+      let referencedReports = [];
+      if (isPostgresDriverEnabled()) {
+        try {
+          const ctx = await getLegacyUploadAccessContextFromPg(legacyUrl, rawFileName);
+          matchingMediaObjects = ctx.matchingMediaObjects;
+          referencedReports = ctx.referencedReports;
+        } catch (pgErr) {
+          console.error("Legacy upload PG authorization query failed (fail-closed):", pgErr);
+          sendNoStoreMediaJson(res, 503, {
+            error: "Gagal memverifikasi otorisasi berkas pada basis data."
+          });
+          return;
+        }
+      } else {
+        const snapshot = await loadDatabaseUnified();
+        matchingMediaObjects = (snapshot.mediaObjects || []).filter(
+          (m) => m.blobPathname === rawFileName || path3.basename(m.blobPathname || "") === rawFileName || rawFileName.startsWith(`${m.id}.`)
+        );
+        const mediaReportIds = new Set(
+          matchingMediaObjects.map((m) => m.reportId).filter((id) => typeof id === "string" && id.trim().length > 0)
+        );
+        referencedReports = snapshot.reports.filter(
+          (r) => mediaReportIds.has(r.id) || isLegacyUrlReferencedOnReport(r, legacyUrl)
+        );
+      }
+      if (matchingMediaObjects.length > 0 || rawFileName.startsWith("med-")) {
         const staffSession = await getValidAdminSession(req);
-        const linkedReport = matchingMediaObj.reportId ? snapshot.reports.find((r) => r.id === matchingMediaObj.reportId) : null;
         const staffAllowed = Boolean(
-          staffSession && (!hasStaffPermission(staffSession.role, "onlyAssignedReports") || matchingMediaObj.uploadedBy && matchingMediaObj.uploadedBy === staffSession.staffId || linkedReport && isReportAssignedToStaff(linkedReport, staffSession))
+          staffSession && (!hasStaffPermission(staffSession.role, "onlyAssignedReports") || matchingMediaObjects.some((m) => m.uploadedBy && m.uploadedBy === staffSession.staffId) || referencedReports.some((r) => isReportAssignedToStaff(r, staffSession)))
         );
         if (!staffAllowed) {
-          res.status(403).json({
+          sendNoStoreMediaJson(res, 403, {
             error: "Akses langsung ke berkas media privat ditolak. Gunakan endpoint terotorisasi."
           });
           return;
         }
       } else {
-        const referencedReport = snapshot.reports.find(
-          (r) => r.photoUrl === legacyUrl || r.resolvedPhotoUrl === legacyUrl || (r.photos || []).some((p) => p?.url === legacyUrl) || (r.timeline || []).some((t) => t?.photoUrl === legacyUrl)
+        const hasAnyRejectedOrQuarantined = referencedReports.some(
+          (r) => isReportQuarantinedOrRejected(r)
         );
         const isPublicLegacyPhoto = Boolean(
-          referencedReport && !isReportQuarantinedOrRejected(referencedReport)
+          !isUsingEphemeralVercelTmpStorage() && referencedReports.length > 0 && !hasAnyRejectedOrQuarantined
         );
         if (!isPublicLegacyPhoto) {
           const staffSession = await getValidAdminSession(req);
           const staffAllowed = Boolean(
-            staffSession && (!hasStaffPermission(staffSession.role, "onlyAssignedReports") || referencedReport && isReportAssignedToStaff(referencedReport, staffSession))
+            staffSession && (!hasStaffPermission(staffSession.role, "onlyAssignedReports") || referencedReports.some((r) => isReportAssignedToStaff(r, staffSession)))
           );
           if (!staffAllowed) {
-            res.status(403).json({
+            sendNoStoreMediaJson(res, 403, {
               error: "Akses berkas ditolak. Berkas bersifat privat atau tidak terhubung ke laporan publik."
             });
             return;
@@ -6748,7 +6985,7 @@ function createCigapServerApp() {
         }
       }
       if (!fs3.existsSync(resolvedFilePath) || !fs3.statSync(resolvedFilePath).isFile()) {
-        res.status(404).json({ error: "Berkas unggahan tidak ditemukan." });
+        sendNoStoreMediaJson(res, 404, { error: "Berkas unggahan tidak ditemukan." });
         return;
       }
       const ext = path3.extname(rawFileName).toLowerCase();
@@ -6763,16 +7000,15 @@ function createCigapServerApp() {
       const fileBuf = fs3.readFileSync(resolvedFilePath);
       res.setHeader("Content-Type", contentType);
       res.setHeader("Content-Length", String(fileBuf.length));
-      res.setHeader("Cache-Control", "private, max-age=300");
-      res.setHeader("X-Content-Type-Options", "nosniff");
-      res.status(200).send(fileBuf);
+      applyNoStoreMediaHeaders(res);
+      res.status(200).end(fileBuf);
     } catch (err) {
       console.error("Legacy upload access error:", err);
-      res.status(500).json({ error: "Gagal memuat berkas unggahan." });
+      sendNoStoreMediaJson(res, 500, { error: "Gagal memuat berkas unggahan." });
     }
   });
   app2.use("/uploads", (_req, res) => {
-    res.status(403).json({ error: "Akses direktori unggahan ditolak." });
+    sendNoStoreMediaJson(res, 403, { error: "Akses direktori unggahan ditolak." });
   });
   const sseClients = /* @__PURE__ */ new Set();
   const broadcastEvent = (eventName, payload) => {
@@ -7410,77 +7646,94 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
     }
   });
   app2.get("/api/media/:mediaId", async (req, res) => {
+    applyNoStoreMediaHeaders(res);
     const mediaId = typeof req.params.mediaId === "string" ? req.params.mediaId.trim() : "";
     if (!/^med-[a-zA-Z0-9_-]{4,64}$/.test(mediaId)) {
-      res.status(400).json({ error: "ID media tidak valid." });
+      sendNoStoreMediaJson(res, 400, { error: "ID media tidak valid." });
       return;
     }
     try {
       let record = null;
-      let currentDbSnapshot = null;
+      let linkedReports = [];
       if (isPostgresDriverEnabled()) {
-        record = await getMediaObjectFromPg(mediaId);
+        try {
+          const ctx = await getMediaAccessContextFromPg(mediaId);
+          record = ctx.record;
+          linkedReports = ctx.linkedReports;
+        } catch (pgErr) {
+          console.error("Media proxy PG authorization query failed (fail-closed):", pgErr);
+          sendNoStoreMediaJson(res, 503, {
+            error: "Gagal memverifikasi otorisasi media pada basis data."
+          });
+          return;
+        }
       } else {
-        currentDbSnapshot = await loadDatabaseUnified();
-        record = (currentDbSnapshot.mediaObjects || []).find((m) => m.id === mediaId) || null;
+        const snapshot = await loadDatabaseUnified();
+        record = (snapshot.mediaObjects || []).find((m) => m.id === mediaId) || null;
+        if (record) {
+          const ownerReportId = record.reportId?.trim() || null;
+          linkedReports = snapshot.reports.filter(
+            (r) => ownerReportId !== null && r.id === ownerReportId || isMediaIdReferencedOnReport(r, mediaId)
+          );
+        }
       }
       if (!record) {
-        res.status(404).json({ error: "Media tidak ditemukan." });
+        sendNoStoreMediaJson(res, 404, { error: "Media tidak ditemukan." });
         return;
       }
-      const previewToken = typeof req.query.t === "string" ? req.query.t.trim() : "";
-      const hasValidPreviewToken = Boolean(
-        previewToken && record.accessTokenHash && timingSafeHexEquals(
-          crypto4.createHash("sha256").update(previewToken, "utf8").digest("hex"),
-          record.accessTokenHash
-        )
-      );
-      let authorized = hasValidPreviewToken;
+      let authorized = false;
       const staffSession = await getValidAdminSession(req);
-      let linkedReport = null;
-      if (record.reportId) {
-        const snapshot = currentDbSnapshot || await loadDatabaseUnified();
-        currentDbSnapshot = snapshot;
-        linkedReport = snapshot.reports.find((r) => r.id === record.reportId) || null;
-      }
-      if (!authorized && staffSession) {
+      if (staffSession) {
         if (!hasStaffPermission(staffSession.role, "onlyAssignedReports")) {
           authorized = true;
         } else if (record.uploadedBy && record.uploadedBy === staffSession.staffId) {
           authorized = true;
-        } else if (linkedReport && isReportAssignedToStaff(linkedReport, staffSession)) {
+        } else if (linkedReports.some((rep) => isReportAssignedToStaff(rep, staffSession))) {
+          authorized = true;
+        }
+      }
+      const visibility = classifyMediaVisibility(record, linkedReports);
+      const isLinkedToAnyReport = Boolean(
+        record.reportId && record.reportId.trim() || linkedReports.length > 0
+      );
+      if (!authorized) {
+        if (!isLinkedToAnyReport && visibility.classification === "private_unlinked") {
+          const previewToken = typeof req.query.t === "string" ? req.query.t.trim() : "";
+          const hasValidUnlinkedPreviewToken = Boolean(
+            previewToken && record.accessTokenHash && isPreviewTokenWithinTtl(record.createdAt) && timingSafeHexEquals(
+              crypto4.createHash("sha256").update(previewToken, "utf8").digest("hex"),
+              record.accessTokenHash
+            )
+          );
+          if (hasValidUnlinkedPreviewToken) {
+            authorized = true;
+          }
+        } else if (visibility.isPubliclyAccessible && !isUsingEphemeralVercelTmpStorage()) {
           authorized = true;
         }
       }
       if (!authorized) {
-        const visibility = classifyMediaVisibility(record, linkedReport);
-        if (visibility.isPubliclyAccessible) {
-          authorized = true;
-        }
-      }
-      if (!authorized) {
-        res.status(403).json({
+        sendNoStoreMediaJson(res, 403, {
           error: "Akses media ditolak. Media ini bersifat privat atau berada pada laporan terkarantina."
         });
         return;
       }
       const loaded = await readPrivateMediaObject(record, getUploadsDir());
       if (!loaded) {
-        res.status(404).json({ error: "Berkas media tidak ditemukan pada penyimpanan privat." });
+        sendNoStoreMediaJson(res, 404, { error: "Berkas media tidak ditemukan pada penyimpanan privat." });
         return;
       }
       res.setHeader("Content-Type", loaded.mimeType);
       res.setHeader("Content-Length", String(loaded.buffer.length));
-      res.setHeader("Cache-Control", "private, max-age=300");
-      res.setHeader("X-Content-Type-Options", "nosniff");
-      res.status(200).send(loaded.buffer);
+      applyNoStoreMediaHeaders(res);
+      res.status(200).end(loaded.buffer);
     } catch (err) {
       if (err instanceof MediaStorageUnavailableError) {
-        res.status(503).json({ error: err.message });
+        sendNoStoreMediaJson(res, 503, { error: err.message });
         return;
       }
       console.error("Media proxy error:", err);
-      res.status(500).json({ error: "Gagal memuat media dari penyimpanan privat." });
+      sendNoStoreMediaJson(res, 500, { error: "Gagal memuat media dari penyimpanan privat." });
     }
   });
   app2.get("/api/otp/whatsapp/status", (_req, res) => {
@@ -9037,7 +9290,11 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           const existingMedia = Array.isArray(currentDb.mediaObjects) ? [...currentDb.mediaObjects] : [];
           const existingIds = new Set(existingMedia.map((m) => m.id));
           for (const rec of prePersistedInline.createdMediaRecords) {
-            const linkedRec = { ...rec, reportId: prepared.id };
+            const linkedRec = {
+              ...rec,
+              reportId: prepared.id,
+              accessTokenHash: null
+            };
             if (!existingIds.has(linkedRec.id)) {
               existingMedia.push(linkedRec);
               existingIds.add(linkedRec.id);
@@ -9054,7 +9311,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         }
         if (linkedMediaIds.size > 0) {
           currentDb.mediaObjects = (currentDb.mediaObjects || []).map(
-            (m) => linkedMediaIds.has(m.id) ? { ...m, reportId: prepared.id } : m
+            (m) => linkedMediaIds.has(m.id) ? { ...m, reportId: prepared.id, accessTokenHash: null } : m
           );
         }
         if (idempotencyKey) {
@@ -9204,7 +9461,11 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         if (prePersistedResolvedPhoto) {
           const existingMedia = Array.isArray(currentDb.mediaObjects) ? [...currentDb.mediaObjects] : [];
           if (!existingMedia.some((m) => m.id === prePersistedResolvedPhoto.mediaRecord.id)) {
-            existingMedia.push({ ...prePersistedResolvedPhoto.mediaRecord, reportId });
+            existingMedia.push({
+              ...prePersistedResolvedPhoto.mediaRecord,
+              reportId,
+              accessTokenHash: null
+            });
           }
           currentDb.mediaObjects = existingMedia;
         } else if (finalResolvedPhoto && finalResolvedPhoto.startsWith("/api/media/")) {
@@ -9212,7 +9473,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           if (cleanMediaId) {
             finalResolvedPhoto = `/api/media/${cleanMediaId}`;
             currentDb.mediaObjects = (currentDb.mediaObjects || []).map(
-              (m) => m.id === cleanMediaId ? { ...m, reportId } : m
+              (m) => m.id === cleanMediaId ? { ...m, reportId, accessTokenHash: null } : m
             );
           }
         }
@@ -9302,6 +9563,11 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           timeline: [...existing.timeline, newStep]
         };
         currentDb.reports[idx] = updated;
+        if (status === "ditolak" || isReportQuarantinedOrRejected(updated)) {
+          currentDb.mediaObjects = (currentDb.mediaObjects || []).map(
+            (m) => m.reportId === updated.id || isMediaIdReferencedOnReport(updated, m.id) ? { ...m, accessTokenHash: null } : m
+          );
+        }
         const notifMeta = buildStatusNotificationMessage(
           status,
           updated.assignedDepartment,
@@ -9585,7 +9851,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           const existingIds = new Set(existingMedia.map((m) => m.id));
           for (const rec of prePersistedEditPhotos.createdMediaRecords) {
             if (!existingIds.has(rec.id)) {
-              existingMedia.push({ ...rec, reportId });
+              existingMedia.push({ ...rec, reportId, accessTokenHash: null });
               existingIds.add(rec.id);
             }
           }
@@ -9602,7 +9868,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         }
         if (editMediaIds.size > 0) {
           currentDb.mediaObjects = (currentDb.mediaObjects || []).map(
-            (m) => editMediaIds.has(m.id) ? { ...m, reportId } : m
+            (m) => editMediaIds.has(m.id) ? { ...m, reportId, accessTokenHash: null } : m
           );
         }
         currentDb.reports[idx] = prepared;
@@ -9687,7 +9953,17 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         currentDb.reports = remainingReports;
         currentDb.notifications = currentDb.notifications.filter((n) => n.reportId !== reportId);
         currentDb.supports = (currentDb.supports || []).filter((s) => s.reportId !== reportId);
-        currentDb.mediaObjects = (currentDb.mediaObjects || []).filter((m) => !deletedMediaIdSet.has(m.id)).map((m) => m.reportId === reportId ? { ...m, reportId: null } : m);
+        currentDb.mediaObjects = (currentDb.mediaObjects || []).filter((m) => !deletedMediaIdSet.has(m.id)).map((m) => {
+          if (m.reportId !== reportId) return m;
+          const nextOwner = remainingReports.find(
+            (other) => isMediaIdReferencedOnReport(other, m.id)
+          );
+          return {
+            ...m,
+            reportId: nextOwner ? nextOwner.id : null,
+            accessTokenHash: null
+          };
+        });
         appendAuditLog(currentDb, {
           actorId: session.staffId,
           actorName: session.fullName,
