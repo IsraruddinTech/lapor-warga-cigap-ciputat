@@ -646,24 +646,22 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                     </span>
                     <span
                       className={`text-[11px] font-bold px-2 py-0.5 rounded-lg border ${
+                        activeReport.contactVerificationStatus === 'email_otp_verified' ||
                         activeReport.contactVerificationStatus === 'whatsapp_otp_verified'
                           ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
                           : activeReport.hasReporterPhone
-                          ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                          ? 'bg-sky-50 dark:bg-sky-950/40 text-sky-800 dark:text-sky-300 border-sky-200 dark:border-sky-800'
                           : 'bg-slate-50 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700'
                       }`}
                     >
-                      {activeReport.contactVerificationStatus === 'whatsapp_otp_verified'
-                        ? 'WhatsApp Terverifikasi OTP (Bukan Verifikasi KTP)'
+                      {activeReport.contactVerificationStatus === 'email_otp_verified'
+                        ? 'Email Terverifikasi OTP'
+                        : activeReport.contactVerificationStatus === 'whatsapp_otp_verified'
+                        ? 'Kontak Terverifikasi (Historis)'
                         : activeReport.hasReporterPhone
-                        ? 'Kontak Belum Diverifikasi OTP'
-                        : 'Tanpa Kontak WhatsApp'}
+                        ? 'Kontak Telepon Tercatat'
+                        : 'Tanpa Kontak Telepon'}
                     </span>
-                    {activeReport.whatsappUpdatesConsent && (
-                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
-                        Setuju Update WA
-                      </span>
-                    )}
                   </div>
                   <h2 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white mt-1.5">
                     {activeReport.title}

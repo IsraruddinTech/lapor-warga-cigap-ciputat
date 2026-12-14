@@ -341,13 +341,17 @@ export const StaffReportersView: React.FC<StaffReportersViewProps> = ({
                         )}
                       </div>
                       <div className="mt-1 font-sans">
-                        {rep.contact_verification_status === 'whatsapp_otp_verified' ? (
+                        {rep.contact_verification_status === 'email_otp_verified' ? (
                           <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[10px] font-bold">
-                            WA Terverifikasi OTP
+                            Email Terverifikasi OTP
+                          </span>
+                        ) : rep.contact_verification_status === 'whatsapp_otp_verified' ? (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[10px] font-bold">
+                            Kontak Terverifikasi (Historis)
                           </span>
                         ) : rep.has_phone ? (
-                          <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 text-[10px] font-semibold">
-                            Kontak Belum OTP
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-950/50 text-sky-800 dark:text-sky-300 border border-sky-200 dark:border-sky-800 text-[10px] font-semibold">
+                            Kontak Tercatat
                           </span>
                         ) : (
                           <span className="text-[10px] text-slate-400">Tanpa Kontak</span>
@@ -479,17 +483,20 @@ export const StaffReportersView: React.FC<StaffReportersViewProps> = ({
                       </div>
                       <span
                         className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                          selectedDetail.contact_verification_status === 'email_otp_verified' ||
                           selectedDetail.contact_verification_status === 'whatsapp_otp_verified'
                             ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
                             : selectedDetail.has_phone
-                            ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                            ? 'bg-sky-50 dark:bg-sky-950/50 text-sky-800 dark:text-sky-300 border-sky-200 dark:border-sky-800'
                             : 'bg-slate-100 dark:bg-slate-800 text-slate-500 border-slate-200 dark:border-slate-700'
                         }`}
                       >
-                        {selectedDetail.contact_verification_status === 'whatsapp_otp_verified'
-                          ? 'WhatsApp Terverifikasi OTP (Bukan Verifikasi KTP)'
+                        {selectedDetail.contact_verification_status === 'email_otp_verified'
+                          ? 'Email Terverifikasi OTP'
+                          : selectedDetail.contact_verification_status === 'whatsapp_otp_verified'
+                          ? 'Kontak Terverifikasi (Historis)'
                           : selectedDetail.has_phone
-                          ? 'Kontak Belum Diverifikasi OTP'
+                          ? 'Kontak Telepon Tercatat'
                           : 'Tanpa Kontak'}
                       </span>
                     </div>

@@ -61,6 +61,7 @@ export interface VerificationInput {
   coordinates: { lat: number; lng: number };
   photoUrl: string;
   reporterPhone?: string;
+  reporterEmailVerified?: boolean;
   isAnonymous: boolean;
   existingReports?: ReportItem[];
 }
@@ -188,21 +189,35 @@ export function verifyReportAuthenticity(input: VerificationInput): FakeReportVe
 
   // 5. Validasi Kontak Pelapor
   let contactVerified = false;
+
   if (input.isAnonymous) {
     // Mode anonim diizinkan dan terproteksi
     contactVerified = true;
-  } else if (input.reporterPhone) {
-    const cleanPhone = input.reporterPhone.replace(/[\s-]/g, '');
-    const phoneRegex = /^(\+62|62|08)[1-9][0-9]{7,11}$/;
-    if (phoneRegex.test(cleanPhone)) {
-      contactVerified = true;
-    } else {
-      trustScore -= 10;
-      reasons.push('Format nomor telepon / WhatsApp pelapor tidak valid (bukan standar Indonesia).');
-    }
   } else {
-    // Tidak anonim tapi tidak mencantumkan no HP
-    trustScore -= 5;
+    const emailVerified = input.reporterEmailVerified === true;
+    const rawPhone = input.reporterPhone?.trim() ?? '';
+
+    if (rawPhone) {
+      const cleanPhone = rawPhone.replace(/[\s-]/g, '');
+      const phoneRegex = /^(\+62|62|08)[1-9][0-9]{7,11}$/;
+
+      if (phoneRegex.test(cleanPhone)) {
+        contactVerified = true;
+      } else {
+        trustScore -= 10;
+        reasons.push(
+          'Format nomor telepon / WhatsApp pelapor tidak valid (bukan standar Indonesia).'
+        );
+      }
+    } else if (!emailVerified) {
+      // Tidak anonim dan tidak memiliki kontak terverifikasi
+      trustScore -= 5;
+    }
+
+    // Email OTP yang valid dapat menjadi alternatif verifikasi kontak.
+    if (emailVerified) {
+      contactVerified = true;
+    }
   }
 
   // Normalisasi skor (0 - 100)

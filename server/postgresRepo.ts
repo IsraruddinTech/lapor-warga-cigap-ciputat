@@ -21,7 +21,34 @@ import type {
   UserFeedback,
   FakeReportVerification,
 } from '../src/types.ts';
-import type { StoredOtpChallenge } from './whatsappOtp.ts';
+/**
+ * Legacy record shape retained for non-destructive read/migration compatibility
+ * with historical rows in `otp_challenges` and legacy JSON backups.
+ */
+export interface StoredOtpChallenge {
+  id: string;
+  challengeId: string;
+  phoneHash: string;
+  phoneMasked: string;
+  otpHash: string;
+  purpose: 'report_submission' | 'contact_verification';
+  expiresAtMs: number;
+  expiresAt: string;
+  attempts: number;
+  maxAttempts: number;
+  sentAtMs: number;
+  sentAt: string;
+  resendAvailableAtMs: number;
+  resendAvailableAt: string;
+  verifiedAt?: string;
+  consumedAt?: string;
+  grantTokenHash?: string;
+  grantExpiresAtMs?: number;
+  provider: string;
+  providerMessageId?: string;
+  deliveryStatus: string;
+  createdAt: string;
+}
 
 const { Pool: PgPool } = pg;
 
@@ -37,6 +64,9 @@ export const REQUIRED_POSTGRES_TABLES = [
   'idempotency_records',
   'ticket_sequences',
   'otp_challenges',
+  'push_subscriptions',
+  'notification_deliveries',
+  'email_suppression_list',
   'audit_logs',
   'system_settings',
   'media_objects',
@@ -501,32 +531,6 @@ export async function checkAndConsumePgRateLimit(params: {
     );
     return { allowed: true, count: nextCount, retryAfterSeconds: 0 };
   }, pool);
-}
-
-/**
- * Persistent Meta webhook event deduplication inside PostgreSQL.
- * Returns true if this event is NEW and recorded; false if already processed.
- */
-export async function recordWebhookEventIfNewPg(params: {
-  eventKey: string;
-  provider?: string;
-  messageId?: string;
-  deliveryStatus?: string;
-}): Promise<boolean> {
-  const pool = getPostgresPool();
-  if (!pool) return true;
-  const res = await pool.query(
-    `INSERT INTO webhook_events (event_key, provider, message_id, delivery_status, received_at)
-     VALUES ($1, $2, $3, $4, NOW())
-     ON CONFLICT (event_key) DO NOTHING`,
-    [
-      params.eventKey,
-      params.provider || 'meta_cloud_api',
-      params.messageId || null,
-      params.deliveryStatus || null,
-    ]
-  );
-  return (res.rowCount || 0) > 0;
 }
 
 /**
@@ -1029,7 +1033,8 @@ export async function loadSnapshotFromPostgres(
     ),
     pool.query(
       `SELECT * FROM otp_challenges
-       WHERE sent_at >= NOW() - INTERVAL '24 hours'
+       WHERE channel = 'whatsapp'
+         AND sent_at >= NOW() - INTERVAL '24 hours'
        ORDER BY sent_at ASC`
     ),
     pool.query('SELECT entity_type, year, last_seq FROM ticket_sequences'),

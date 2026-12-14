@@ -69,7 +69,7 @@ Hasil perbandingan langsung antara `server.ts`, `src/types.ts`, `data/cigap-db.j
 
 ## 5. Environment Variables Kanonis (Vercel Staging & Production)
 
-Satu fungsi hanya memiliki **satu nama variabel kanonis** (tidak ada duplikasi seperti `WHATSAPP_OTP_PROVIDER`, `CIGAP_ADMIN_PIN`, `DATABASE_DIRECT_URL`, atau `WHATSAPP_OTP_TEMPLATE_APPROVED`):
+Satu fungsi hanya memiliki **satu nama variabel kanonis** (tidak ada duplikasi seperti `CIGAP_ADMIN_PIN` atau `DATABASE_DIRECT_URL`). Verifikasi OTP kini menggunakan **Email OTP** secara eksklusif (variabel `WHATSAPP_*` dan `META_GRAPH_API_VERSION` tidak lagi digunakan):
 
 | Variabel Kanonis | Wajib? | Fungsi | Catatan Keamanan |
 | :--- | :--- | :--- | :--- |
@@ -79,19 +79,18 @@ Satu fungsi hanya memiliki **satu nama variabel kanonis** (tidak ada duplikasi s
 | `CIGAP_MEDIA_DRIVER` | Wajib | Driver penyimpanan foto privat: `vercel_blob` atau `s3` | Server-side only |
 | `BLOB_READ_WRITE_TOKEN` | Wajib (jika `vercel_blob`) | Token Private Store Vercel Blob | Server-side only |
 | `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | Wajib (jika `s3`) | Kredensial bucket privat S3-compatible (R2/S3/MinIO) | Server-side only |
-| `WHATSAPP_PROVIDER` | Wajib | Nilai kanonis: `meta_cloud_api` | Jangan gunakan `WHATSAPP_OTP_PROVIDER` |
-| `WHATSAPP_ACCESS_TOKEN` | Wajib | System User Access Token permanen Meta | Server-side only, tidak pernah dicetak ke log |
-| `WHATSAPP_PHONE_NUMBER_ID` | Wajib | ID numerik nomor pengirim WhatsApp Business | Diverifikasi live ke Meta Graph API |
-| `WHATSAPP_BUSINESS_ACCOUNT_ID` | Wajib | ID numerik WABA untuk validasi live template | Diverifikasi live ke Meta Graph API |
-| `WHATSAPP_OTP_TEMPLATE_NAME` | Wajib | Nama template kategori `AUTHENTICATION` (`COPY_CODE`) | Status `APPROVED` dicek live via Graph API |
-| `WHATSAPP_OTP_TEMPLATE_LANGUAGE` | Wajib | Kode bahasa template (mis. `id`) | Harus cocok persis dengan template di Meta |
-| `META_GRAPH_API_VERSION` | Wajib | Versi Meta Graph API (mis. `v21.0`) | Default aman `v21.0` |
-| `WHATSAPP_WEBHOOK_VERIFY_TOKEN` | Wajib | Token rahasia verifikasi `GET /api/webhooks/whatsapp` (≥ 16 karakter) | Server-side only |
-| `WHATSAPP_APP_SECRET` | Wajib | Meta App Secret untuk validasi `X-Hub-Signature-256` (HMAC-SHA256 raw body) | Server-side only, fail-closed |
-| `OTP_HASH_SECRET` | Wajib | Kunci acak ≥ 32 karakter (`openssl rand -hex 32`) untuk HMAC OTP & hash nomor | Server-side only |
-| `CIGAP_PHONE_ENCRYPTION_KEY` | Wajib | Kunci acak ≥ 32 karakter terpisah untuk enkripsi AES-256-GCM kontak warga | Wajib berbeda dari `OTP_HASH_SECRET` |
+| `EMAIL_OTP_PROVIDER` | Wajib | Nilai kanonis tunggal: `gmail_smtp` (mode simulasi dan provider lama telah dihapus sepenuhnya) | Server-side only |
+| `GMAIL_SMTP_HOST` | Wajib | Host SMTP Gmail: `smtp.gmail.com` | Server-side only |
+| `GMAIL_SMTP_PORT` | Wajib | Port SMTPS Gmail: `465` | Server-side only |
+| `GMAIL_SMTP_SECURE` | Wajib | Wajib `true` (TLS langsung pada port 465) | Server-side only |
+| `GMAIL_SMTP_USER` | Wajib | Alamat akun Gmail khusus aplikasi CiGap (juga dipakai sebagai pengirim `CiGap <email>`) | Server-side only |
+| `GMAIL_SMTP_APP_PASSWORD` | Wajib | Google App Password 16 karakter milik akun Gmail khusus CiGap | Server-side only, jangan pernah disimpan di source/GitHub/log |
+| `CIGAP_EMAIL_ENCRYPTION_KEY` | Wajib | Kunci acak ≥ 32 karakter terpisah untuk enkripsi AES-256-GCM alamat email pelapor | Wajib berbeda dari `OTP_HASH_SECRET` dan `CIGAP_PHONE_ENCRYPTION_KEY` |
+| `OTP_HASH_SECRET` | Wajib | Kunci acak ≥ 32 karakter (`openssl rand -hex 32`) untuk HMAC Email OTP & grant verifikasi | Server-side only |
+| `CIGAP_PHONE_ENCRYPTION_KEY` | Wajib | Kunci acak ≥ 32 karakter terpisah untuk enkripsi AES-256-GCM kontak telepon warga | Wajib berbeda dari `OTP_HASH_SECRET` |
 | `CIGAP_ADMIN_PASSCODE` | Opsional (cadangan) | PIN cadangan `SUPER_ADMIN` (opsional: `CIGAP_ADMIN_BACKUP_PASSCODE`) | Jangan gunakan `CIGAP_ADMIN_PIN`; akun petugas individual tetap utama |
-| `NODE_ENV` | Otomatis di Vercel | `production` (memblokir `POST /api/reports/reset` dan mode OTP simulasi) | Jangan aktifkan `CIGAP_ALLOW_SAMPLE_RESET` di Production |
+| `VITE_CIGAP_OFFICIAL_WHATSAPP` | Opsional | Nomor WhatsApp tujuan resmi untuk berbagi konfirmasi laporan manual (`wa.me`) | Publik client-side; kosongkan agar warga memilih kontak sendiri |
+| `NODE_ENV` | Otomatis di Vercel | `production` (memblokir `POST /api/reports/reset` pada runtime cloud) | Jangan aktifkan `CIGAP_ALLOW_SAMPLE_RESET` di Production |
 
 ---
 
@@ -139,27 +138,26 @@ Satu fungsi hanya memiliki **satu nama variabel kanonis** (tidak ada duplikasi s
 
 ---
 
-## 9. Kesiapan WhatsApp OTP (Meta Cloud API) & Kebijakan 3 Mode Identitas
+## 9. Kesiapan Email OTP (Gmail SMTP), WhatsApp Report Sharing, & Kebijakan 3 Mode Identitas
 
 ### 9.1 Tiga Mode Identitas Guest Reporting (Tanpa Akun Warga)
-1. **`identified` (Lapor dengan Identitas)**: nama & nomor WhatsApp opsional; jika nomor diverifikasi OTP, `warga_pelapor` dicocokkan melalui `normalized_phone_hash` terverifikasi (tidak pernah digabung hanya berdasarkan nama atau kontak yang belum OTP).
-2. **`anonymous_public` (Rahasiakan Identitas dari Publik)**: tampilan publik & pelacakan selalu **`Warga Anonim`**; kontak privat tetap terenkripsi (`encrypted_phone` AES-256-GCM) dan hanya dapat dibuka oleh `SUPER_ADMIN` / `ADMIN_POSKO` dengan alasan yang tercatat di `audit_logs`.
-3. **`fully_anonymous` (Lapor Tanpa Identitas)**: nama & WhatsApp tidak dikumpulkan, tidak perlu OTP, `id_pelapor = NULL`, tidak pernah membuat profil palsu; warga tetap menerima Nomor Tiket & Token Pelacakan Rahasia.
+1. **`identified` (Lapor dengan Identitas)**: nama, email, & nomor kontak opsional; verifikasi identitas berbasis OTP menggunakan **Email OTP** sebagai satu-satunya metode OTP.
+2. **`anonymous_public` (Rahasiakan Identitas dari Publik)**: tampilan publik & pelacakan selalu **`Warga Anonim`**; kontak privat tetap terenkripsi (`encrypted_phone` & `email_privat` AES-256-GCM) dan hanya dapat dibuka oleh `SUPER_ADMIN` / `ADMIN_POSKO` dengan alasan yang tercatat di `audit_logs`.
+3. **`fully_anonymous` (Lapor Tanpa Identitas)**: nama, email, & kontak tidak dikumpulkan, tidak perlu OTP, `id_pelapor = NULL`, tidak pernah membuat profil palsu; warga tetap menerima Nomor Tiket & Token Pelacakan Rahasia.
 
-### 9.2 Prasyarat Wajib Aktivasi WhatsApp OTP Staging & Production (Meta Cloud API)
-OTP WhatsApp sungguhan **tidak pernah aktif** apabila salah satu prasyarat berikut belum dipenuhi (dan Mode Simulasi Development diblokir keras pada Production/Vercel). Sistem **tidak memakai flag manual persetujuan template**—pengiriman nyata selalu memverifikasi secara langsung (*live*) ke Meta Graph API bahwa kredensial sah dan template berstatus `APPROVED` dengan kategori `AUTHENTICATION` (menolak `PENDING`, `REJECTED`, `DISABLED`, `PAUSED`, atau kategori non-`AUTHENTICATION`):
-- `WHATSAPP_PROVIDER=meta_cloud_api`
-- `WHATSAPP_ACCESS_TOKEN` (System User Token permanen Meta, hanya di server env)
-- `WHATSAPP_PHONE_NUMBER_ID` & `WHATSAPP_BUSINESS_ACCOUNT_ID` terdaftar resmi di Meta
-- `WHATSAPP_OTP_TEMPLATE_NAME` (kategori **`AUTHENTICATION`** dengan tombol **`COPY_CODE`**, bahasa sesuai `WHATSAPP_OTP_TEMPLATE_LANGUAGE=id`)
-- `META_GRAPH_API_VERSION=v21.0`
-- `OTP_HASH_SECRET` (minimal 32 karakter acak) & `CIGAP_PHONE_ENCRYPTION_KEY` (minimal 32 karakter acak terpisah)
-- `WHATSAPP_WEBHOOK_VERIFY_TOKEN` & `WHATSAPP_APP_SECRET` (untuk callback delivery status `GET/POST /api/webhooks/whatsapp` dengan HMAC SHA-256 raw-body fail-closed & deduplikasi event)
+### 9.2 Prasyarat Wajib Aktivasi Email OTP Sungguhan (Gmail SMTP Only)
+Mode simulasi Email OTP dan provider lama telah dihapus sepenuhnya. Sistem hanya memiliki dua mode runtime: `real_gmail_smtp` dan `unconfigured_blocked`. Email OTP sungguhan **tidak pernah aktif** (selalu fail-closed HTTP 503) apabila salah satu prasyarat berikut belum dipenuhi:
+- `EMAIL_OTP_PROVIDER=gmail_smtp`
+- `GMAIL_SMTP_HOST=smtp.gmail.com`, `GMAIL_SMTP_PORT=465`, `GMAIL_SMTP_SECURE=true`
+- `GMAIL_SMTP_USER` (alamat Gmail khusus aplikasi CiGap) & `GMAIL_SMTP_APP_PASSWORD` (Google App Password 16 karakter; spasi pemisah dinormalisasi otomatis di backend, hanya di server env)
+- `OTP_HASH_SECRET` (minimal 32 karakter acak), `CIGAP_EMAIL_ENCRYPTION_KEY` (minimal 32 karakter acak terpisah), & `CIGAP_PHONE_ENCRYPTION_KEY` (minimal 32 karakter acak terpisah)
 - **Penyimpanan `otp_challenges` & `otp_rate_limits` persisten di PostgreSQL aktif** (`DATABASE_URL` + `CIGAP_STORAGE_DRIVER=postgres`) agar rate-limit, cooldown, single-use, dan replay protection konsisten lintas-instance serverless.
+- **Migrasi 003 (Final Gmail SMTP Only)**: Jalankan `db/migrations/003_gmail_smtp_email_otp_provider.sql` pada Neon Staging terlebih dahulu (kemudian Production saat cutover) setelah Migration 002 agar `otp_challenges.chk_otp_challenges_email_provider` dan `notification_deliveries.chk_notification_deliveries_channel_provider_sub` mengunci kanal `email` secara eksklusif ke `provider = 'gmail_smtp'` (tanpa mengizinkan `resend` maupun `simulated_dev`, dengan `push_subscription_id IS NULL` pada `notification_deliveries`, sambil mempertahankan `web_push`/`'fcm'`, tanpa mengubah Migration 001/002).
 
-### 9.3 Pemisahan OTP dan Notifikasi Perkembangan Laporan
-- Persetujuan OTP hanya berlaku untuk pengiriman kode verifikasi 6 digit.
-- Notifikasi perkembangan status (Utility Template Meta) terpisah melalui opt-in `whatsapp_updates_consent` (`"Saya bersedia menerima pembaruan status laporan melalui WhatsApp"`), default `FALSE`.
+### 9.3 WhatsApp Report Sharing (Manual Client-Side) & Retensi Non-Destruktif Database
+- WhatsApp OTP dan seluruh integrasi Meta WhatsApp Cloud API/Webhook telah dihapus.
+- WhatsApp tetap digunakan di sisi klien (`wa.me` + `encodeURIComponent`) untuk membagikan format konfirmasi laporan aktual setelah laporan benar-benar tersimpan dan nomor tiket CPT diterbitkan; pengguna meninjau pesan dan menekan tombol kirim secara manual.
+- **Catatan Database (Non-Destruktif)**: Tabel `otp_challenges` tetap digunakan oleh Email OTP (dengan kolom `channel = 'email'` dari Migration 002) dan tetap menyimpan riwayat historis secara non-destruktif. Baris/nilai historis `whatsapp_otp_verified` tidak dihapus agar riwayat pelapor lama tetap utuh.
 
 ---
 
@@ -173,32 +171,35 @@ npm run backup:legacy
 # 2. Simulasi migrasi JSON -> PostgreSQL (tanpa mengubah DB)
 npm run migrate:dry-run
 
-# 3. Terapkan skema 17 tabel + migrasi idempoten ke Staging PostgreSQL
+# 3. Terapkan skema tabel + migrasi idempoten ke Staging PostgreSQL
 # (membutuhkan DATABASE_URL_UNPOOLED Staging)
 npm run migrate:staging
 
 # 4. Simulasi migrasi foto ke Private Vercel Blob / S3
 npm run migrate:photos:dry-run
 
-# 5. Jalankan 13-Point Production Preflight Checker dari terminal
+# 5. Jalankan Production Preflight Checker dari terminal
 npm run preflight:cli
 # (atau cek dari Posko -> Pengaturan Sistem -> Production Preflight Checker)
 
 # 6. Verifikasi konektivitas end-to-end pada URL Vercel Staging
 npm run verify:staging -- --url=https://<domain-staging-anda>.vercel.app
-# (Opsional uji OTP nyata ke nomor pengujian berizin di Staging:)
-# npm run verify:staging -- --url=https://<domain-staging-anda>.vercel.app --test-phone=+62812xxxx --confirm-staging-otp
 ```
 
-### 10.2 Langkah Manual di Meta Business Manager & Vercel (Wajib Dilakukan Pengguna Sebelum Cutover Tahap 6)
-1. **Neon / Supabase**: Buat database PostgreSQL Staging dan Production; salin *pooled* `DATABASE_URL` dan *direct* `DATABASE_URL_UNPOOLED` ke Vercel Environment Variables (jangan pernah simpan di kode/GitHub).
-2. **Vercel Blob (Private) / S3**: Buat Private Blob Store di Vercel (`BLOB_READ_WRITE_TOKEN`) atau bucket S3 privat (`S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`), lalu atur `CIGAP_MEDIA_DRIVER=vercel_blob` (atau `s3`).
-3. **Meta Business Manager**:
-   - Daftarkan nomor pengirim WhatsApp Business khusus CiGap (dapatkan `WHATSAPP_PHONE_NUMBER_ID` & `WHATSAPP_BUSINESS_ACCOUNT_ID`).
-   - Buat System User permanen dengan izin `whatsapp_business_messaging` & `whatsapp_business_management`, lalu buat `WHATSAPP_ACCESS_TOKEN` permanen.
-   - Buat template kategori **`AUTHENTICATION`** berbahasa Indonesia (`id`) dengan tombol salin kode (`COPY_CODE`) dan tunggu sampai statusnya **`APPROVED`** oleh Meta.
-   - Konfigurasi Webhook Callback URL ke `https://<domain-anda>/api/webhooks/whatsapp` dengan `WHATSAPP_WEBHOOK_VERIFY_TOKEN` dan `WHATSAPP_APP_SECRET`, lalu subscribe field `messages`.
-4. **Kunci Kriptografi Server**: Hasilkan kunci acak 32+ byte (`openssl rand -hex 32`) untuk `OTP_HASH_SECRET` dan `CIGAP_PHONE_ENCRYPTION_KEY`, simpan langsung di Vercel Environment Variables (server-side only).
-5. **Verifikasi 13/13 READY di Staging sebelum Production Cutover**: Jalankan `npm run preflight:cli` atau buka **Posko → Pengaturan Sistem → Production Preflight Checker**, pastikan seluruh 13 poin berstatus **`READY`**, baru aktifkan `CIGAP_STORAGE_DRIVER=postgres` dan `WHATSAPP_PROVIDER=meta_cloud_api` pada Production.
+### 10.2 Langkah Manual di Gmail, Neon, & Vercel (Terpisah untuk Preview/Staging dan Production)
+1. **Neon PostgreSQL (Staging & Production Terpisah)**:
+   - Gunakan database/branch Neon terpisah antara **Vercel Preview (Staging)** dan **Vercel Production**.
+   - Terapkan `db/migrations/003_gmail_smtp_email_otp_provider.sql` setelah Migration 002 di Neon Staging terlebih dahulu agar `otp_challenges` dan `notification_deliveries` mengunci kanal `email` secara eksklusif ke `provider = 'gmail_smtp'` (dengan `web_push` tetap `'fcm'`, serta fail-closed bila ditemukan data email non-`gmail_smtp`).
+   - Pasang *pooled* `DATABASE_URL`, *direct* `DATABASE_URL_UNPOOLED`, dan `CIGAP_STORAGE_DRIVER=postgres` pada scope Vercel masing-masing (Preview vs Production).
+2. **Vercel Blob (Private) / S3**:
+   - Buat Private Blob Store terpisah untuk Staging dan Production (`BLOB_READ_WRITE_TOKEN` + `CIGAP_MEDIA_DRIVER=vercel_blob`), atau gunakan bucket S3 privat.
+3. **Gmail SMTP (Email OTP)**:
+   - Aktifkan 2-Step Verification pada akun Gmail khusus aplikasi CiGap, lalu buat Google App Password 16 karakter khusus aplikasi.
+   - **Vercel Preview / Staging**: Pasang `EMAIL_OTP_PROVIDER=gmail_smtp`, `GMAIL_SMTP_HOST=smtp.gmail.com`, `GMAIL_SMTP_PORT=465`, `GMAIL_SMTP_SECURE=true`, `GMAIL_SMTP_USER=<akun-gmail-khusus-cigap>`, dan `GMAIL_SMTP_APP_PASSWORD=<app-password-staging>` (scope: **Preview**).
+   - **Vercel Production**: Setelah live test di Staging terverifikasi masuk inbox asli, pasang set variabel yang sama pada scope **Production** (disarankan membuat App Password tersendiri untuk Production agar mudah dirotasi).
+4. **Kunci Kriptografi Server**:
+   - Pertahankan kunci `OTP_HASH_SECRET`, `CIGAP_EMAIL_ENCRYPTION_KEY`, dan `CIGAP_PHONE_ENCRYPTION_KEY` yang sudah digunakan untuk data historis (jangan mengganti kunci existing agar data terenkripsi tetap dapat didekripsi).
+5. **Verifikasi Preflight & Live SMTP Test di Staging**:
+   - Jalankan `npm run preflight:cli` atau buka **Posko → Pengaturan Sistem → Production Preflight Checker**, pastikan konfigurasi berstatus **`READY`**, lalu lakukan pengujian kirim Email OTP sungguhan ke alamat email asli yang dapat diakses penguji sebelum cutover Production.
 
 

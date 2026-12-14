@@ -267,7 +267,8 @@ export type IdentityMode = 'identified' | 'anonymous_public' | 'fully_anonymous'
 export type ContactVerificationStatus =
   | 'none'
   | 'unverified'
-  | 'whatsapp_otp_verified';
+  | 'email_otp_verified'
+  | 'whatsapp_otp_verified'; // Retained for read-only historical records
 
 export interface CitizenReporterSummary {
   id_pelapor: string;
@@ -292,16 +293,15 @@ export interface CitizenReporterDetail extends CitizenReporterSummary {
   reports: ReportItem[];
 }
 
-export interface WhatsAppOtpClientStatus {
-  mode: 'real_whatsapp' | 'dev_mock' | 'unconfigured_blocked';
-  provider: 'meta_cloud_api' | 'mock_dev';
+export type EmailOtpRuntimeMode = 'real_gmail_smtp' | 'unconfigured_blocked';
+
+export interface EmailOtpClientStatus {
+  mode: EmailOtpRuntimeMode;
+  provider: 'gmail_smtp';
   isProduction: boolean;
-  isSimulation: boolean;
-  realWhatsAppReady: boolean;
+  realGmailSmtpReady: boolean;
   persistentDbReady: boolean;
-  templateApproved: boolean;
-  templateNameConfigured: boolean;
-  templateLanguage: string;
+  smtpUserConfigured: boolean;
   ttlSeconds: number;
   resendCooldownSeconds: number;
   maxAttempts: number;
@@ -350,17 +350,14 @@ export interface PreflightCheckItem {
     | 'migration_status'
     | 'legacy_data_integrity'
     | 'photo_storage'
-    | 'whatsapp_provider'
-    | 'system_user_token'
-    | 'phone_number_id'
-    | 'authentication_template'
+    | 'email_otp_provider'
+    | 'email_encryption_key'
     | 'otp_hash_secret'
     | 'phone_encryption_key'
-    | 'webhook_verification'
     | 'rate_limit_storage';
   order: number;
   label: string;
-  category: 'database' | 'media' | 'whatsapp' | 'security';
+  category: 'database' | 'media' | 'email_otp' | 'security';
   status: PreflightItemStatus;
   summary: string;
   actionHint?: string;
@@ -385,7 +382,7 @@ export interface ProductionPreflightReport {
   overall: {
     databaseReady: boolean;
     mediaReady: boolean;
-    whatsappOtpProductionReady: boolean;
+    emailOtpProductionReady: boolean;
     canCutoverProduction: boolean;
     readyCount: number;
     totalCount: number;
@@ -394,7 +391,7 @@ export interface ProductionPreflightReport {
   items: PreflightCheckItem[];
   requiredEnvChecklist: Array<{
     name: string;
-    group: 'database' | 'media' | 'whatsapp' | 'security';
+    group: 'database' | 'media' | 'email_otp' | 'security';
     configured: boolean;
     requiredForProduction: boolean;
     purpose: string;

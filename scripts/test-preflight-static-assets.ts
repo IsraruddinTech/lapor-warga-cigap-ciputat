@@ -579,7 +579,8 @@ async function main() {
 
         assert.equal(report.environment, 'preview');
         assert.equal(report.isVercel, true);
-        assert.equal(report.items.length, 13);
+        assert.equal(report.items.length, 10);
+        assert.equal(report.items.some((i) => i.id.startsWith('whatsapp_')), false);
 
         const legacyItem = report.items.find((i) => i.id === 'legacy_data_integrity');
         assert.ok(legacyItem, 'legacy_data_integrity item must exist');

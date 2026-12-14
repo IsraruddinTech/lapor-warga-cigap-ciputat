@@ -3,7 +3,7 @@ import "dotenv/config";
 import express from "express";
 import fs3 from "fs";
 import path3 from "path";
-import crypto4 from "crypto";
+import crypto6 from "crypto";
 import { fileURLToPath } from "url";
 
 // src/data/mockReports.ts
@@ -1108,17 +1108,26 @@ function verifyReportAuthenticity(input) {
   let contactVerified = false;
   if (input.isAnonymous) {
     contactVerified = true;
-  } else if (input.reporterPhone) {
-    const cleanPhone = input.reporterPhone.replace(/[\s-]/g, "");
-    const phoneRegex = /^(\+62|62|08)[1-9][0-9]{7,11}$/;
-    if (phoneRegex.test(cleanPhone)) {
-      contactVerified = true;
-    } else {
-      trustScore -= 10;
-      reasons.push("Format nomor telepon / WhatsApp pelapor tidak valid (bukan standar Indonesia).");
-    }
   } else {
-    trustScore -= 5;
+    const emailVerified = input.reporterEmailVerified === true;
+    const rawPhone = input.reporterPhone?.trim() ?? "";
+    if (rawPhone) {
+      const cleanPhone = rawPhone.replace(/[\s-]/g, "");
+      const phoneRegex = /^(\+62|62|08)[1-9][0-9]{7,11}$/;
+      if (phoneRegex.test(cleanPhone)) {
+        contactVerified = true;
+      } else {
+        trustScore -= 10;
+        reasons.push(
+          "Format nomor telepon / WhatsApp pelapor tidak valid (bukan standar Indonesia)."
+        );
+      }
+    } else if (!emailVerified) {
+      trustScore -= 5;
+    }
+    if (emailVerified) {
+      contactVerified = true;
+    }
   }
   trustScore = Math.max(10, Math.min(100, trustScore));
   const isSuspectedFake = trustScore < 50;
@@ -1342,80 +1351,10 @@ function maskPhoneNumber(rawPhone) {
   return `${prefix}-****-${suffix}`;
 }
 
-// server/whatsappOtp.ts
+// server/contactPhone.ts
 import crypto from "crypto";
-
-// server/runtimeEnv.ts
-function isVercelRuntime(env = process.env) {
-  const raw = (env.VERCEL || "").trim().toLowerCase();
-  return Boolean(raw && raw !== "0" && raw !== "false");
-}
-function resolveDeploymentEnvironment(env = process.env) {
-  const rawVercelEnv = (env.VERCEL_ENV || "").trim().toLowerCase();
-  const onVercel = isVercelRuntime(env);
-  if (rawVercelEnv === "production") return "production";
-  if (rawVercelEnv === "preview") return "preview";
-  if (rawVercelEnv === "development") return "development";
-  if (onVercel) {
-    return "unknown";
-  }
-  if (rawVercelEnv !== "") {
-    return "unknown";
-  }
-  const rawNodeEnv = (env.NODE_ENV || "").trim().toLowerCase();
-  return rawNodeEnv === "production" ? "production" : "development";
-}
-function isHardenedCloudRuntime(env = process.env) {
-  const rawNodeEnv = (env.NODE_ENV || "").trim().toLowerCase();
-  return rawNodeEnv === "production" || isVercelRuntime(env);
-}
-function getDeploymentEnvironmentDetails(env = process.env) {
-  const onVercel = isVercelRuntime(env);
-  const environment = resolveDeploymentEnvironment(env);
-  const vercelEnv = (env.VERCEL_ENV || "").trim() || null;
-  const nodeEnv = (env.NODE_ENV || "").trim() || null;
-  const gitBranch = (env.VERCEL_GIT_COMMIT_REF || "").trim() || null;
-  return {
-    environment,
-    isVercel: onVercel,
-    isHardenedCloudRuntime: isHardenedCloudRuntime(env),
-    vercelEnv,
-    nodeEnv,
-    gitBranch
-  };
-}
-
-// server/whatsappOtp.ts
 var EPHEMERAL_DEV_SECRET = crypto.randomBytes(32).toString("hex");
-var devSimulationInbox = /* @__PURE__ */ new Map();
-function isProductionRuntime() {
-  return isHardenedCloudRuntime();
-}
-function getOtpConfigValues() {
-  const ttlSeconds = Math.min(900, Math.max(60, Number(process.env.OTP_TTL_SECONDS) || 300));
-  const resendCooldownSeconds = Math.min(
-    300,
-    Math.max(15, Number(process.env.OTP_RESEND_COOLDOWN_SECONDS) || 60)
-  );
-  const maxAttempts = Math.min(10, Math.max(3, Number(process.env.OTP_MAX_ATTEMPTS) || 5));
-  const maxSendsPerWindow = Math.min(
-    10,
-    Math.max(1, Number(process.env.OTP_MAX_SENDS_PER_WINDOW) || 3)
-  );
-  const windowMs = 15 * 60 * 1e3;
-  const grantTtlMs = 15 * 60 * 1e3;
-  const ipMaxSendsPerWindow = Math.max(maxSendsPerWindow * 3, 10);
-  return {
-    ttlSeconds,
-    resendCooldownSeconds,
-    maxAttempts,
-    maxSendsPerWindow,
-    ipMaxSendsPerWindow,
-    windowMs,
-    grantTtlMs
-  };
-}
-function getOtpHashSecret() {
+function getPhoneHashSecret() {
   const envSecret = process.env.OTP_HASH_SECRET?.trim();
   if (envSecret && envSecret.length >= 16) {
     return envSecret;
@@ -1446,11 +1385,14 @@ function decryptContactPhone(stored) {
     return trimmed;
   }
   const parts = trimmed.split(":");
-  if (parts.length !== 5) return null;
+  if (parts.length !== 5 || !/^[0-9a-f]{24}$/i.test(parts[2]) || !/^[0-9a-f]{32}$/i.test(parts[3]) || !/^[0-9a-f]+$/i.test(parts[4]) || parts[4].length % 2 !== 0) {
+    return null;
+  }
   try {
     const iv = Buffer.from(parts[2], "hex");
     const tag = Buffer.from(parts[3], "hex");
     const ciphertext = Buffer.from(parts[4], "hex");
+    if (iv.length !== 12 || tag.length !== 16 || ciphertext.length === 0) return null;
     const key = getContactEncryptionKey();
     const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAuthTag(tag);
@@ -1492,14 +1434,7 @@ function maskE164Phone(e164OrRaw) {
   return `${prefix}${"*".repeat(hiddenLen)}${suffix}`;
 }
 function hashNormalizedPhone(e164Phone) {
-  return crypto.createHmac("sha256", getOtpHashSecret()).update(`cigap-phone-e164:${e164Phone}`, "utf8").digest("hex");
-}
-function generateSecureSixDigitOtp() {
-  return String(crypto.randomInt(0, 1e6)).padStart(6, "0");
-}
-function computeOtpHmac(params) {
-  const payload = `cigap-otp-v1:${params.challengeId}:${params.phoneHash}:${params.purpose}:${params.otpCode}`;
-  return crypto.createHmac("sha256", getOtpHashSecret()).update(payload, "utf8").digest("hex");
+  return crypto.createHmac("sha256", getPhoneHashSecret()).update(`cigap-phone-e164:${e164Phone}`, "utf8").digest("hex");
 }
 function timingSafeHexEquals(a, b) {
   if (!a || !b || a.length !== b.length) return false;
@@ -1512,603 +1447,509 @@ function timingSafeHexEquals(a, b) {
     return false;
   }
 }
-function createSignedVerificationGrant(params) {
-  const nonce = crypto.randomBytes(12).toString("hex");
-  const payloadObj = {
+
+// server/emailOtp.ts
+import crypto2 from "crypto";
+import nodemailer from "nodemailer";
+
+// server/runtimeEnv.ts
+function isVercelRuntime(env = process.env) {
+  const raw = (env.VERCEL || "").trim().toLowerCase();
+  return Boolean(raw && raw !== "0" && raw !== "false");
+}
+function resolveDeploymentEnvironment(env = process.env) {
+  const rawVercelEnv = (env.VERCEL_ENV || "").trim().toLowerCase();
+  const onVercel = isVercelRuntime(env);
+  if (rawVercelEnv === "production") return "production";
+  if (rawVercelEnv === "preview") return "preview";
+  if (rawVercelEnv === "development") return "development";
+  if (onVercel) {
+    return "unknown";
+  }
+  if (rawVercelEnv !== "") {
+    return "unknown";
+  }
+  const rawNodeEnv = (env.NODE_ENV || "").trim().toLowerCase();
+  return rawNodeEnv === "production" ? "production" : "development";
+}
+function isHardenedCloudRuntime(env = process.env) {
+  const rawNodeEnv = (env.NODE_ENV || "").trim().toLowerCase();
+  return rawNodeEnv === "production" || isVercelRuntime(env);
+}
+function getDeploymentEnvironmentDetails(env = process.env) {
+  const onVercel = isVercelRuntime(env);
+  const environment = resolveDeploymentEnvironment(env);
+  const vercelEnv = (env.VERCEL_ENV || "").trim() || null;
+  const nodeEnv = (env.NODE_ENV || "").trim() || null;
+  const gitBranch = (env.VERCEL_GIT_COMMIT_REF || "").trim() || null;
+  return {
+    environment,
+    isVercel: onVercel,
+    isHardenedCloudRuntime: isHardenedCloudRuntime(env),
+    vercelEnv,
+    nodeEnv,
+    gitBranch
+  };
+}
+
+// server/emailOtp.ts
+var EPHEMERAL_FALLBACK_SECRET = crypto2.randomBytes(32).toString("hex");
+var ALLOWED_GMAIL_SMTP_HOST = "smtp.gmail.com";
+var REQUIRED_GMAIL_SMTP_PORT = 465;
+function isEmailOtpProductionRuntime() {
+  return isHardenedCloudRuntime();
+}
+function getEmailOtpConfigValues() {
+  const ttlSeconds = Math.min(
+    900,
+    Math.max(60, Number(process.env.EMAIL_OTP_TTL_SECONDS || process.env.OTP_TTL_SECONDS) || 300)
+  );
+  const resendCooldownSeconds = Math.min(
+    300,
+    Math.max(
+      15,
+      Number(
+        process.env.EMAIL_OTP_RESEND_COOLDOWN_SECONDS || process.env.OTP_RESEND_COOLDOWN_SECONDS
+      ) || 60
+    )
+  );
+  const maxAttempts = Math.min(
+    10,
+    Math.max(3, Number(process.env.EMAIL_OTP_MAX_ATTEMPTS || process.env.OTP_MAX_ATTEMPTS) || 5)
+  );
+  const maxSendsPerWindow = Math.min(
+    10,
+    Math.max(
+      1,
+      Number(process.env.EMAIL_OTP_MAX_SENDS_PER_WINDOW || process.env.OTP_MAX_SENDS_PER_WINDOW) || 3
+    )
+  );
+  const windowMs = 15 * 60 * 1e3;
+  return {
+    ttlSeconds,
+    resendCooldownSeconds,
+    maxAttempts,
+    maxSendsPerWindow,
+    ipMaxSendsPerWindow: Math.max(maxSendsPerWindow * 3, 10),
+    windowMs,
+    grantTtlMs: 15 * 60 * 1e3
+  };
+}
+function normalizeEmailAddress(raw) {
+  if (typeof raw !== "string") return null;
+  const email = raw.trim().toLowerCase();
+  const forbiddenCharacters = ["<", ">", "(", ")", ",", ";", ":", '"', "[", "]", "\\"];
+  if (!email || email.length > 254 || /\s/.test(email) || forbiddenCharacters.some((character) => email.includes(character))) {
+    return null;
+  }
+  const firstAt = email.indexOf("@");
+  if (firstAt <= 0 || firstAt !== email.lastIndexOf("@")) return null;
+  const local = email.slice(0, firstAt);
+  const domain = email.slice(firstAt + 1);
+  if (!local || local.length > 64 || !domain || domain.length > 253) return null;
+  if (local.startsWith(".") || local.endsWith(".") || local.includes("..")) return null;
+  const labels = domain.split(".");
+  if (labels.length < 2) return null;
+  if (labels.some(
+    (label) => !label || label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)
+  )) {
+    return null;
+  }
+  return email;
+}
+function normalizeGmailAppPassword(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/\s+/g, "");
+}
+function maskEmailAddress(raw) {
+  const email = normalizeEmailAddress(raw);
+  if (!email) return "***";
+  const [local, domain] = email.split("@");
+  const visible = local.length <= 2 ? local.slice(0, 1) : `${local.slice(0, 2)}`;
+  return `${visible}***@${domain}`;
+}
+function getOtpHashSecret() {
+  const configured = process.env.OTP_HASH_SECRET?.trim();
+  if (configured && configured.length >= 32) return configured;
+  return EPHEMERAL_FALLBACK_SECRET;
+}
+function getEmailEncryptionKey() {
+  const configured = process.env.CIGAP_EMAIL_ENCRYPTION_KEY?.trim() || process.env.OTP_HASH_SECRET?.trim() || EPHEMERAL_FALLBACK_SECRET;
+  return crypto2.createHash("sha256").update(`cigap-email-encryption-v1:${configured}`, "utf8").digest();
+}
+function hashNormalizedEmail(normalizedEmail) {
+  const email = normalizeEmailAddress(normalizedEmail);
+  if (!email) throw new Error("Alamat email tidak valid untuk proses hashing.");
+  return crypto2.createHmac("sha256", getOtpHashSecret()).update(`cigap-email-address-v1:${email}`, "utf8").digest("hex");
+}
+function encryptContactEmail(plainEmail) {
+  if (typeof plainEmail === "string" && plainEmail.trim().startsWith("enc:v1:")) {
+    return plainEmail.trim();
+  }
+  const email = normalizeEmailAddress(plainEmail);
+  if (!email) return void 0;
+  const iv = crypto2.randomBytes(12);
+  const cipher = crypto2.createCipheriv("aes-256-gcm", getEmailEncryptionKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(email, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
+}
+function generateEmailOtpCode() {
+  return String(crypto2.randomInt(0, 1e6)).padStart(6, "0");
+}
+function computeEmailOtpHmac(params) {
+  const payload = [
+    "cigap-email-otp-v1",
+    params.challengeId,
+    params.recipientHash,
+    params.purpose,
+    params.otpCode
+  ].join(":");
+  return crypto2.createHmac("sha256", getOtpHashSecret()).update(payload, "utf8").digest("hex");
+}
+function timingSafeEmailOtpHashEquals(candidate, expected) {
+  if (typeof candidate !== "string" || typeof expected !== "string" || !/^[0-9a-f]{64}$/i.test(candidate) || !/^[0-9a-f]{64}$/i.test(expected)) {
+    return false;
+  }
+  const a = Buffer.from(candidate, "hex");
+  const b = Buffer.from(expected, "hex");
+  return a.length === b.length && crypto2.timingSafeEqual(a, b);
+}
+function createSignedEmailVerificationGrant(params) {
+  const payloadObject = {
     cid: params.challengeId,
-    ph: params.phoneHash,
+    rh: params.recipientHash,
     pur: params.purpose,
     vat: params.verifiedAt,
     exp: params.expiresAtMs,
-    n: nonce
+    n: crypto2.randomBytes(12).toString("hex")
   };
-  const encodedPayload = Buffer.from(JSON.stringify(payloadObj), "utf8").toString("base64url");
-  const signature = crypto.createHmac("sha256", getOtpHashSecret()).update(`cigap-otp-grant-v1:${encodedPayload}`, "utf8").digest("base64url");
+  const encodedPayload = Buffer.from(JSON.stringify(payloadObject), "utf8").toString("base64url");
+  const signature = crypto2.createHmac("sha256", getOtpHashSecret()).update(`cigap-email-otp-grant-v1:${encodedPayload}`, "utf8").digest("base64url");
   const grantToken = `${encodedPayload}.${signature}`;
-  const grantTokenHash = crypto.createHash("sha256").update(grantToken, "utf8").digest("hex");
-  return { grantToken, grantTokenHash };
+  return {
+    grantToken,
+    grantTokenHash: crypto2.createHash("sha256").update(grantToken, "utf8").digest("hex")
+  };
 }
-function verifySignedVerificationGrant(grantToken) {
-  if (!grantToken || typeof grantToken !== "string") return { valid: false };
+function verifySignedEmailVerificationGrant(grantToken) {
+  if (typeof grantToken !== "string" || !grantToken.trim()) return { valid: false };
   const parts = grantToken.trim().split(".");
-  if (parts.length !== 2) return { valid: false };
-  const [encodedPayload, providedSig] = parts;
-  if (!encodedPayload || !providedSig) return { valid: false };
-  const expectedSig = crypto.createHmac("sha256", getOtpHashSecret()).update(`cigap-otp-grant-v1:${encodedPayload}`, "utf8").digest("base64url");
-  const sigA = Buffer.from(providedSig, "utf8");
-  const sigB = Buffer.from(expectedSig, "utf8");
-  if (sigA.length !== sigB.length || !crypto.timingSafeEqual(sigA, sigB)) {
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return { valid: false };
+  const [encodedPayload, providedSignature] = parts;
+  const expectedSignature = crypto2.createHmac("sha256", getOtpHashSecret()).update(`cigap-email-otp-grant-v1:${encodedPayload}`, "utf8").digest("base64url");
+  const provided = Buffer.from(providedSignature, "utf8");
+  const expected = Buffer.from(expectedSignature, "utf8");
+  if (provided.length !== expected.length || !crypto2.timingSafeEqual(provided, expected)) {
     return { valid: false };
   }
   try {
-    const parsed = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8"));
-    if (!parsed.cid || !parsed.ph || !parsed.pur || !parsed.vat || typeof parsed.exp !== "number") {
+    const payload = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8"));
+    if (typeof payload.cid !== "string" || !payload.cid || typeof payload.rh !== "string" || !/^[0-9a-f]{64}$/.test(payload.rh) || payload.pur !== "report_submission" && payload.pur !== "contact_verification" || typeof payload.vat !== "string" || typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || typeof payload.n !== "string" || !payload.n) {
       return { valid: false };
     }
-    if (Date.now() > parsed.exp) {
-      return { valid: false };
-    }
-    const grantTokenHash = crypto.createHash("sha256").update(grantToken.trim(), "utf8").digest("hex");
+    if (Date.now() > payload.exp) return { valid: false };
     return {
       valid: true,
-      challengeId: parsed.cid,
-      phoneHash: parsed.ph,
-      purpose: parsed.pur,
-      verifiedAt: parsed.vat,
-      expiresAtMs: parsed.exp,
-      grantTokenHash
+      challengeId: payload.cid,
+      recipientHash: payload.rh,
+      purpose: payload.pur,
+      verifiedAt: payload.vat,
+      expiresAtMs: payload.exp,
+      grantTokenHash: crypto2.createHash("sha256").update(grantToken.trim(), "utf8").digest("hex")
     };
   } catch {
     return { valid: false };
   }
 }
-function getWhatsAppOtpRuntimeStatus() {
-  const isProd = isProductionRuntime();
-  const cfg = getOtpConfigValues();
-  const configuredProvider = (process.env.WHATSAPP_PROVIDER || "meta_cloud_api").trim().toLowerCase();
-  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN?.trim() || "";
-  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim() || "";
-  const businessAccountId = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID?.trim() || "";
-  const templateName = process.env.WHATSAPP_OTP_TEMPLATE_NAME?.trim() || "";
-  const templateLanguage = (process.env.WHATSAPP_OTP_TEMPLATE_LANGUAGE || "id").trim() || "id";
-  const graphApiVersion = getSafeGraphApiVersion();
+function readGmailSmtpEnv() {
+  const host = (process.env.GMAIL_SMTP_HOST || "").trim().toLowerCase();
+  const portRaw = (process.env.GMAIL_SMTP_PORT || "").trim();
+  const port = /^\d+$/.test(portRaw) ? Number(portRaw) : NaN;
+  const secureRaw = (process.env.GMAIL_SMTP_SECURE || "").trim().toLowerCase();
+  const userRaw = (process.env.GMAIL_SMTP_USER || "").trim();
+  const normalizedUser = normalizeEmailAddress(userRaw);
+  const appPassword = normalizeGmailAppPassword(process.env.GMAIL_SMTP_APP_PASSWORD);
+  const errors = [];
+  if (!host) {
+    errors.push("GMAIL_SMTP_HOST belum dikonfigurasi (wajib smtp.gmail.com).");
+  } else if (host !== ALLOWED_GMAIL_SMTP_HOST) {
+    errors.push(`GMAIL_SMTP_HOST tidak valid (wajib ${ALLOWED_GMAIL_SMTP_HOST}).`);
+  }
+  if (!portRaw || !Number.isInteger(port) || port !== REQUIRED_GMAIL_SMTP_PORT) {
+    errors.push(`GMAIL_SMTP_PORT tidak valid (wajib ${REQUIRED_GMAIL_SMTP_PORT}).`);
+  }
+  if (secureRaw !== "true") {
+    errors.push('GMAIL_SMTP_SECURE wajib bernilai "true".');
+  }
+  if (!userRaw) {
+    errors.push("GMAIL_SMTP_USER belum dikonfigurasi di server.");
+  } else if (!normalizedUser) {
+    errors.push("Format alamat email pada GMAIL_SMTP_USER tidak valid.");
+  }
+  if (!appPassword) {
+    errors.push("GMAIL_SMTP_APP_PASSWORD belum dikonfigurasi di server.");
+  } else if (appPassword.length < 16) {
+    errors.push("GMAIL_SMTP_APP_PASSWORD tidak valid (Google App Password minimal 16 karakter).");
+  }
+  if (errors.length > 0 || !normalizedUser) {
+    return {
+      config: null,
+      errors,
+      smtpUserConfigured: Boolean(normalizedUser)
+    };
+  }
+  return {
+    config: {
+      host,
+      port,
+      secure: true,
+      user: normalizedUser,
+      appPassword,
+      fromHeader: `CiGap <${normalizedUser}>`
+    },
+    errors: [],
+    smtpUserConfigured: true
+  };
+}
+function getEmailOtpRuntimeStatus() {
+  const isProduction = isEmailOtpProductionRuntime();
+  const providerSetting = (process.env.EMAIL_OTP_PROVIDER || "").trim().toLowerCase();
+  const smtpEnv = readGmailSmtpEnv();
   const otpHashSecret = process.env.OTP_HASH_SECRET?.trim() || "";
+  const emailEncryptionKey = process.env.CIGAP_EMAIL_ENCRYPTION_KEY?.trim() || "";
   const phoneEncryptionKey = process.env.CIGAP_PHONE_ENCRYPTION_KEY?.trim() || "";
-  const liveTemplateApproved = Boolean(
-    cachedMetaVerification && Date.now() < cachedMetaVerification.expiresAtMs && cachedMetaVerification.result.liveApprovedAuthenticationTemplate
-  );
   const persistentDbReady = Boolean(process.env.DATABASE_URL?.trim()) && process.env.CIGAP_STORAGE_DRIVER?.trim().toLowerCase() === "postgres";
   const missingRequirements = [];
-  if (!accessToken) missingRequirements.push("WHATSAPP_ACCESS_TOKEN belum dikonfigurasi di server");
-  if (!phoneNumberId || !/^\d+$/.test(phoneNumberId)) {
-    missingRequirements.push("WHATSAPP_PHONE_NUMBER_ID belum dikonfigurasi atau tidak valid");
-  }
-  if (!businessAccountId || !/^\d+$/.test(businessAccountId)) {
-    missingRequirements.push("WHATSAPP_BUSINESS_ACCOUNT_ID belum dikonfigurasi atau tidak valid");
-  }
-  if (!templateName) {
-    missingRequirements.push("WHATSAPP_OTP_TEMPLATE_NAME (kategori AUTHENTICATION) belum diisi");
-  }
-  if (otpHashSecret.length < 32) {
-    missingRequirements.push("OTP_HASH_SECRET (minimal 32 karakter acak) belum dikonfigurasi");
-  }
-  if (phoneEncryptionKey.length < 32) {
+  if (!providerSetting) {
+    missingRequirements.push('EMAIL_OTP_PROVIDER belum dikonfigurasi (wajib "gmail_smtp").');
+  } else if (providerSetting !== "gmail_smtp") {
     missingRequirements.push(
-      "CIGAP_PHONE_ENCRYPTION_KEY (minimal 32 karakter acak terpisah) belum dikonfigurasi"
+      `EMAIL_OTP_PROVIDER wajib bernilai "gmail_smtp" (nilai saat ini "${providerSetting}" tidak didukung).`
+    );
+  }
+  missingRequirements.push(...smtpEnv.errors);
+  if (otpHashSecret.length < 32) {
+    missingRequirements.push("OTP_HASH_SECRET minimal 32 karakter acak belum dikonfigurasi.");
+  }
+  if (emailEncryptionKey.length < 32) {
+    missingRequirements.push(
+      "CIGAP_EMAIL_ENCRYPTION_KEY minimal 32 karakter acak terpisah belum dikonfigurasi."
+    );
+  } else if (otpHashSecret && emailEncryptionKey === otpHashSecret || phoneEncryptionKey && emailEncryptionKey === phoneEncryptionKey) {
+    missingRequirements.push(
+      "CIGAP_EMAIL_ENCRYPTION_KEY wajib berbeda dari OTP_HASH_SECRET dan CIGAP_PHONE_ENCRYPTION_KEY."
     );
   }
   if (!persistentDbReady) {
     missingRequirements.push(
-      "Penyimpanan challenge PostgreSQL persisten belum aktif (DATABASE_URL + CIGAP_STORAGE_DRIVER=postgres)"
+      "Penyimpanan OTP Email PostgreSQL persisten belum aktif (DATABASE_URL + CIGAP_STORAGE_DRIVER=postgres)."
     );
   }
-  const realMetaCredsPresent = Boolean(accessToken) && /^\d+$/.test(phoneNumberId) && /^\d+$/.test(businessAccountId) && Boolean(templateName) && otpHashSecret.length >= 32 && phoneEncryptionKey.length >= 32;
-  const realWhatsAppReady = configuredProvider === "meta_cloud_api" && realMetaCredsPresent && persistentDbReady;
-  if (realWhatsAppReady) {
+  const realGmailSmtpReady = missingRequirements.length === 0 && smtpEnv.config !== null;
+  if (realGmailSmtpReady) {
     return {
-      mode: "real_whatsapp",
-      provider: "meta_cloud_api",
-      isProduction: isProd,
-      isSimulation: false,
-      realWhatsAppReady: true,
-      persistentDbReady,
-      templateApproved: liveTemplateApproved,
-      templateNameConfigured: Boolean(templateName),
-      templateLanguage,
-      graphApiVersion,
-      ttlSeconds: cfg.ttlSeconds,
-      resendCooldownSeconds: cfg.resendCooldownSeconds,
-      maxAttempts: cfg.maxAttempts,
-      maxSendsPerWindow: cfg.maxSendsPerWindow,
+      mode: "real_gmail_smtp",
+      provider: "gmail_smtp",
+      isProduction,
+      realGmailSmtpReady: true,
+      persistentDbReady: true,
+      smtpUserConfigured: true,
+      ...getEmailOtpConfigValues(),
       missingRequirements: [],
-      statusMessage: "WhatsApp Business Cloud API aktif dengan template Authentication resmi Meta."
-    };
-  }
-  if (isProd) {
-    return {
-      mode: "unconfigured_blocked",
-      provider: "meta_cloud_api",
-      isProduction: true,
-      isSimulation: false,
-      realWhatsAppReady: false,
-      persistentDbReady,
-      templateApproved: liveTemplateApproved,
-      templateNameConfigured: Boolean(templateName),
-      templateLanguage,
-      graphApiVersion,
-      ttlSeconds: cfg.ttlSeconds,
-      resendCooldownSeconds: cfg.resendCooldownSeconds,
-      maxAttempts: cfg.maxAttempts,
-      maxSendsPerWindow: cfg.maxSendsPerWindow,
-      missingRequirements,
-      statusMessage: "Verifikasi OTP WhatsApp Production belum aktif karena prasyarat Meta Cloud API atau database PostgreSQL persisten belum lengkap. Warga tetap dapat melapor tanpa OTP."
+      statusMessage: "Konfigurasi Email OTP melalui Gmail SMTP dan PostgreSQL persisten telah tersedia di server."
     };
   }
   return {
-    mode: "dev_mock",
-    provider: "mock_dev",
-    isProduction: false,
-    isSimulation: true,
-    realWhatsAppReady: false,
+    mode: "unconfigured_blocked",
+    provider: "gmail_smtp",
+    isProduction,
+    realGmailSmtpReady: false,
     persistentDbReady,
-    templateApproved: liveTemplateApproved,
-    templateNameConfigured: Boolean(templateName),
-    templateLanguage,
-    graphApiVersion,
-    ttlSeconds: cfg.ttlSeconds,
-    resendCooldownSeconds: cfg.resendCooldownSeconds,
-    maxAttempts: cfg.maxAttempts,
-    maxSendsPerWindow: cfg.maxSendsPerWindow,
+    smtpUserConfigured: smtpEnv.smtpUserConfigured,
+    ...getEmailOtpConfigValues(),
     missingRequirements,
-    statusMessage: "Mode Simulasi OTP aktif khusus pengembangan/Live Preview. Pesan WhatsApp sungguhan TIDAK dikirim hingga kredensial Meta Cloud API, template AUTHENTICATION APPROVED, dan PostgreSQL persisten aktif."
+    statusMessage: "Layanan Email OTP belum dapat mengirim kode karena konfigurasi Gmail SMTP, kunci enkripsi, atau PostgreSQL persisten di server belum lengkap."
   };
 }
-var cachedMetaVerification = null;
-function getSafeGraphApiVersion() {
-  const rawVersion = (process.env.META_GRAPH_API_VERSION || "v21.0").trim() || "v21.0";
-  return /^v\d+\.\d+$/.test(rawVersion) ? rawVersion : "v21.0";
-}
-async function verifyMetaCredentialsAndTemplateLive(options = {}) {
-  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN?.trim() || "";
-  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim() || "";
-  const wabaId = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID?.trim() || "";
-  const templateName = process.env.WHATSAPP_OTP_TEMPLATE_NAME?.trim() || "";
-  const templateLanguage = (process.env.WHATSAPP_OTP_TEMPLATE_LANGUAGE || "id").trim() || "id";
-  const graphApiVersion = getSafeGraphApiVersion();
-  const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
-  if (!accessToken) {
-    return {
-      checkedAt,
-      graphApiVersion,
-      tokenStatus: "NOT CONFIGURED",
-      tokenDetail: "WHATSAPP_ACCESS_TOKEN (System User Token) belum dikonfigurasi pada server.",
-      tokenPermissions: [],
-      phoneNumberStatus: phoneNumberId && /^\d+$/.test(phoneNumberId) ? "NEEDS REVIEW" : "NOT CONFIGURED",
-      phoneNumberDetail: phoneNumberId ? "WHATSAPP_PHONE_NUMBER_ID terisi tetapi belum dapat diverifikasi tanpa System User Token." : "WHATSAPP_PHONE_NUMBER_ID belum dikonfigurasi.",
-      templateStatus: templateName ? "NEEDS REVIEW" : "NOT CONFIGURED",
-      templateDetail: templateName ? "Template Authentication belum dapat diverifikasi ke Meta Graph API karena access token belum dikonfigurasi." : "WHATSAPP_OTP_TEMPLATE_NAME belum dikonfigurasi.",
-      liveApprovedAuthenticationTemplate: false
-    };
-  }
-  const fingerprint = crypto.createHash("sha256").update(
-    `${graphApiVersion}:${phoneNumberId}:${wabaId}:${templateName}:${templateLanguage}:${crypto.createHash("sha256").update(accessToken).digest("hex")}`
-  ).digest("hex");
-  if (!options.forceRefresh && !options.fetchImpl && cachedMetaVerification && cachedMetaVerification.fingerprint === fingerprint && Date.now() < cachedMetaVerification.expiresAtMs) {
-    return cachedMetaVerification.result;
-  }
-  const doFetch = options.fetchImpl || fetch;
-  const authHeaders = {
-    Authorization: `Bearer ${accessToken}`,
-    Accept: "application/json"
+function buildCigapOtpEmailContent(otpCode, ttlMinutes) {
+  const safeOtpCode = otpCode.replace(/\D/g, "").slice(0, 6);
+  const safeTtlMinutes = Math.max(1, Math.min(15, Math.round(ttlMinutes)));
+  const html = [
+    "<!DOCTYPE html>",
+    '<html lang="id">',
+    '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>',
+    `<body style="margin:0;padding:0;background-color:#f4f7f6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#1e293b;">`,
+    '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:24px 12px;">',
+    '<tr><td align="center">',
+    '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:540px;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;overflow:hidden;">',
+    '<tr><td style="background:#0f172a;padding:20px 28px;color:#ffffff;">',
+    '<div style="font-size:18px;font-weight:800;letter-spacing:0.3px;">CiGap</div>',
+    '<div style="font-size:12px;color:#cbd5e1;margin-top:2px;">Lapor Warga CiGap Ciputat</div>',
+    "</td></tr>",
+    '<tr><td style="padding:28px;">',
+    '<p style="margin:0 0 14px;font-size:14px;line-height:1.6;color:#0f172a;font-weight:600;">Halo,</p>',
+    '<p style="margin:0 0 18px;font-size:14px;line-height:1.6;color:#334155;">Kami menerima permintaan verifikasi alamat email untuk pengiriman laporan melalui CiGap (Lapor Warga CiGap Ciputat).</p>',
+    '<p style="margin:0 0 10px;font-size:13px;font-weight:600;color:#475569;">Kode verifikasi email Anda:</p>',
+    `<div style="margin:0 0 20px;padding:18px 20px;background:#f1f5f9;border:1px solid #cbd5e1;border-radius:12px;text-align:center;font-family:'Courier New',Courier,monospace;font-size:32px;font-weight:800;letter-spacing:10px;color:#0f172a;">${safeOtpCode}</div>`,
+    `<p style="margin:0 0 12px;font-size:14px;line-height:1.6;color:#334155;">Kode berlaku selama <strong>${safeTtlMinutes} menit</strong>.</p>`,
+    '<p style="margin:0 0 12px;font-size:13px;line-height:1.6;color:#b91c1c;font-weight:600;">Jangan berikan kode ini kepada siapa pun.</p>',
+    '<p style="margin:0 0 18px;font-size:13px;line-height:1.6;color:#64748b;">Apabila Anda tidak merasa meminta verifikasi ini, abaikan email tersebut.</p>',
+    '<p style="margin:0;font-size:14px;line-height:1.6;color:#334155;">Terima kasih.</p>',
+    "</td></tr>",
+    '<tr><td style="padding:16px 28px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:12px;color:#64748b;line-height:1.6;">',
+    "<strong>Tim CiGap</strong><br>Lapor Warga CiGap Ciputat",
+    "</td></tr>",
+    "</table>",
+    "</td></tr>",
+    "</table>",
+    "</body>",
+    "</html>"
+  ].join("");
+  const text = [
+    "Halo,",
+    "",
+    "Kami menerima permintaan verifikasi alamat email untuk pengiriman laporan melalui CiGap (Lapor Warga CiGap Ciputat).",
+    "",
+    "Kode verifikasi email Anda:",
+    "",
+    safeOtpCode,
+    "",
+    `Kode berlaku selama ${safeTtlMinutes} menit.`,
+    "",
+    "Jangan berikan kode ini kepada siapa pun.",
+    "",
+    "Apabila Anda tidak merasa meminta verifikasi ini, abaikan email tersebut.",
+    "",
+    "Terima kasih.",
+    "",
+    "Tim CiGap",
+    "Lapor Warga CiGap Ciputat"
+  ].join("\n");
+  return {
+    subject: "Kode Verifikasi Email \u2014 CiGap",
+    html,
+    text
   };
-  let tokenStatus = "NEEDS REVIEW";
-  let tokenDetail = "Belum dapat memverifikasi System User Token.";
-  let tokenPermissions = [];
-  let phoneNumberStatus = "NOT CONFIGURED";
-  let phoneNumberDetail = "WHATSAPP_PHONE_NUMBER_ID belum dikonfigurasi.";
-  let displayPhoneNumber;
-  let verifiedName;
-  let templateStatus = "NOT CONFIGURED";
-  let templateDetail = "WHATSAPP_OTP_TEMPLATE_NAME atau WHATSAPP_BUSINESS_ACCOUNT_ID belum dikonfigurasi.";
-  let templateActualStatus;
-  let templateActualCategory;
-  let templateActualLanguage;
-  let templateHasOtpComponent;
-  let templateCodeExpirationMinutes;
-  let liveApprovedAuthenticationTemplate = false;
-  if (!phoneNumberId) {
-    phoneNumberStatus = "NOT CONFIGURED";
-    phoneNumberDetail = "WHATSAPP_PHONE_NUMBER_ID belum diisi.";
-  } else if (!/^\d+$/.test(phoneNumberId)) {
-    phoneNumberStatus = "INVALID";
-    phoneNumberDetail = "Format WHATSAPP_PHONE_NUMBER_ID tidak valid (harus berupa angka ID Meta).";
-  } else {
-    try {
-      const phoneUrl = `https://graph.facebook.com/${graphApiVersion}/${phoneNumberId}?fields=id,display_phone_number,verified_name,quality_rating,status`;
-      const phoneRes = await doFetch(phoneUrl, {
-        method: "GET",
-        headers: authHeaders,
-        signal: AbortSignal.timeout(8e3)
-      });
-      const phoneJson = await phoneRes.json().catch(() => ({}));
-      if (phoneRes.ok && phoneJson.id) {
-        tokenStatus = "READY";
-        tokenDetail = "System User Access Token diterima oleh Meta Graph API.";
-        phoneNumberStatus = "READY";
-        displayPhoneNumber = phoneJson.display_phone_number;
-        verifiedName = phoneJson.verified_name;
-        phoneNumberDetail = `Phone Number ID valid (${phoneJson.verified_name || "WhatsApp Business"}${phoneJson.display_phone_number ? ` \xB7 ${phoneJson.display_phone_number}` : ""}).`;
-      } else {
-        const errCode = phoneJson?.error?.code;
-        if (errCode === 190 || phoneRes.status === 401) {
-          tokenStatus = "INVALID";
-          tokenDetail = "WHATSAPP_ACCESS_TOKEN tidak valid atau kedaluwarsa (OAuthException 190).";
-          phoneNumberStatus = "NEEDS REVIEW";
-          phoneNumberDetail = "Tidak dapat memverifikasi Phone Number ID karena access token ditolak.";
-        } else {
-          tokenStatus = "NEEDS REVIEW";
-          tokenDetail = `Meta Graph API menolak akses ke Phone Number ID (HTTP ${phoneRes.status}${errCode ? ` / kode ${errCode}` : ""}). Periksa izin aset System User.`;
-          phoneNumberStatus = "INVALID";
-          phoneNumberDetail = `Phone Number ID tidak dapat diakses atau tidak ditemukan pada WABA terkait (HTTP ${phoneRes.status}).`;
-        }
-      }
-    } catch {
-      tokenStatus = "NEEDS REVIEW";
-      tokenDetail = "Gagal menghubungi Meta Graph API (timeout/jaringan) saat memverifikasi token.";
-      phoneNumberStatus = "NEEDS REVIEW";
-      phoneNumberDetail = "Gagal menjangkau Meta Graph API untuk memverifikasi Phone Number ID.";
-    }
-  }
-  if (tokenStatus !== "INVALID") {
-    try {
-      const permUrl = `https://graph.facebook.com/${graphApiVersion}/me/permissions`;
-      const permRes = await doFetch(permUrl, {
-        method: "GET",
-        headers: authHeaders,
-        signal: AbortSignal.timeout(6e3)
-      });
-      if (permRes.ok) {
-        const permJson = await permRes.json().catch(() => ({}));
-        tokenPermissions = (permJson.data || []).filter((p) => p.status === "granted" && typeof p.permission === "string").map((p) => p.permission);
-        if (tokenPermissions.length > 0) {
-          const hasMessaging = tokenPermissions.includes("whatsapp_business_messaging");
-          const hasManagement = tokenPermissions.includes("whatsapp_business_management");
-          if (!hasMessaging || !hasManagement) {
-            tokenStatus = "NEEDS REVIEW";
-            tokenDetail = `Izin token belum lengkap. Wajib memiliki whatsapp_business_messaging & whatsapp_business_management (terdeteksi: ${tokenPermissions.join(", ")}).`;
-          }
-        }
-      }
-    } catch {
-    }
-  }
-  if (!wabaId || !/^\d+$/.test(wabaId)) {
-    templateStatus = wabaId ? "INVALID" : "NOT CONFIGURED";
-    templateDetail = wabaId ? "WHATSAPP_BUSINESS_ACCOUNT_ID tidak valid (harus berupa ID numerik WABA)." : "WHATSAPP_BUSINESS_ACCOUNT_ID belum dikonfigurasi untuk pemeriksaan template.";
-  } else if (!templateName) {
-    templateStatus = "NOT CONFIGURED";
-    templateDetail = "WHATSAPP_OTP_TEMPLATE_NAME belum dikonfigurasi.";
-  } else if (tokenStatus === "INVALID") {
-    templateStatus = "INVALID";
-    templateDetail = "Template tidak dapat diverifikasi karena WHATSAPP_ACCESS_TOKEN tidak valid.";
-  } else {
-    try {
-      const tplUrl = new URL(
-        `https://graph.facebook.com/${graphApiVersion}/${wabaId}/message_templates`
-      );
-      tplUrl.searchParams.set("name", templateName);
-      tplUrl.searchParams.set("limit", "10");
-      const tplRes = await doFetch(tplUrl.toString(), {
-        method: "GET",
-        headers: authHeaders,
-        signal: AbortSignal.timeout(8e3)
-      });
-      const tplJson = await tplRes.json().catch(() => ({}));
-      if (!tplRes.ok) {
-        if (tplJson?.error?.code === 190 || tplRes.status === 401) {
-          tokenStatus = "INVALID";
-          tokenDetail = "WHATSAPP_ACCESS_TOKEN tidak valid atau kedaluwarsa saat membaca template.";
-        }
-        templateStatus = "INVALID";
-        templateDetail = `Meta Graph API gagal memuat template (HTTP ${tplRes.status}${tplJson?.error?.code ? ` / kode ${tplJson.error.code}` : ""}).`;
-      } else {
-        const candidates = (tplJson.data || []).filter((t) => t.name === templateName);
-        const exactMatch = candidates.find(
-          (t) => (t.language || "").toLowerCase() === templateLanguage.toLowerCase()
-        ) || candidates[0];
-        if (!exactMatch) {
-          templateStatus = "INVALID";
-          templateDetail = `Template "${templateName}" tidak ditemukan pada WABA ${wabaId}.`;
-        } else {
-          templateActualStatus = (exactMatch.status || "UNKNOWN").toUpperCase();
-          templateActualCategory = (exactMatch.category || "UNKNOWN").toUpperCase();
-          templateActualLanguage = exactMatch.language || "";
-          const components = Array.isArray(exactMatch.components) ? exactMatch.components : [];
-          const bodyComp = components.find((c) => (c.type || "").toUpperCase() === "BODY");
-          const footerComp = components.find((c) => (c.type || "").toUpperCase() === "FOOTER");
-          const buttonsComp = components.find((c) => (c.type || "").toUpperCase() === "BUTTONS");
-          const hasOtpButton = Boolean(
-            buttonsComp?.buttons?.some((b) => {
-              const bType = (b.type || "").toUpperCase();
-              const otpType = (b.otp_type || "").toUpperCase();
-              return bType === "OTP" || otpType === "COPY_CODE" || otpType === "ONE_TAP";
-            })
-          );
-          templateHasOtpComponent = Boolean(bodyComp) && (hasOtpButton || components.length > 0);
-          templateCodeExpirationMinutes = typeof footerComp?.code_expiration_minutes === "number" ? footerComp.code_expiration_minutes : null;
-          const languageMatches = templateActualLanguage.toLowerCase() === templateLanguage.toLowerCase();
-          if (templateActualCategory !== "AUTHENTICATION") {
-            templateStatus = "INVALID";
-            templateDetail = `Template "${templateName}" berkategori ${templateActualCategory}, bukan AUTHENTICATION. Sistem menolak menggunakan template marketing/utility untuk OTP.`;
-          } else if (!languageMatches) {
-            templateStatus = "INVALID";
-            templateDetail = `Bahasa template di Meta (${templateActualLanguage}) tidak cocok dengan WHATSAPP_OTP_TEMPLATE_LANGUAGE (${templateLanguage}).`;
-          } else if (templateActualStatus === "REJECTED" || templateActualStatus === "DISABLED" || templateActualStatus === "PAUSED" || templateActualStatus === "FLAGGED") {
-            templateStatus = "INVALID";
-            templateDetail = `Template "${templateName}" ditolak/dinonaktifkan oleh Meta (status: ${templateActualStatus}). Pengiriman OTP nyata diblokir.`;
-          } else if (templateActualStatus !== "APPROVED") {
-            templateStatus = "NEEDS REVIEW";
-            templateDetail = `Status aktual template "${templateName}" di Meta adalah ${templateActualStatus} (belum APPROVED). Pengiriman OTP nyata dinonaktifkan hingga disetujui Meta.`;
-          } else if (!templateHasOtpComponent) {
-            templateStatus = "NEEDS REVIEW";
-            templateDetail = `Template "${templateName}" berstatus APPROVED tetapi komponen OTP/COPY_CODE perlu diperiksa ulang di Meta Business Manager.`;
-          } else {
-            templateStatus = "READY";
-            liveApprovedAuthenticationTemplate = true;
-            templateDetail = `Template "${templateName}" terverifikasi LIVE di Meta: kategori AUTHENTICATION, bahasa ${templateActualLanguage}, status APPROVED${templateCodeExpirationMinutes ? `, TTL kode ${templateCodeExpirationMinutes} menit` : ""}.`;
-          }
-        }
-      }
-    } catch {
-      templateStatus = "NEEDS REVIEW";
-      templateDetail = "Gagal menjangkau Meta Graph API (timeout/jaringan) saat memeriksa template.";
-    }
-  }
-  const result = {
-    checkedAt,
-    graphApiVersion,
-    tokenStatus,
-    tokenDetail,
-    tokenPermissions,
-    phoneNumberStatus,
-    phoneNumberDetail,
-    displayPhoneNumber,
-    verifiedName,
-    templateStatus,
-    templateDetail,
-    templateActualStatus,
-    templateActualCategory,
-    templateActualLanguage,
-    templateHasOtpComponent,
-    templateCodeExpirationMinutes,
-    liveApprovedAuthenticationTemplate
-  };
-  if (!options.fetchImpl) {
-    cachedMetaVerification = {
-      fingerprint,
-      expiresAtMs: Date.now() + 6e4,
-      result
-    };
-  }
-  return result;
 }
-var WhatsAppCloudApiProvider = class {
-  name = "meta_cloud_api";
-  fetchImpl;
-  timeoutMs;
-  constructor(options = {}) {
-    this.fetchImpl = options.fetchImpl || fetch;
-    this.timeoutMs = options.timeoutMs || 1e4;
+function defaultCreateSmtpTransport(options) {
+  return nodemailer.createTransport({
+    host: options.host,
+    port: options.port,
+    secure: options.secure,
+    auth: options.auth,
+    connectionTimeout: options.connectionTimeout,
+    greetingTimeout: options.greetingTimeout,
+    socketTimeout: options.socketTimeout
+  });
+}
+function extractAddressList(list) {
+  if (!Array.isArray(list)) return [];
+  return list.map((entry) => typeof entry === "string" ? entry : entry?.address || "").map((addr) => normalizeEmailAddress(addr) || addr.trim().toLowerCase()).filter(Boolean);
+}
+var GmailSmtpEmailOtpProvider = class {
+  name = "gmail_smtp";
+  createTransportFn;
+  constructor(createTransportFn = defaultCreateSmtpTransport) {
+    this.createTransportFn = createTransportFn;
   }
   async sendAuthenticationOtp(params) {
-    const accessToken = process.env.WHATSAPP_ACCESS_TOKEN?.trim() || "";
-    const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim() || "";
-    const templateName = process.env.WHATSAPP_OTP_TEMPLATE_NAME?.trim() || "";
-    const templateLanguage = (process.env.WHATSAPP_OTP_TEMPLATE_LANGUAGE || "id").trim() || "id";
-    const safeVersion = getSafeGraphApiVersion();
-    if (!accessToken || !/^\d+$/.test(phoneNumberId) || !templateName) {
+    const recipientEmail = normalizeEmailAddress(params.email);
+    const smtpEnv = readGmailSmtpEnv();
+    if (!smtpEnv.config || !recipientEmail) {
       return {
         ok: false,
-        provider: "meta_cloud_api",
+        provider: "gmail_smtp",
         deliveryStatus: "failed",
-        errorCode: "WHATSAPP_CONFIG_INCOMPLETE",
-        safeErrorMessage: "Konfigurasi Meta WhatsApp Cloud API belum lengkap. Pengiriman OTP nyata dinonaktifkan."
+        apiDeliveryStatus: "failed",
+        errorCode: "SMTP_NOT_CONFIGURED",
+        safeErrorMessage: "Layanan pengiriman Email OTP melalui Gmail SMTP belum dikonfigurasi di server."
       };
     }
-    const liveCheck = await verifyMetaCredentialsAndTemplateLive({
-      fetchImpl: this.fetchImpl
+    const { subject, html, text } = buildCigapOtpEmailContent(params.otpCode, params.ttlMinutes);
+    const transporter = this.createTransportFn({
+      host: smtpEnv.config.host,
+      port: smtpEnv.config.port,
+      secure: smtpEnv.config.secure,
+      auth: {
+        user: smtpEnv.config.user,
+        pass: smtpEnv.config.appPassword
+      },
+      connectionTimeout: 1e4,
+      greetingTimeout: 1e4,
+      socketTimeout: 15e3
     });
-    if (liveCheck.tokenStatus === "INVALID") {
-      return {
-        ok: false,
-        provider: "meta_cloud_api",
-        deliveryStatus: "failed",
-        errorCode: "INVALID_ACCESS_TOKEN",
-        safeErrorMessage: "Kredensial layanan WhatsApp Cloud API tidak valid. Warga tetap dapat mengirim laporan tanpa verifikasi OTP."
-      };
-    }
-    if (!liveCheck.liveApprovedAuthenticationTemplate) {
-      return {
-        ok: false,
-        provider: "meta_cloud_api",
-        deliveryStatus: "failed",
-        errorCode: liveCheck.templateActualCategory && liveCheck.templateActualCategory !== "AUTHENTICATION" ? "TEMPLATE_INVALID_CATEGORY" : "TEMPLATE_NOT_APPROVED",
-        safeErrorMessage: "Template Authentication OTP belum berstatus APPROVED di Meta Business Manager. Pengiriman OTP nyata dinonaktifkan; warga tetap dapat melapor tanpa OTP."
-      };
-    }
-    const endpoint = `https://graph.facebook.com/${safeVersion}/${phoneNumberId}/messages`;
-    const recipientDigits = params.e164Phone.replace(/^\+/, "");
-    const payload = {
-      messaging_product: "whatsapp",
-      recipient_type: "individual",
-      to: recipientDigits,
-      type: "template",
-      template: {
-        name: templateName,
-        language: {
-          code: templateLanguage
-        },
-        components: [
-          {
-            type: "body",
-            parameters: [
-              {
-                type: "text",
-                text: params.otpCode
-              }
-            ]
-          },
-          {
-            type: "button",
-            sub_type: "url",
-            index: "0",
-            parameters: [
-              {
-                type: "text",
-                text: params.otpCode
-              }
-            ]
-          }
-        ]
-      }
-    };
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
-      const response = await this.fetchImpl(endpoint, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(payload),
-        signal: controller.signal
-      }).finally(() => clearTimeout(timeout));
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) {
+      const info = await transporter.sendMail({
+        from: smtpEnv.config.fromHeader,
+        to: recipientEmail,
+        subject,
+        text,
+        html
+      });
+      const accepted = extractAddressList(info?.accepted);
+      const rejected = extractAddressList(info?.rejected);
+      const messageId = typeof info?.messageId === "string" && info.messageId.trim().length > 0 ? info.messageId.trim() : void 0;
+      if (!messageId || accepted.length === 0 || !accepted.includes(recipientEmail) || rejected.includes(recipientEmail)) {
         return {
           ok: false,
-          provider: "meta_cloud_api",
+          provider: "gmail_smtp",
           deliveryStatus: "failed",
-          errorCode: data?.error?.code ? `META_${data.error.code}` : `HTTP_${response.status}`,
-          safeErrorMessage: "Pengiriman kode verifikasi melalui WhatsApp gagal diproses penyedia layanan. Silakan coba beberapa saat lagi atau lanjutkan laporan tanpa verifikasi WhatsApp."
+          apiDeliveryStatus: "failed",
+          errorCode: "SMTP_RECIPIENT_REJECTED",
+          safeErrorMessage: "Server email tidak menerima alamat tujuan ini. Periksa kembali alamat email Anda."
         };
       }
-      const providerMessageId = data?.messages?.[0]?.id;
       return {
         ok: true,
-        provider: "meta_cloud_api",
-        providerMessageId,
-        deliveryStatus: "sent"
+        provider: "gmail_smtp",
+        providerMessageId: messageId,
+        deliveryStatus: "sent",
+        apiDeliveryStatus: "accepted_by_smtp_server"
       };
-    } catch (err) {
-      const isTimeout = err instanceof Error && err.name === "AbortError";
+    } catch (error) {
+      const smtpErr = error;
+      const code = typeof smtpErr?.code === "string" ? smtpErr.code.toUpperCase() : "";
+      const responseCode = typeof smtpErr?.responseCode === "number" ? smtpErr.responseCode : void 0;
+      const errMsg = typeof smtpErr?.message === "string" ? smtpErr.message.toLowerCase() : "";
+      const errName = typeof smtpErr?.name === "string" ? smtpErr.name : "";
+      let errorCode = "SMTP_DELIVERY_FAILED";
+      let safeErrorMessage = "Email verifikasi gagal dikirim melalui server email. Silakan coba kembali nanti.";
+      if (code === "EAUTH" || responseCode === 535 || responseCode === 534 || errMsg.includes("invalid login") || errMsg.includes("username and password not accepted")) {
+        errorCode = "SMTP_AUTH_FAILED";
+        safeErrorMessage = "Autentikasi layanan Gmail SMTP di server ditolak. Silakan hubungi administrator CiGap.";
+      } else if (code === "ETIMEDOUT" || code === "ESOCKETTIMEDOUT" || errName === "TimeoutError" || errName === "AbortError" || errMsg.includes("timeout") || errMsg.includes("timed out")) {
+        errorCode = "SMTP_TIMEOUT";
+        safeErrorMessage = "Server email tidak merespons tepat waktu. Silakan coba kembali beberapa saat lagi.";
+      } else if (code === "ECONNECTION" || code === "ECONNREFUSED" || code === "ECONNRESET" || code === "ENOTFOUND" || code === "EAI_AGAIN" || code === "EDNS" || code === "ESOCKET") {
+        errorCode = "SMTP_CONNECTION_ERROR";
+        safeErrorMessage = "Tidak dapat terhubung ke server Gmail SMTP saat ini. Silakan coba kembali nanti.";
+      } else if (responseCode === 421 || responseCode === 450 || responseCode === 451 || responseCode === 452 || responseCode === 454) {
+        errorCode = "SMTP_RATE_LIMITED";
+        safeErrorMessage = "Layanan pengiriman email sedang sibuk. Silakan tunggu beberapa saat sebelum mencoba kembali.";
+      }
       return {
         ok: false,
-        provider: "meta_cloud_api",
+        provider: "gmail_smtp",
         deliveryStatus: "failed",
-        errorCode: isTimeout ? "PROVIDER_TIMEOUT" : "PROVIDER_NETWORK_ERROR",
-        safeErrorMessage: isTimeout ? "Permintaan ke WhatsApp Cloud API melewati batas waktu (timeout). Silakan coba ulang atau kirim laporan tanpa verifikasi WhatsApp." : "Layanan WhatsApp Cloud API sedang tidak dapat dijangkau. Silakan coba kembali atau kirim laporan tanpa verifikasi WhatsApp."
+        apiDeliveryStatus: "failed",
+        errorCode,
+        safeErrorMessage
       };
+    } finally {
+      try {
+        transporter.close?.();
+      } catch {
+      }
     }
   }
 };
-var MockDevOtpProvider = class {
-  name = "mock_dev";
-  async sendAuthenticationOtp(params) {
-    if (isProductionRuntime()) {
-      return {
-        ok: false,
-        provider: "mock_dev",
-        deliveryStatus: "failed",
-        errorCode: "MOCK_DISABLED_IN_PRODUCTION",
-        safeErrorMessage: "Mode simulasi OTP tidak diizinkan pada lingkungan Production."
-      };
-    }
-    if (process.env.CIGAP_SIMULATE_OTP_PROVIDER_FAILURE === "timeout") {
-      return {
-        ok: false,
-        provider: "mock_dev",
-        deliveryStatus: "failed",
-        errorCode: "PROVIDER_TIMEOUT",
-        safeErrorMessage: "Simulasi timeout provider WhatsApp. Silakan coba ulang atau lanjutkan tanpa verifikasi OTP."
-      };
-    }
-    if (process.env.CIGAP_SIMULATE_OTP_PROVIDER_FAILURE === "true") {
-      return {
-        ok: false,
-        provider: "mock_dev",
-        deliveryStatus: "failed",
-        errorCode: "SIMULATED_PROVIDER_FAILURE",
-        safeErrorMessage: "Simulasi kegagalan pengiriman provider WhatsApp. Silakan coba ulang atau lanjutkan tanpa verifikasi OTP."
-      };
-    }
-    const cfg = getOtpConfigValues();
-    const now = Date.now();
-    for (const [k, v] of devSimulationInbox.entries()) {
-      if (v.expiresAtMs <= now) devSimulationInbox.delete(k);
-    }
-    const templateName = process.env.WHATSAPP_OTP_TEMPLATE_NAME?.trim() || "cigap_otp_auth_id";
-    devSimulationInbox.set(params.challengeId, {
-      challengeId: params.challengeId,
-      phoneMasked: maskE164Phone(params.e164Phone),
-      otpCode: params.otpCode,
-      templateName,
-      expiresAtMs: now + cfg.ttlSeconds * 1e3,
-      createdAt: new Date(now).toISOString()
-    });
-    return {
-      ok: true,
-      provider: "mock_dev",
-      providerMessageId: `sim_wamid_${crypto.randomBytes(8).toString("hex")}`,
-      deliveryStatus: "simulated_dev"
-    };
-  }
-};
-function getDevSimulationPreview(challengeId) {
-  if (isProductionRuntime()) return null;
-  const status = getWhatsAppOtpRuntimeStatus();
-  if (status.mode !== "dev_mock") return null;
-  const entry = devSimulationInbox.get(challengeId);
-  if (!entry) return null;
-  if (Date.now() > entry.expiresAtMs) {
-    devSimulationInbox.delete(challengeId);
-    return null;
-  }
-  return entry;
-}
-function clearDevSimulationPreview(challengeId) {
-  devSimulationInbox.delete(challengeId);
-}
-function resolveActiveOtpProvider() {
-  const status = getWhatsAppOtpRuntimeStatus();
-  if (status.mode === "real_whatsapp") {
-    return { status, provider: new WhatsAppCloudApiProvider() };
-  }
-  if (status.mode === "dev_mock") {
-    return { status, provider: new MockDevOtpProvider() };
+function resolveActiveEmailOtpProvider() {
+  const status = getEmailOtpRuntimeStatus();
+  if (status.mode === "real_gmail_smtp") {
+    return { status, provider: new GmailSmtpEmailOtpProvider() };
   }
   return { status, provider: null };
-}
-function verifyMetaWebhookSignature(rawBody, signatureHeader) {
-  const appSecret = process.env.WHATSAPP_APP_SECRET?.trim();
-  if (!appSecret) {
-    return false;
-  }
-  if (rawBody === void 0 || rawBody === null) {
-    return false;
-  }
-  const rawBuffer = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(rawBody, "utf8");
-  if (rawBuffer.length === 0) {
-    return false;
-  }
-  if (!signatureHeader || !signatureHeader.startsWith("sha256=")) return false;
-  const providedHex = signatureHeader.slice("sha256=".length).trim();
-  const expectedHex = crypto.createHmac("sha256", appSecret).update(rawBuffer).digest("hex");
-  return timingSafeHexEquals(providedHex, expectedHex);
-}
-function computeWebhookEventKey(messageId, status, timestamp) {
-  return crypto.createHash("sha256").update(`meta-wa:${messageId}:${status}:${timestamp || ""}`, "utf8").digest("hex");
 }
 
 // server/postgresRepo.ts
@@ -2116,7 +1957,7 @@ import { AsyncLocalStorage } from "async_hooks";
 import pg from "pg";
 
 // server/mediaStorage.ts
-import crypto2 from "crypto";
+import crypto3 from "crypto";
 import fs from "fs";
 import path from "path";
 import {
@@ -2286,14 +2127,14 @@ function decodeAndValidateDataUrl(dataUrl) {
       400
     );
   }
-  const sha256 = crypto2.createHash("sha256").update(buffer).digest("hex");
+  const sha256 = crypto3.createHash("sha256").update(buffer).digest("hex");
   return { buffer, mimeType, ext, sha256 };
 }
 function hmacSha256(key, data) {
-  return crypto2.createHmac("sha256", key).update(data, "utf8").digest();
+  return crypto3.createHmac("sha256", key).update(data, "utf8").digest();
 }
 function sha256Hex(data) {
-  return crypto2.createHash("sha256").update(data).digest("hex");
+  return crypto3.createHash("sha256").update(data).digest("hex");
 }
 function buildS3SignedHeaders(params) {
   const s3 = getS3Config();
@@ -2339,7 +2180,7 @@ function buildS3SignedHeaders(params) {
   const kRegion = hmacSha256(kDate, s3.region);
   const kService = hmacSha256(kRegion, "s3");
   const kSigning = hmacSha256(kService, "aws4_request");
-  const signature = crypto2.createHmac("sha256", kSigning).update(stringToSign, "utf8").digest("hex");
+  const signature = crypto3.createHmac("sha256", kSigning).update(stringToSign, "utf8").digest("hex");
   const headers = {
     "x-amz-content-sha256": payloadHash,
     "x-amz-date": amzDate,
@@ -2364,14 +2205,14 @@ async function storePrivateMediaBuffer(params) {
   const isVercel = Boolean(process.env.VERCEL);
   const now = /* @__PURE__ */ new Date();
   const year = now.getUTCFullYear();
-  const mediaId = `med-${Date.now()}-${crypto2.randomBytes(6).toString("hex")}`;
+  const mediaId = `med-${Date.now()}-${crypto3.randomBytes(6).toString("hex")}`;
   const safePrefix = params.prefix.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "evidence";
   const fileName = `${safePrefix}-${mediaId}.${params.ext}`;
   const folder = params.kind === "hasil_penanganan" ? "resolved" : "evidence";
   const pathname = `cigap/${folder}/${year}/${fileName}`;
   const createdAt = now.toISOString();
-  const rawPreviewToken = crypto2.randomBytes(16).toString("hex");
-  const accessTokenHash = crypto2.createHash("sha256").update(rawPreviewToken, "utf8").digest("hex");
+  const rawPreviewToken = crypto3.randomBytes(16).toString("hex");
+  const accessTokenHash = crypto3.createHash("sha256").update(rawPreviewToken, "utf8").digest("hex");
   if (status.driver === "vercel_blob") {
     const token = process.env.BLOB_READ_WRITE_TOKEN?.trim();
     if (!token) {
@@ -2853,6 +2694,9 @@ var REQUIRED_POSTGRES_TABLES = [
   "idempotency_records",
   "ticket_sequences",
   "otp_challenges",
+  "push_subscriptions",
+  "notification_deliveries",
+  "email_suppression_list",
   "audit_logs",
   "system_settings",
   "media_objects",
@@ -3082,22 +2926,6 @@ async function checkAndConsumePgRateLimit(params) {
     );
     return { allowed: true, count: nextCount, retryAfterSeconds: 0 };
   }, pool);
-}
-async function recordWebhookEventIfNewPg(params) {
-  const pool = getPostgresPool();
-  if (!pool) return true;
-  const res = await pool.query(
-    `INSERT INTO webhook_events (event_key, provider, message_id, delivery_status, received_at)
-     VALUES ($1, $2, $3, $4, NOW())
-     ON CONFLICT (event_key) DO NOTHING`,
-    [
-      params.eventKey,
-      params.provider || "meta_cloud_api",
-      params.messageId || null,
-      params.deliveryStatus || null
-    ]
-  );
-  return (res.rowCount || 0) > 0;
 }
 async function getStaffSessionFromPg(sessionIdHash) {
   const pool = getPostgresPool();
@@ -3472,7 +3300,8 @@ async function loadSnapshotFromPostgres(overrideTarget) {
     ),
     pool.query(
       `SELECT * FROM otp_challenges
-       WHERE sent_at >= NOW() - INTERVAL '24 hours'
+       WHERE channel = 'whatsapp'
+         AND sent_at >= NOW() - INTERVAL '24 hours'
        ORDER BY sent_at ASC`
     ),
     pool.query("SELECT entity_type, year, last_seq FROM ticket_sequences"),
@@ -4200,8 +4029,556 @@ async function checkPostgresHealthAndSchema() {
   }
 }
 
+// server/emailOtpRepo.ts
+var developmentChallenges = /* @__PURE__ */ new Map();
+var developmentSuppressionHashes = /* @__PURE__ */ new Set();
+function toDateMs(value) {
+  return value instanceof Date ? value.getTime() : Date.parse(value);
+}
+function toIso(value) {
+  if (value === null || value === void 0) return void 0;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : void 0;
+}
+function mapEmailOtpRow(row) {
+  const expiresAt = toIso(row.expires_at);
+  const sentAt = toIso(row.sent_at);
+  const resendAvailableAt = toIso(row.resend_available_at);
+  const createdAt = toIso(row.created_at);
+  if (!expiresAt || !sentAt || !resendAvailableAt || !createdAt) {
+    throw new Error("Data challenge Email OTP PostgreSQL memiliki timestamp yang tidak valid.");
+  }
+  const verifiedAt = toIso(row.verified_at);
+  const consumedAt = toIso(row.consumed_at);
+  const grantExpiresAt = toIso(row.grant_expires_at);
+  return {
+    id: row.id,
+    challengeId: row.challenge_id,
+    recipientHash: row.recipient_hash,
+    recipientMasked: row.recipient_masked || "***",
+    otpHash: row.otp_hash,
+    purpose: row.purpose,
+    expiresAtMs: Date.parse(expiresAt),
+    expiresAt,
+    attempts: Number(row.attempts),
+    maxAttempts: Number(row.max_attempts),
+    sentAtMs: Date.parse(sentAt),
+    sentAt,
+    resendAvailableAtMs: Date.parse(resendAvailableAt),
+    resendAvailableAt,
+    verifiedAt,
+    consumedAt,
+    grantTokenHash: row.grant_token_hash || void 0,
+    grantExpiresAtMs: grantExpiresAt ? Date.parse(grantExpiresAt) : void 0,
+    provider: row.provider,
+    providerMessageId: row.provider_message_id || void 0,
+    deliveryStatus: row.delivery_status,
+    createdAt
+  };
+}
+function assertDevelopmentFallbackAllowed() {
+  if (isHardenedCloudRuntime()) {
+    throw new Error(
+      "Penyimpanan Email OTP persisten tidak aktif. Mode in-memory ditolak pada runtime Production."
+    );
+  }
+}
+async function reserveEmailOtpChallenge(challenge, options) {
+  if (!/^[0-9a-f]{64}$/.test(challenge.recipientHash)) {
+    throw new Error("Hash penerima Email OTP tidak valid.");
+  }
+  if (!Number.isFinite(options.windowMs) || options.windowMs <= 0) {
+    throw new Error("Jendela rate limit Email OTP tidak valid.");
+  }
+  if (!Number.isInteger(options.maxSendsPerWindow) || options.maxSendsPerWindow < 1) {
+    throw new Error("Batas pengiriman Email OTP tidak valid.");
+  }
+  const nowMs = options.nowMs ?? Date.now();
+  const windowStart = new Date(nowMs - options.windowMs);
+  const retrySeconds = (targetMs) => Math.max(1, Math.ceil((targetMs - nowMs) / 1e3));
+  if (isPostgresDriverEnabled()) {
+    const pool = getPostgresPool();
+    if (!pool) throw new Error("PostgreSQL pool tidak tersedia untuk penyimpanan Email OTP.");
+    return withPgTransaction(async (client) => {
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtextextended('cigap-email-otp:' || $1, 0))`,
+        [challenge.recipientHash]
+      );
+      const recent2 = await client.query(
+        `SELECT sent_at, resend_available_at
+           FROM otp_challenges
+          WHERE channel = 'email'
+            AND recipient_hash = $1
+            AND sent_at >= $2
+          ORDER BY sent_at DESC`,
+        [challenge.recipientHash, windowStart]
+      );
+      const latest2 = recent2.rows[0];
+      if (latest2) {
+        const resendAt = toDateMs(latest2.resend_available_at);
+        if (Number.isFinite(resendAt) && nowMs < resendAt) {
+          return { reserved: false, reason: "cooldown", retryAfterSeconds: retrySeconds(resendAt) };
+        }
+      }
+      if (recent2.rows.length >= options.maxSendsPerWindow) {
+        const oldest = recent2.rows[recent2.rows.length - 1];
+        const oldestSentAt = toDateMs(oldest.sent_at);
+        return {
+          reserved: false,
+          reason: "rate_limit",
+          retryAfterSeconds: retrySeconds(oldestSentAt + options.windowMs)
+        };
+      }
+      await client.query(
+        `INSERT INTO otp_challenges (
+           id, challenge_id, channel, phone_hash, recipient_hash, recipient_masked,
+           otp_hash, purpose, expires_at, attempts, max_attempts, sent_at,
+           resend_available_at, verified_at, consumed_at, grant_token_hash,
+           grant_expires_at, provider, provider_message_id, delivery_status, created_at
+         ) VALUES (
+           $1, $2, 'email', NULL, $3, $4,
+           $5, $6, $7, $8, $9, $10,
+           $11, NULL, NULL, NULL,
+           NULL, $12, $13, $14, $15
+         )`,
+        [
+          challenge.id,
+          challenge.challengeId,
+          challenge.recipientHash,
+          challenge.recipientMasked,
+          challenge.otpHash,
+          challenge.purpose,
+          new Date(challenge.expiresAtMs),
+          challenge.attempts,
+          challenge.maxAttempts,
+          new Date(challenge.sentAtMs),
+          new Date(challenge.resendAvailableAtMs),
+          challenge.provider,
+          challenge.providerMessageId || null,
+          challenge.deliveryStatus,
+          new Date(challenge.createdAt)
+        ]
+      );
+      return { reserved: true };
+    });
+  }
+  assertDevelopmentFallbackAllowed();
+  const recent = [...developmentChallenges.values()].filter(
+    (item) => item.recipientHash === challenge.recipientHash && item.sentAtMs >= nowMs - options.windowMs
+  ).sort((a, b) => b.sentAtMs - a.sentAtMs);
+  const latest = recent[0];
+  if (latest && nowMs < latest.resendAvailableAtMs) {
+    return {
+      reserved: false,
+      reason: "cooldown",
+      retryAfterSeconds: retrySeconds(latest.resendAvailableAtMs)
+    };
+  }
+  if (recent.length >= options.maxSendsPerWindow) {
+    const oldest = recent[recent.length - 1];
+    return {
+      reserved: false,
+      reason: "rate_limit",
+      retryAfterSeconds: retrySeconds(oldest.sentAtMs + options.windowMs)
+    };
+  }
+  developmentChallenges.set(challenge.challengeId, { ...challenge });
+  return { reserved: true };
+}
+async function getEmailOtpChallenge(challengeId, recipientHash) {
+  if (isPostgresDriverEnabled()) {
+    const pool = getPostgresPool();
+    const client = getActivePgTxClient() || pool;
+    if (!client) throw new Error("PostgreSQL client tidak tersedia untuk membaca Email OTP.");
+    const result = await client.query(
+      `SELECT id, challenge_id, recipient_hash, recipient_masked, otp_hash, purpose,
+              expires_at, attempts, max_attempts, sent_at, resend_available_at,
+              verified_at, consumed_at, grant_token_hash, grant_expires_at,
+              provider, provider_message_id, delivery_status, created_at
+         FROM otp_challenges
+        WHERE channel = 'email' AND challenge_id = $1 AND recipient_hash = $2
+        LIMIT 1`,
+      [challengeId, recipientHash]
+    );
+    return result.rows[0] ? mapEmailOtpRow(result.rows[0]) : null;
+  }
+  assertDevelopmentFallbackAllowed();
+  const challenge = developmentChallenges.get(challengeId);
+  if (!challenge || challenge.recipientHash !== recipientHash) return null;
+  return { ...challenge };
+}
+async function updateEmailOtpChallenge(challenge, expected) {
+  if (isPostgresDriverEnabled()) {
+    const pool = getPostgresPool();
+    const client = getActivePgTxClient() || pool;
+    if (!client) throw new Error("PostgreSQL client tidak tersedia untuk memperbarui Email OTP.");
+    const result = await client.query(
+      `UPDATE otp_challenges
+          SET attempts = $1,
+              verified_at = $2,
+              consumed_at = $3,
+              grant_token_hash = $4,
+              grant_expires_at = $5,
+              provider_message_id = $6,
+              delivery_status = $7
+        WHERE channel = 'email'
+          AND challenge_id = $8
+          AND recipient_hash = $9
+          AND attempts = $10
+          AND verified_at IS NOT DISTINCT FROM $11::timestamptz
+          AND consumed_at IS NOT DISTINCT FROM $12::timestamptz
+          AND grant_token_hash IS NOT DISTINCT FROM $13::text`,
+      [
+        challenge.attempts,
+        challenge.verifiedAt ? new Date(challenge.verifiedAt) : null,
+        challenge.consumedAt ? new Date(challenge.consumedAt) : null,
+        challenge.grantTokenHash || null,
+        challenge.grantExpiresAtMs ? new Date(challenge.grantExpiresAtMs) : null,
+        challenge.providerMessageId || null,
+        challenge.deliveryStatus,
+        challenge.challengeId,
+        challenge.recipientHash,
+        expected.attempts,
+        expected.verifiedAt ? new Date(expected.verifiedAt) : null,
+        expected.consumedAt ? new Date(expected.consumedAt) : null,
+        expected.grantTokenHash || null
+      ]
+    );
+    return (result.rowCount || 0) === 1;
+  }
+  assertDevelopmentFallbackAllowed();
+  const current = developmentChallenges.get(challenge.challengeId);
+  if (!current || current.recipientHash !== challenge.recipientHash || current.attempts !== expected.attempts || (current.verifiedAt || void 0) !== (expected.verifiedAt || void 0) || (current.consumedAt || void 0) !== (expected.consumedAt || void 0) || (current.grantTokenHash || void 0) !== (expected.grantTokenHash || void 0)) {
+    return false;
+  }
+  developmentChallenges.set(challenge.challengeId, {
+    ...current,
+    attempts: challenge.attempts,
+    verifiedAt: challenge.verifiedAt,
+    consumedAt: challenge.consumedAt,
+    grantTokenHash: challenge.grantTokenHash,
+    grantExpiresAtMs: challenge.grantExpiresAtMs,
+    providerMessageId: challenge.providerMessageId,
+    deliveryStatus: challenge.deliveryStatus
+  });
+  return true;
+}
+async function isEmailRecipientSuppressed(recipientHash) {
+  if (!/^[0-9a-f]{64}$/.test(recipientHash)) {
+    throw new Error("Hash penerima Email OTP tidak valid.");
+  }
+  if (isPostgresDriverEnabled()) {
+    const pool = getPostgresPool();
+    if (!pool) throw new Error("PostgreSQL pool tidak tersedia untuk memeriksa suppression Email.");
+    const result = await pool.query(
+      `SELECT 1
+         FROM email_suppression_list
+        WHERE normalized_email_hash = $1
+        LIMIT 1`,
+      [recipientHash]
+    );
+    return (result.rowCount || 0) > 0;
+  }
+  assertDevelopmentFallbackAllowed();
+  return developmentSuppressionHashes.has(recipientHash);
+}
+
+// server/emailOtpRoutes.ts
+import crypto4 from "crypto";
+var emailOtpIpSendHistory = /* @__PURE__ */ new Map();
+async function consumeEmailOtpIpRateLimit(clientIp, options) {
+  if (isPostgresDriverEnabled()) {
+    const result = await checkAndConsumePgRateLimit({
+      rateKey: `email_otp_ip:${clientIp}`,
+      maxRequests: options.maxRequests,
+      windowMs: options.windowMs
+    });
+    return {
+      allowed: result.allowed,
+      retryAfterSeconds: result.retryAfterSeconds
+    };
+  }
+  const nowMs = Date.now();
+  const recent = (emailOtpIpSendHistory.get(clientIp) || []).filter(
+    (timestamp) => nowMs - timestamp <= options.windowMs
+  );
+  if (recent.length >= options.maxRequests) {
+    const oldest = recent[0] || nowMs;
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(1, Math.ceil((oldest + options.windowMs - nowMs) / 1e3))
+    };
+  }
+  recent.push(nowMs);
+  emailOtpIpSendHistory.set(clientIp, recent);
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+function sendInvalidOrigin(res) {
+  res.status(403).json({ error: "Origin permintaan verifikasi Email tidak diizinkan." });
+}
+function sendInvalidChallenge(res) {
+  res.status(400).json({
+    verified: false,
+    error: "Kode verifikasi tidak sesuai atau sudah kedaluwarsa."
+  });
+}
+function registerEmailOtpRoutes(app2, dependencies) {
+  app2.get("/api/otp/email/status", (_req, res) => {
+    const status = getEmailOtpRuntimeStatus();
+    res.json({
+      mode: status.mode,
+      provider: status.provider,
+      isProduction: status.isProduction,
+      realGmailSmtpReady: status.realGmailSmtpReady,
+      persistentDbReady: status.persistentDbReady,
+      smtpUserConfigured: status.smtpUserConfigured,
+      ttlSeconds: status.ttlSeconds,
+      resendCooldownSeconds: status.resendCooldownSeconds,
+      maxAttempts: status.maxAttempts,
+      maxSendsPerWindow: status.maxSendsPerWindow,
+      missingRequirements: status.missingRequirements,
+      statusMessage: status.statusMessage
+    });
+  });
+  app2.post("/api/otp/email/send", async (req, res) => {
+    if (!dependencies.isAllowedOrigin(req)) {
+      sendInvalidOrigin(res);
+      return;
+    }
+    const { status: runtimeStatus, provider } = resolveActiveEmailOtpProvider();
+    if (!provider || runtimeStatus.mode !== "real_gmail_smtp") {
+      res.status(503).json({
+        error: runtimeStatus.statusMessage,
+        mode: "unconfigured_blocked",
+        delivery_status: "unconfigured_blocked",
+        missingRequirements: runtimeStatus.missingRequirements
+      });
+      return;
+    }
+    const body = req.body;
+    if (body?.consent !== true) {
+      res.status(400).json({
+        error: "Mohon setujui penerimaan kode verifikasi melalui Email sebelum meminta OTP."
+      });
+      return;
+    }
+    const normalizedEmail = normalizeEmailAddress(
+      typeof body?.email === "string" ? body.email : void 0
+    );
+    if (!normalizedEmail) {
+      res.status(400).json({ error: "Format alamat Email tidak valid." });
+      return;
+    }
+    const purpose = body?.purpose === "contact_verification" ? "contact_verification" : "report_submission";
+    const config = getEmailOtpConfigValues();
+    const recipientHash = hashNormalizedEmail(normalizedEmail);
+    const recipientMasked = maskEmailAddress(normalizedEmail);
+    try {
+      if (await isEmailRecipientSuppressed(recipientHash)) {
+        res.status(422).json({
+          error: "Alamat Email ini tidak dapat menerima pesan verifikasi. Gunakan alamat Email lain."
+        });
+        return;
+      }
+      const clientIp = dependencies.getClientIp(req);
+      const ipLimit = await consumeEmailOtpIpRateLimit(clientIp, {
+        maxRequests: config.ipMaxSendsPerWindow,
+        windowMs: config.windowMs
+      });
+      if (!ipLimit.allowed) {
+        res.setHeader("Retry-After", String(ipLimit.retryAfterSeconds));
+        res.status(429).json({
+          error: "Terlalu banyak permintaan OTP Email dari jaringan ini. Silakan coba lagi nanti.",
+          retryAfterSeconds: ipLimit.retryAfterSeconds
+        });
+        return;
+      }
+      const nowMs = Date.now();
+      const challengeId = `eml_${crypto4.randomBytes(12).toString("hex")}`;
+      const otpCode = generateEmailOtpCode();
+      const sentAtMs = nowMs;
+      const expiresAtMs = sentAtMs + config.ttlSeconds * 1e3;
+      const resendAvailableAtMs = sentAtMs + config.resendCooldownSeconds * 1e3;
+      const sentAt = new Date(sentAtMs).toISOString();
+      const expiresAt = new Date(expiresAtMs).toISOString();
+      const resendAvailableAt = new Date(resendAvailableAtMs).toISOString();
+      const challenge = {
+        id: `eoch-${sentAtMs}-${crypto4.randomUUID().slice(0, 8)}`,
+        challengeId,
+        recipientHash,
+        recipientMasked,
+        otpHash: computeEmailOtpHmac({ challengeId, recipientHash, purpose, otpCode }),
+        purpose,
+        expiresAtMs,
+        expiresAt,
+        attempts: 0,
+        maxAttempts: config.maxAttempts,
+        sentAtMs,
+        sentAt,
+        resendAvailableAtMs,
+        resendAvailableAt,
+        provider: provider.name,
+        deliveryStatus: "failed",
+        createdAt: sentAt
+      };
+      const reservation = await reserveEmailOtpChallenge(challenge, {
+        windowMs: config.windowMs,
+        maxSendsPerWindow: config.maxSendsPerWindow,
+        nowMs
+      });
+      if (!reservation.reserved) {
+        const retryAfterSeconds = reservation.retryAfterSeconds || config.resendCooldownSeconds;
+        res.setHeader("Retry-After", String(retryAfterSeconds));
+        res.status(429).json({
+          error: reservation.reason === "cooldown" ? `Mohon tunggu ${retryAfterSeconds} detik sebelum meminta kode Email baru.` : "Batas pengiriman OTP Email untuk alamat ini telah tercapai. Silakan coba kembali nanti.",
+          retryAfterSeconds
+        });
+        return;
+      }
+      const providerResult = await provider.sendAuthenticationOtp({
+        email: normalizedEmail,
+        otpCode,
+        challengeId,
+        ttlMinutes: Math.max(1, Math.round(config.ttlSeconds / 60))
+      });
+      challenge.providerMessageId = providerResult.providerMessageId;
+      challenge.deliveryStatus = providerResult.deliveryStatus;
+      const persisted = await updateEmailOtpChallenge(challenge, {
+        attempts: 0,
+        verifiedAt: void 0,
+        consumedAt: void 0
+      });
+      if (!persisted) {
+        res.status(503).json({
+          error: "Status pengiriman Email belum dapat dipastikan. Silakan minta kode baru beberapa saat lagi."
+        });
+        return;
+      }
+      if (!providerResult.ok) {
+        res.status(502).json({
+          error: providerResult.safeErrorMessage || "Gagal mengirim kode verifikasi Email. Silakan coba beberapa saat lagi.",
+          delivery_status: "failed",
+          error_code: providerResult.errorCode || "SMTP_DELIVERY_FAILED"
+        });
+        return;
+      }
+      res.status(200).json({
+        challenge_id: challengeId,
+        expires_at: expiresAt,
+        resend_available_at: resendAvailableAt,
+        delivery_status: providerResult.apiDeliveryStatus,
+        mode: "real_gmail_smtp",
+        email_masked: recipientMasked,
+        max_attempts: config.maxAttempts,
+        status_message: `Permintaan pengiriman kode OTP telah diterima server email untuk ${recipientMasked}. Silakan periksa kotak masuk atau folder spam email Anda.`
+      });
+    } catch (error) {
+      console.error("Email OTP send failed:", error instanceof Error ? error.message : "unknown error");
+      res.status(503).json({
+        error: "Layanan verifikasi Email belum siap. Periksa konfigurasi dan skema database."
+      });
+    }
+  });
+  app2.post("/api/otp/email/verify", async (req, res) => {
+    if (!dependencies.isAllowedOrigin(req)) {
+      sendInvalidOrigin(res);
+      return;
+    }
+    const body = req.body;
+    const challengeId = typeof body?.challenge_id === "string" ? body.challenge_id.trim() : "";
+    const normalizedEmail = normalizeEmailAddress(
+      typeof body?.email === "string" ? body.email : void 0
+    );
+    const otpCode = typeof body?.otp === "string" ? body.otp.replace(/\s+/g, "").trim() : "";
+    if (!challengeId || !normalizedEmail || !/^\d{6}$/.test(otpCode)) {
+      sendInvalidChallenge(res);
+      return;
+    }
+    try {
+      const recipientHash = hashNormalizedEmail(normalizedEmail);
+      const challenge = await getEmailOtpChallenge(challengeId, recipientHash);
+      if (!challenge) {
+        sendInvalidChallenge(res);
+        return;
+      }
+      const nowMs = Date.now();
+      if (challenge.deliveryStatus === "failed" || challenge.deliveryStatus === "bounced" || challenge.deliveryStatus === "complained" || challenge.deliveryStatus === "suppressed" || challenge.verifiedAt || challenge.consumedAt || nowMs > challenge.expiresAtMs) {
+        sendInvalidChallenge(res);
+        return;
+      }
+      if (challenge.attempts >= challenge.maxAttempts) {
+        res.status(429).json({
+          verified: false,
+          error: "Batas maksimal percobaan verifikasi telah tercapai. Silakan minta kode baru.",
+          remainingAttempts: 0
+        });
+        return;
+      }
+      const expectedState = {
+        attempts: challenge.attempts,
+        verifiedAt: challenge.verifiedAt,
+        consumedAt: challenge.consumedAt
+      };
+      const expectedOtpHash = computeEmailOtpHmac({
+        challengeId: challenge.challengeId,
+        recipientHash: challenge.recipientHash,
+        purpose: challenge.purpose,
+        otpCode
+      });
+      if (!timingSafeEmailOtpHashEquals(expectedOtpHash, challenge.otpHash)) {
+        challenge.attempts += 1;
+        const persisted2 = await updateEmailOtpChallenge(challenge, expectedState);
+        if (!persisted2) {
+          res.status(409).json({
+            verified: false,
+            error: "Permintaan verifikasi sedang diproses. Silakan coba kembali."
+          });
+          return;
+        }
+        const remainingAttempts = Math.max(0, challenge.maxAttempts - challenge.attempts);
+        res.status(remainingAttempts === 0 ? 429 : 400).json({
+          verified: false,
+          error: remainingAttempts === 0 ? "Batas maksimal percobaan verifikasi telah tercapai. Silakan minta kode baru." : "Kode verifikasi tidak sesuai atau sudah kedaluwarsa.",
+          remainingAttempts
+        });
+        return;
+      }
+      const verifiedAt = new Date(nowMs).toISOString();
+      const grantExpiresAtMs = nowMs + getEmailOtpConfigValues().grantTtlMs;
+      const grant = createSignedEmailVerificationGrant({
+        challengeId: challenge.challengeId,
+        recipientHash: challenge.recipientHash,
+        purpose: challenge.purpose,
+        verifiedAt,
+        expiresAtMs: grantExpiresAtMs
+      });
+      challenge.verifiedAt = verifiedAt;
+      challenge.grantTokenHash = grant.grantTokenHash;
+      challenge.grantExpiresAtMs = grantExpiresAtMs;
+      const persisted = await updateEmailOtpChallenge(challenge, expectedState);
+      if (!persisted) {
+        sendInvalidChallenge(res);
+        return;
+      }
+      res.status(200).json({
+        verified: true,
+        verification_grant: grant.grantToken,
+        verified_at: verifiedAt,
+        grant_expires_at: new Date(grantExpiresAtMs).toISOString(),
+        email_masked: maskEmailAddress(normalizedEmail)
+      });
+    } catch (error) {
+      console.error("Email OTP verification failed:", error instanceof Error ? error.message : "unknown error");
+      res.status(503).json({
+        verified: false,
+        error: "Layanan verifikasi Email belum siap. Silakan coba kembali nanti."
+      });
+    }
+  });
+}
+
 // server/preflightChecker.ts
-import crypto3 from "crypto";
+import crypto5 from "crypto";
 import fs2 from "fs";
 import path2 from "path";
 
@@ -4209,7 +4586,7 @@ import path2 from "path";
 var STATIC_ASSETS_MANIFEST = {
   version: 1,
   generated: true,
-  generatedAt: "2026-12-13T08:40:00.596Z",
+  generatedAt: "2026-12-14T15:29:00.753Z",
   sourceDir: "dist/assets/images",
   entries: [
     {
@@ -4433,7 +4810,7 @@ function inspectLegacyJsonIntegrity(dataDir, rootDir, options = {}) {
   }
   try {
     const rawBuf = fs2.readFileSync(dbPath);
-    const sha256Short = crypto3.createHash("sha256").update(rawBuf).digest("hex").slice(0, 16);
+    const sha256Short = crypto5.createHash("sha256").update(rawBuf).digest("hex").slice(0, 16);
     const parsed = JSON.parse(rawBuf.toString("utf-8"));
     const reports = Array.isArray(parsed.reports) ? parsed.reports : [];
     const reporters = Array.isArray(parsed.reporters) ? parsed.reporters : [];
@@ -4583,16 +4960,12 @@ async function runProductionPreflightCheck(options = {}) {
   const isVercel = envDetails.isVercel;
   const rootDir = options.rootDir || process.cwd();
   const dataDir = options.dataDir || process.env.CIGAP_DATA_DIR?.trim() || (isVercel ? path2.join("/tmp", "cigap-data") : path2.join(rootDir, "data"));
-  const [pgHealth, mediaProbe, metaLive] = await Promise.all([
+  const [pgHealth, mediaProbe] = await Promise.all([
     checkPostgresHealthAndSchema(),
-    probeMediaStorageConnectivity(),
-    verifyMetaCredentialsAndTemplateLive({
-      forceRefresh: options.forceRefreshMeta,
-      fetchImpl: options.fetchImpl
-    })
+    probeMediaStorageConnectivity()
   ]);
   const mediaStatus = getMediaStorageStatus();
-  const otpRuntime = getWhatsAppOtpRuntimeStatus();
+  const emailOtpRuntime = getEmailOtpRuntimeStatus();
   const storageDriver = getConfiguredStorageDriver();
   const legacyCheck = isPostgresDriverEnabled() ? inspectLegacyPostgresIntegrity(pgHealth, rootDir, {
     isVercel,
@@ -4752,88 +5125,84 @@ async function runProductionPreflightCheck(options = {}) {
     });
   }
   {
-    const configuredProvider = (process.env.WHATSAPP_PROVIDER || "meta_cloud_api").trim().toLowerCase();
+    const configuredProvider = (process.env.EMAIL_OTP_PROVIDER || "").trim().toLowerCase();
+    const smtpHostConfigured = (process.env.GMAIL_SMTP_HOST || "").trim().toLowerCase() === "smtp.gmail.com";
+    const smtpPortConfigured = (process.env.GMAIL_SMTP_PORT || "").trim() === "465";
+    const smtpSecureConfigured = (process.env.GMAIL_SMTP_SECURE || "").trim().toLowerCase() === "true";
+    const smtpUserConfigured = emailOtpRuntime.smtpUserConfigured;
+    const smtpAppPasswordConfigured = (process.env.GMAIL_SMTP_APP_PASSWORD || "").replace(/\s+/g, "").length >= 16;
     let status = "NOT CONFIGURED";
     let summary = "";
     let actionHint;
-    if (configuredProvider !== "meta_cloud_api") {
-      status = isHardenedRuntime ? "INVALID" : "NEEDS REVIEW";
-      summary = `WHATSAPP_PROVIDER="${configuredProvider}". Lingkungan cloud (Preview/Production) mewajibkan WHATSAPP_PROVIDER=meta_cloud_api.`;
-      actionHint = "Set WHATSAPP_PROVIDER=meta_cloud_api untuk lingkungan Staging/Production.";
+    if (configuredProvider && configuredProvider !== "gmail_smtp") {
+      status = "INVALID";
+      summary = `EMAIL_OTP_PROVIDER="${configuredProvider}" tidak didukung. Sistem mewajibkan EMAIL_OTP_PROVIDER=gmail_smtp (mode simulasi dan provider lama telah dihapus).`;
+      actionHint = "Set EMAIL_OTP_PROVIDER=gmail_smtp beserta GMAIL_SMTP_HOST, GMAIL_SMTP_PORT, GMAIL_SMTP_SECURE, GMAIL_SMTP_USER, dan GMAIL_SMTP_APP_PASSWORD di Environment Variables server.";
+    } else if (!configuredProvider) {
+      status = "NOT CONFIGURED";
+      summary = 'EMAIL_OTP_PROVIDER belum dikonfigurasi (wajib "gmail_smtp"). Pengiriman Email OTP berada pada status fail-closed (unconfigured_blocked).';
+      actionHint = "Lengkapi EMAIL_OTP_PROVIDER=gmail_smtp, GMAIL_SMTP_HOST=smtp.gmail.com, GMAIL_SMTP_PORT=465, GMAIL_SMTP_SECURE=true, GMAIL_SMTP_USER, dan GMAIL_SMTP_APP_PASSWORD di server.";
     } else if (!pgActive) {
       status = "NEEDS REVIEW";
-      summary = `Provider diset ke meta_cloud_api (mode runtime saat ini: ${otpRuntime.mode}), namun WhatsApp OTP Production tetap NONAKTIF sampai PostgreSQL persisten aktif.`;
-      actionHint = "Aktifkan PostgreSQL persisten terlebih dahulu sebelum menyalakan pengiriman OTP nyata.";
-    } else if (metaLive.tokenStatus === "READY" && metaLive.phoneNumberStatus === "READY" && metaLive.liveApprovedAuthenticationTemplate) {
+      summary = `Provider Email OTP diset ke gmail_smtp (mode runtime: ${emailOtpRuntime.mode}), namun pengiriman OTP Email tetap diblokir sampai PostgreSQL persisten aktif.`;
+      actionHint = "Aktifkan PostgreSQL persisten (DATABASE_URL + CIGAP_STORAGE_DRIVER=postgres) sebelum mengaktifkan Email OTP Gmail SMTP.";
+    } else if (emailOtpRuntime.mode === "real_gmail_smtp") {
       status = "READY";
-      summary = `WhatsAppCloudApiProvider siap (Graph API ${metaLive.graphApiVersion}) dan terhubung dengan PostgreSQL persisten.`;
-    } else if (metaLive.tokenStatus === "INVALID" || metaLive.phoneNumberStatus === "INVALID" || metaLive.templateStatus === "INVALID") {
-      status = "INVALID";
-      summary = "WhatsAppCloudApiProvider dikonfigurasi tetapi kredensial/template Meta ditolak atau tidak valid. OTP nyata tetap nonaktif.";
-      actionHint = "Perbaiki System User Token, Phone Number ID, atau Template Authentication di Meta.";
+      summary = "Konfigurasi Email OTP Gmail SMTP dan PostgreSQL persisten tersedia di server (status ini menandakan kesiapan konfigurasi, bukan bukti penerimaan inbox).";
     } else {
       status = "NOT CONFIGURED";
-      summary = "WhatsAppCloudApiProvider siap di kode tetapi kredensial Meta atau template APPROVED belum lengkap. Guest Reporting tetap berjalan normal.";
-      actionHint = "Pasang kredensial Meta Cloud API di Vercel Secrets dan verifikasi template AUTHENTICATION APPROVED.";
+      summary = emailOtpRuntime.missingRequirements.length > 0 ? `Konfigurasi Gmail SMTP belum lengkap: ${emailOtpRuntime.missingRequirements.join(" ")}` : "Konfigurasi Gmail SMTP Email OTP belum lengkap. Pelaporan warga tanpa OTP tetap berjalan normal.";
+      actionHint = "Lengkapi EMAIL_OTP_PROVIDER=gmail_smtp, GMAIL_SMTP_HOST=smtp.gmail.com, GMAIL_SMTP_PORT=465, GMAIL_SMTP_SECURE=true, GMAIL_SMTP_USER, GMAIL_SMTP_APP_PASSWORD, OTP_HASH_SECRET, dan CIGAP_EMAIL_ENCRYPTION_KEY di environment server.";
     }
     items.push({
-      id: "whatsapp_provider",
+      id: "email_otp_provider",
       order: 6,
-      label: "WhatsApp Provider",
-      category: "whatsapp",
+      label: "Email OTP Provider (Gmail SMTP)",
+      category: "email_otp",
       status,
       summary,
       actionHint,
       meta: {
-        configuredProvider,
-        runtimeMode: otpRuntime.mode,
-        graphApiVersion: metaLive.graphApiVersion,
-        isSimulation: otpRuntime.isSimulation
+        configuredProvider: configuredProvider || "(unset)",
+        runtimeMode: emailOtpRuntime.mode,
+        smtpHostConfigured,
+        smtpPortConfigured,
+        smtpSecureConfigured,
+        smtpUserConfigured,
+        smtpAppPasswordConfigured,
+        realGmailSmtpReady: emailOtpRuntime.realGmailSmtpReady
       }
     });
   }
-  items.push({
-    id: "system_user_token",
-    order: 7,
-    label: "System User Token Validity",
-    category: "whatsapp",
-    status: metaLive.tokenStatus,
-    summary: metaLive.tokenDetail,
-    actionHint: metaLive.tokenStatus === "READY" ? void 0 : "Buat System User permanen di Meta Business Settings dengan izin whatsapp_business_messaging & whatsapp_business_management, lalu simpan token di Vercel Environment Variables (WHATSAPP_ACCESS_TOKEN).",
-    meta: {
-      configured: Boolean(process.env.WHATSAPP_ACCESS_TOKEN?.trim()),
-      permissionsCount: metaLive.tokenPermissions.length
+  {
+    const encKey = process.env.CIGAP_EMAIL_ENCRYPTION_KEY?.trim() || "";
+    const otpSecret = process.env.OTP_HASH_SECRET?.trim() || "";
+    const phoneKey = process.env.CIGAP_PHONE_ENCRYPTION_KEY?.trim() || "";
+    let status = "NOT CONFIGURED";
+    let summary = "CIGAP_EMAIL_ENCRYPTION_KEY belum dikonfigurasi (enkripsi AES-256-GCM alamat email pelapor masih memakai fallback sementara).";
+    let actionHint = "Generate kunci acak terpisah minimal 32 karakter (openssl rand -hex 32) untuk CIGAP_EMAIL_ENCRYPTION_KEY di environment server.";
+    if (encKey.length > 0 && encKey.length < 32) {
+      status = encKey.length >= 16 ? "NEEDS REVIEW" : "INVALID";
+      summary = `CIGAP_EMAIL_ENCRYPTION_KEY terlalu pendek (${encKey.length} karakter). Minimal 32 karakter acak untuk Production.`;
+    } else if (encKey.length >= 32 && (otpSecret && encKey === otpSecret || phoneKey && encKey === phoneKey)) {
+      status = "NEEDS REVIEW";
+      summary = "CIGAP_EMAIL_ENCRYPTION_KEY sama dengan kunci rahasia lain. Pisahkan kunci untuk isolasi kriptografi.";
+    } else if (encKey.length >= 32) {
+      status = "READY";
+      summary = "CIGAP_EMAIL_ENCRYPTION_KEY terkonfigurasi kuat & terpisah untuk enkripsi AES-256-GCM alamat email pelapor.";
+      actionHint = void 0;
     }
-  });
-  items.push({
-    id: "phone_number_id",
-    order: 8,
-    label: "Phone Number ID",
-    category: "whatsapp",
-    status: metaLive.phoneNumberStatus,
-    summary: metaLive.phoneNumberDetail,
-    actionHint: metaLive.phoneNumberStatus === "READY" ? void 0 : "Set WHATSAPP_PHONE_NUMBER_ID numerik dari WhatsApp Manager dan pastikan aset nomor tersebut diberikan ke System User.",
-    meta: {
-      configured: Boolean(process.env.WHATSAPP_PHONE_NUMBER_ID?.trim()),
-      verifiedName: metaLive.verifiedName || null
-    }
-  });
-  items.push({
-    id: "authentication_template",
-    order: 9,
-    label: "Authentication Template Status",
-    category: "whatsapp",
-    status: metaLive.templateStatus,
-    summary: metaLive.templateDetail,
-    actionHint: metaLive.templateStatus === "READY" ? void 0 : "Buat template kategori AUTHENTICATION (tombol COPY_CODE, bahasa sesuai WHATSAPP_OTP_TEMPLATE_LANGUAGE) di WhatsApp Manager dan tunggu hingga status aktual di Meta Graph API menjadi APPROVED.",
-    meta: {
-      actualStatus: metaLive.templateActualStatus || null,
-      actualCategory: metaLive.templateActualCategory || null,
-      actualLanguage: metaLive.templateActualLanguage || null,
-      hasOtpComponent: metaLive.templateHasOtpComponent ?? null,
-      codeExpirationMinutes: metaLive.templateCodeExpirationMinutes ?? null
-    }
-  });
+    items.push({
+      id: "email_encryption_key",
+      order: 7,
+      label: "Email Encryption Key",
+      category: "security",
+      status,
+      summary,
+      actionHint,
+      meta: { configured: encKey.length > 0, meetsProductionLength: encKey.length >= 32 }
+    });
+  }
   {
     const secret = process.env.OTP_HASH_SECRET?.trim() || "";
     let status = "NOT CONFIGURED";
@@ -4844,12 +5213,12 @@ async function runProductionPreflightCheck(options = {}) {
       summary = `OTP_HASH_SECRET terlalu pendek (${secret.length} karakter). Disarankan minimal 32 karakter acak untuk Production.`;
     } else if (secret.length >= 32) {
       status = "READY";
-      summary = "OTP_HASH_SECRET terkonfigurasi kuat (\u2265 32 karakter) pada environment server.";
+      summary = "OTP_HASH_SECRET terkonfigurasi kuat (\u2265 32 karakter) untuk HMAC Email OTP dan verifikasi grant.";
       actionHint = void 0;
     }
     items.push({
       id: "otp_hash_secret",
-      order: 10,
+      order: 8,
       label: "OTP Hash Secret",
       category: "security",
       status,
@@ -4877,7 +5246,7 @@ async function runProductionPreflightCheck(options = {}) {
     }
     items.push({
       id: "phone_encryption_key",
-      order: 11,
+      order: 9,
       label: "Phone Encryption Key",
       category: "security",
       status,
@@ -4887,56 +5256,12 @@ async function runProductionPreflightCheck(options = {}) {
     });
   }
   {
-    const verifyToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN?.trim() || "";
-    const appSecret = process.env.WHATSAPP_APP_SECRET?.trim() || "";
     let status = "NOT CONFIGURED";
-    let summary = "WHATSAPP_WEBHOOK_VERIFY_TOKEN dan WHATSAPP_APP_SECRET belum dikonfigurasi (GET/POST /api/webhooks/whatsapp belum siap untuk callback Meta).";
-    let actionHint = "Set WHATSAPP_WEBHOOK_VERIFY_TOKEN & WHATSAPP_APP_SECRET di Vercel, lalu daftarkan callback URL https://<domain>/api/webhooks/whatsapp di Meta App Dashboard.";
-    let hmacSelfTestOk = false;
-    if (verifyToken && appSecret) {
-      if (verifyToken.length < 16 || appSecret.length < 16) {
-        status = "NEEDS REVIEW";
-        summary = "Token verifikasi atau App Secret webhook terlalu pendek; periksa kembali nilai dari Meta App Dashboard.";
-      } else {
-        const probePayload = Buffer.from('{"object":"whatsapp_business_account","entry":[]}', "utf8");
-        const validSig = `sha256=${crypto3.createHmac("sha256", appSecret).update(probePayload).digest("hex")}`;
-        const forgedSig = `sha256=${"0".repeat(64)}`;
-        hmacSelfTestOk = verifyMetaWebhookSignature(probePayload, validSig) && !verifyMetaWebhookSignature(probePayload, forgedSig) && !verifyMetaWebhookSignature(probePayload, void 0);
-        if (hmacSelfTestOk) {
-          status = "READY";
-          summary = "Webhook GET verification & POST X-Hub-Signature-256 (HMAC-SHA256 raw-body fail-closed + event deduplication) tervalidasi dan siap menerima callback Meta.";
-          actionHint = void 0;
-        } else {
-          status = "INVALID";
-          summary = "Uji mandiri verifikasi HMAC-SHA256 webhook gagal. Periksa WHATSAPP_APP_SECRET.";
-        }
-      }
-    } else if (verifyToken || appSecret) {
-      status = "NEEDS REVIEW";
-      summary = `Konfigurasi webhook belum lengkap: ${!verifyToken ? "WHATSAPP_WEBHOOK_VERIFY_TOKEN kosong" : "WHATSAPP_APP_SECRET kosong"}.`;
-    }
-    items.push({
-      id: "webhook_verification",
-      order: 12,
-      label: "Webhook Verification",
-      category: "whatsapp",
-      status,
-      summary,
-      actionHint,
-      meta: {
-        verifyTokenConfigured: Boolean(verifyToken),
-        appSecretConfigured: Boolean(appSecret),
-        hmacSelfTestPassed: hmacSelfTestOk
-      }
-    });
-  }
-  {
-    let status = "NOT CONFIGURED";
-    let summary = "Rate limiter OTP masih menggunakan memori proses lokal (tidak konsisten lintas instance Vercel Serverless).";
+    let summary = "Rate limiter Email OTP masih menggunakan memori proses lokal (tidak konsisten lintas instance Vercel Serverless).";
     let actionHint = "Aktifkan PostgreSQL (CIGAP_STORAGE_DRIVER=postgres) agar tabel otp_rate_limits & otp_challenges menyimpan rate limit lintas instance.";
     if (pgActive) {
       status = "READY";
-      summary = "Rate limiting OTP (per-nomor, per-IP, cooldown 60 detik, batas 3/15 menit) tersimpan persisten di PostgreSQL (otp_rate_limits & otp_challenges).";
+      summary = "Rate limiting Email OTP (per-email, per-IP, cooldown 60 detik, batas 3/15 menit) tersimpan persisten di PostgreSQL (otp_rate_limits & otp_challenges).";
       actionHint = void 0;
     } else if (pgHealth.connected && pgHealth.schemaValid) {
       status = "NEEDS REVIEW";
@@ -4944,7 +5269,7 @@ async function runProductionPreflightCheck(options = {}) {
     }
     items.push({
       id: "rate_limit_storage",
-      order: 13,
+      order: 10,
       label: "Rate Limit Storage",
       category: "security",
       status,
@@ -4965,7 +5290,7 @@ async function runProductionPreflightCheck(options = {}) {
   const byId = new Map(items.map((it) => [it.id, it.status]));
   const databaseReady = byId.get("postgresql_connection") === "READY" && byId.get("database_schema") === "READY" && byId.get("migration_status") === "READY";
   const mediaReady = byId.get("photo_storage") === "READY";
-  const whatsappOtpProductionReady = databaseReady && byId.get("whatsapp_provider") === "READY" && byId.get("system_user_token") === "READY" && byId.get("phone_number_id") === "READY" && byId.get("authentication_template") === "READY" && byId.get("otp_hash_secret") === "READY" && byId.get("phone_encryption_key") === "READY" && byId.get("rate_limit_storage") === "READY";
+  const emailOtpProductionReady = databaseReady && byId.get("email_otp_provider") === "READY" && byId.get("email_encryption_key") === "READY" && byId.get("otp_hash_secret") === "READY" && byId.get("rate_limit_storage") === "READY";
   const canCutoverProduction = databaseReady && mediaReady && countsByStatus.INVALID === 0;
   const requiredEnvChecklist = [
     {
@@ -5006,81 +5331,67 @@ async function runProductionPreflightCheck(options = {}) {
       purpose: mediaStatus.driver === "s3" ? "Opsional (aktif memakai S3_ENDPOINT/S3_BUCKET/S3_REGION/S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY)" : "Token private store Vercel Blob (atau gunakan set variabel S3_* dengan CIGAP_MEDIA_DRIVER=s3)"
     },
     {
-      name: "WHATSAPP_PROVIDER",
-      group: "whatsapp",
-      configured: (process.env.WHATSAPP_PROVIDER || "meta_cloud_api").trim().toLowerCase() === "meta_cloud_api",
+      name: "EMAIL_OTP_PROVIDER",
+      group: "email_otp",
+      configured: (process.env.EMAIL_OTP_PROVIDER || "").trim().toLowerCase() === "gmail_smtp",
       requiredForProduction: true,
-      purpose: 'Wajib "meta_cloud_api" di Production'
+      purpose: 'Wajib "gmail_smtp" untuk pengiriman Email OTP nyata melalui Gmail SMTP'
     },
     {
-      name: "WHATSAPP_ACCESS_TOKEN",
-      group: "whatsapp",
-      configured: Boolean(process.env.WHATSAPP_ACCESS_TOKEN?.trim()),
+      name: "GMAIL_SMTP_HOST",
+      group: "email_otp",
+      configured: (process.env.GMAIL_SMTP_HOST || "").trim().toLowerCase() === "smtp.gmail.com",
       requiredForProduction: true,
-      purpose: "System User Access Token permanen Meta (server-side only)"
+      purpose: "Host SMTP Gmail (wajib smtp.gmail.com)"
     },
     {
-      name: "WHATSAPP_PHONE_NUMBER_ID",
-      group: "whatsapp",
-      configured: Boolean(process.env.WHATSAPP_PHONE_NUMBER_ID?.trim()),
+      name: "GMAIL_SMTP_PORT",
+      group: "email_otp",
+      configured: (process.env.GMAIL_SMTP_PORT || "").trim() === "465",
       requiredForProduction: true,
-      purpose: "ID numerik nomor WhatsApp Business pengirim OTP"
+      purpose: "Port SMTPS Gmail (wajib 465)"
     },
     {
-      name: "WHATSAPP_BUSINESS_ACCOUNT_ID",
-      group: "whatsapp",
-      configured: Boolean(process.env.WHATSAPP_BUSINESS_ACCOUNT_ID?.trim()),
+      name: "GMAIL_SMTP_SECURE",
+      group: "email_otp",
+      configured: (process.env.GMAIL_SMTP_SECURE || "").trim().toLowerCase() === "true",
       requiredForProduction: true,
-      purpose: "ID numerik WABA untuk validasi live template Authentication"
+      purpose: 'Wajib "true" untuk koneksi TLS langsung pada port 465'
     },
     {
-      name: "WHATSAPP_OTP_TEMPLATE_NAME",
-      group: "whatsapp",
-      configured: Boolean(process.env.WHATSAPP_OTP_TEMPLATE_NAME?.trim()),
+      name: "GMAIL_SMTP_USER",
+      group: "email_otp",
+      configured: emailOtpRuntime.smtpUserConfigured,
       requiredForProduction: true,
-      purpose: "Nama template kategori AUTHENTICATION yang sudah APPROVED di Meta"
+      purpose: "Alamat akun Gmail khusus aplikasi CiGap (juga digunakan sebagai pengirim CiGap <email>)"
     },
     {
-      name: "WHATSAPP_OTP_TEMPLATE_LANGUAGE",
-      group: "whatsapp",
-      configured: Boolean(process.env.WHATSAPP_OTP_TEMPLATE_LANGUAGE?.trim()),
+      name: "GMAIL_SMTP_APP_PASSWORD",
+      group: "email_otp",
+      configured: (process.env.GMAIL_SMTP_APP_PASSWORD || "").replace(/\s+/g, "").length >= 16,
       requiredForProduction: true,
-      purpose: 'Kode bahasa template (mis. "id")'
+      purpose: "Google App Password 16 karakter (server-side only, tidak pernah ditampilkan atau dicatat ke log)"
     },
     {
-      name: "META_GRAPH_API_VERSION",
-      group: "whatsapp",
-      configured: Boolean(process.env.META_GRAPH_API_VERSION?.trim()),
+      name: "CIGAP_EMAIL_ENCRYPTION_KEY",
+      group: "security",
+      configured: (process.env.CIGAP_EMAIL_ENCRYPTION_KEY?.trim().length || 0) >= 32,
       requiredForProduction: true,
-      purpose: 'Versi Meta Graph API yang didukung (mis. "v21.0")'
-    },
-    {
-      name: "WHATSAPP_WEBHOOK_VERIFY_TOKEN",
-      group: "whatsapp",
-      configured: Boolean(process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN?.trim()),
-      requiredForProduction: true,
-      purpose: "Token rahasia verifikasi GET /api/webhooks/whatsapp"
-    },
-    {
-      name: "WHATSAPP_APP_SECRET",
-      group: "whatsapp",
-      configured: Boolean(process.env.WHATSAPP_APP_SECRET?.trim()),
-      requiredForProduction: true,
-      purpose: "App Secret Meta untuk validasi X-Hub-Signature-256 (HMAC-SHA256)"
+      purpose: "Kunci rahasia \u2265 32 karakter terpisah untuk enkripsi AES-256-GCM alamat email pelapor"
     },
     {
       name: "OTP_HASH_SECRET",
       group: "security",
       configured: (process.env.OTP_HASH_SECRET?.trim().length || 0) >= 32,
       requiredForProduction: true,
-      purpose: "Kunci rahasia \u2265 32 karakter untuk HMAC OTP & phone hash"
+      purpose: "Kunci rahasia \u2265 32 karakter untuk HMAC Email OTP, grant verifikasi, & phone hash"
     },
     {
       name: "CIGAP_PHONE_ENCRYPTION_KEY",
       group: "security",
       configured: (process.env.CIGAP_PHONE_ENCRYPTION_KEY?.trim().length || 0) >= 32,
       requiredForProduction: true,
-      purpose: "Kunci rahasia \u2265 32 karakter terpisah untuk enkripsi AES-256-GCM kontak warga"
+      purpose: "Kunci rahasia \u2265 32 karakter terpisah untuk enkripsi AES-256-GCM kontak telepon warga"
     },
     {
       name: "CIGAP_ADMIN_PASSCODE",
@@ -5106,7 +5417,7 @@ async function runProductionPreflightCheck(options = {}) {
     overall: {
       databaseReady,
       mediaReady,
-      whatsappOtpProductionReady,
+      emailOtpProductionReady,
       canCutoverProduction,
       readyCount: countsByStatus.READY,
       totalCount: items.length,
@@ -5899,11 +6210,11 @@ function withDatabaseWriteLock(task) {
   return run;
 }
 function hashSecretToken(raw) {
-  return crypto4.createHash("sha256").update(raw, "utf8").digest("hex");
+  return crypto6.createHash("sha256").update(raw, "utf8").digest("hex");
 }
 function hashStaffPassword(password) {
-  const salt = crypto4.randomBytes(16).toString("hex");
-  const derived = crypto4.scryptSync(password, salt, 64).toString("hex");
+  const salt = crypto6.randomBytes(16).toString("hex");
+  const derived = crypto6.scryptSync(password, salt, 64).toString("hex");
   return `scrypt$${salt}$${derived}`;
 }
 function verifyStaffPassword(password, storedHash) {
@@ -5913,16 +6224,16 @@ function verifyStaffPassword(password, storedHash) {
   const [, salt, expectedHex] = parts;
   if (!salt || !expectedHex) return false;
   try {
-    const derivedBuf = crypto4.scryptSync(password, salt, 64);
+    const derivedBuf = crypto6.scryptSync(password, salt, 64);
     const expectedBuf = Buffer.from(expectedHex, "hex");
     if (derivedBuf.length !== expectedBuf.length) return false;
-    return crypto4.timingSafeEqual(derivedBuf, expectedBuf);
+    return crypto6.timingSafeEqual(derivedBuf, expectedBuf);
   } catch {
     return false;
   }
 }
 function generateSecretTrackingToken() {
-  const hex = crypto4.randomBytes(9).toString("hex").toUpperCase();
+  const hex = crypto6.randomBytes(9).toString("hex").toUpperCase();
   return `CGP-${hex.slice(0, 6)}-${hex.slice(6, 12)}-${hex.slice(12, 18)}`;
 }
 function isRealReporterName2(raw) {
@@ -6114,7 +6425,7 @@ function sessionToStaffUser(s) {
 function appendAuditLog(database, entry) {
   const now = /* @__PURE__ */ new Date();
   const record = {
-    id: `aud-${Date.now()}-${crypto4.randomUUID().slice(0, 6)}`,
+    id: `aud-${Date.now()}-${crypto6.randomUUID().slice(0, 6)}`,
     timestamp: formatWibNow(now),
     createdAtIso: now.toISOString(),
     ...entry
@@ -6124,9 +6435,9 @@ function appendAuditLog(database, entry) {
   return record;
 }
 function timingSafeMatchString(candidate, expected) {
-  const candidateDigest = crypto4.createHash("sha256").update(candidate, "utf8").digest();
-  const expectedDigest = crypto4.createHash("sha256").update(expected, "utf8").digest();
-  return crypto4.timingSafeEqual(candidateDigest, expectedDigest);
+  const candidateDigest = crypto6.createHash("sha256").update(candidate, "utf8").digest();
+  const expectedDigest = crypto6.createHash("sha256").update(expected, "utf8").digest();
+  return crypto6.timingSafeEqual(candidateDigest, expectedDigest);
 }
 function getConfiguredAdminPasscodes() {
   const list = [
@@ -6196,7 +6507,7 @@ function saveSessionsAtomic(sessionsMap) {
   const serialized = JSON.stringify({ sessions: activeSessions }, null, 2);
   const tmpFile = path3.join(
     getDataDir(),
-    `cigap-sessions.json.tmp-${process.pid}-${Date.now()}-${crypto4.randomUUID().slice(0, 8)}`
+    `cigap-sessions.json.tmp-${process.pid}-${Date.now()}-${crypto6.randomUUID().slice(0, 8)}`
   );
   let fd = null;
   try {
@@ -6281,7 +6592,7 @@ function getOrCreateSupporterHash(req, res) {
   if (typeof existingToken === "string" && /^[a-f0-9]{64}$/i.test(existingToken)) {
     return hashSecretToken(existingToken);
   }
-  const freshToken = crypto4.randomBytes(32).toString("hex");
+  const freshToken = crypto6.randomBytes(32).toString("hex");
   res.append("Set-Cookie", buildSupporterCookieHeader(freshToken, isHttpsRequest(req)));
   return hashSecretToken(freshToken);
 }
@@ -6530,7 +6841,7 @@ function saveDatabase(database) {
   const serialized = JSON.stringify(database, null, 2);
   const tmpFile = path3.join(
     getDataDir(),
-    `cigap-db.json.tmp-${process.pid}-${Date.now()}-${crypto4.randomUUID().slice(0, 8)}`
+    `cigap-db.json.tmp-${process.pid}-${Date.now()}-${crypto6.randomUUID().slice(0, 8)}`
   );
   let fd = null;
   try {
@@ -6852,7 +7163,10 @@ function createCigapServerApp() {
       }
     })
   );
-  const otpIpSendHistory = /* @__PURE__ */ new Map();
+  registerEmailOtpRoutes(app2, {
+    isAllowedOrigin,
+    getClientIp
+  });
   const getValidAdminSession = async (req) => {
     const cookies = parseCookies(req);
     const rawSessionId = cookies[ADMIN_SESSION_COOKIE];
@@ -7096,8 +7410,8 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
   });
   const issueStaffSession = async (req, res, staffInfo) => {
     const now = Date.now();
-    const rawSessionId = crypto4.randomBytes(32).toString("hex");
-    const rawCsrfToken = crypto4.randomBytes(32).toString("hex");
+    const rawSessionId = crypto6.randomBytes(32).toString("hex");
+    const rawCsrfToken = crypto6.randomBytes(32).toString("hex");
     const expiresAtMs = now + SESSION_TTL_MS;
     const sessionRecord = {
       sessionIdHash: hashSecretToken(rawSessionId),
@@ -7188,7 +7502,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       }
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       const newAdmin = {
-        id: `stf-${Date.now()}-${crypto4.randomUUID().slice(0, 6)}`,
+        id: `stf-${Date.now()}-${crypto6.randomUUID().slice(0, 6)}`,
         username: cleanUsername,
         fullName: cleanFullName,
         role: "SUPER_ADMIN",
@@ -7407,7 +7721,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       res.json({ authenticated: false });
       return;
     }
-    const freshCsrfToken = crypto4.randomBytes(32).toString("hex");
+    const freshCsrfToken = crypto6.randomBytes(32).toString("hex");
     session.csrfTokenHash = hashSecretToken(freshCsrfToken);
     adminSessions.set(session.sessionIdHash, session);
     try {
@@ -7778,7 +8092,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           const previewToken = typeof req.query.t === "string" ? req.query.t.trim() : "";
           const hasValidUnlinkedPreviewToken = Boolean(
             previewToken && record.accessTokenHash && isPreviewTokenWithinTtl(record.createdAt) && timingSafeHexEquals(
-              crypto4.createHash("sha256").update(previewToken, "utf8").digest("hex"),
+              crypto6.createHash("sha256").update(previewToken, "utf8").digest("hex"),
               record.accessTokenHash
             )
           );
@@ -7812,484 +8126,6 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       console.error("Media proxy error:", err);
       sendNoStoreMediaJson(res, 500, { error: "Gagal memuat media dari penyimpanan privat." });
     }
-  });
-  app2.get("/api/otp/whatsapp/status", (_req, res) => {
-    const status = getWhatsAppOtpRuntimeStatus();
-    res.json({
-      mode: status.mode,
-      provider: status.provider,
-      isProduction: status.isProduction,
-      isSimulation: status.isSimulation,
-      realWhatsAppReady: status.realWhatsAppReady,
-      persistentDbReady: status.persistentDbReady,
-      templateApproved: status.templateApproved,
-      templateNameConfigured: status.templateNameConfigured,
-      templateLanguage: status.templateLanguage,
-      ttlSeconds: status.ttlSeconds,
-      resendCooldownSeconds: status.resendCooldownSeconds,
-      maxAttempts: status.maxAttempts,
-      maxSendsPerWindow: status.maxSendsPerWindow,
-      missingRequirements: status.missingRequirements,
-      statusMessage: status.statusMessage
-    });
-  });
-  app2.post("/api/otp/whatsapp/send", async (req, res) => {
-    if (!isAllowedOrigin(req)) {
-      res.status(403).json({ error: "Origin permintaan verifikasi WhatsApp tidak diizinkan." });
-      return;
-    }
-    const { status: runtimeStatus, provider } = resolveActiveOtpProvider();
-    if (!provider || runtimeStatus.mode === "unconfigured_blocked") {
-      res.status(503).json({
-        error: runtimeStatus.statusMessage,
-        mode: runtimeStatus.mode,
-        missingRequirements: runtimeStatus.missingRequirements
-      });
-      return;
-    }
-    const body = req.body;
-    if (body?.consent !== true) {
-      res.status(400).json({
-        error: "Mohon setujui penerimaan kode verifikasi melalui WhatsApp terlebih dahulu sebelum meminta OTP."
-      });
-      return;
-    }
-    const rawPhone = typeof body?.phone === "string" ? body.phone.trim() : "";
-    const e164Phone = normalizePhoneToE164(rawPhone);
-    if (!e164Phone) {
-      res.status(400).json({
-        error: "Format nomor WhatsApp tidak valid. Gunakan nomor aktif Indonesia (contoh: 0812xxxxxxxx atau +62812xxxxxxxx)."
-      });
-      return;
-    }
-    const purpose = body?.purpose === "contact_verification" ? "contact_verification" : "report_submission";
-    const cfg = getOtpConfigValues();
-    const nowMs = Date.now();
-    const clientIp = getClientIp(req);
-    const phoneHash = hashNormalizedPhone(e164Phone);
-    const phoneMasked = maskE164Phone(e164Phone);
-    let ipTimestamps = [];
-    if (isPostgresDriverEnabled()) {
-      const pgRate = await checkAndConsumePgRateLimit({
-        rateKey: `otp_ip:${clientIp}`,
-        windowMs: cfg.windowMs,
-        maxRequests: cfg.ipMaxSendsPerWindow
-      });
-      if (!pgRate.allowed) {
-        res.setHeader("Retry-After", String(pgRate.retryAfterSeconds));
-        res.status(429).json({
-          error: "Terlalu banyak permintaan kode OTP dari jaringan ini. Silakan tunggu beberapa menit sebelum mencoba lagi.",
-          retryAfterSeconds: pgRate.retryAfterSeconds
-        });
-        return;
-      }
-    } else {
-      ipTimestamps = (otpIpSendHistory.get(clientIp) || []).filter(
-        (ts) => nowMs - ts <= cfg.windowMs
-      );
-      if (ipTimestamps.length >= cfg.ipMaxSendsPerWindow) {
-        const oldest = ipTimestamps[0] || nowMs;
-        const retryAfterSeconds = Math.max(1, Math.ceil((oldest + cfg.windowMs - nowMs) / 1e3));
-        res.setHeader("Retry-After", String(retryAfterSeconds));
-        res.status(429).json({
-          error: "Terlalu banyak permintaan kode OTP dari jaringan ini. Silakan tunggu beberapa menit sebelum mencoba lagi.",
-          retryAfterSeconds
-        });
-        return;
-      }
-    }
-    const preCheck = await withDatabaseWriteLock(async () => {
-      const currentDb = await loadDatabaseUnified();
-      const challenges = Array.isArray(currentDb.otpChallenges) ? currentDb.otpChallenges : [];
-      const recentForPhone = challenges.filter(
-        (ch) => ch.phoneHash === phoneHash && nowMs - ch.sentAtMs <= cfg.windowMs && ch.deliveryStatus !== "failed"
-      ).sort((a, b) => b.sentAtMs - a.sentAtMs);
-      const latest = recentForPhone[0];
-      if (latest && nowMs < latest.resendAvailableAtMs) {
-        const retryAfterSeconds = Math.max(
-          1,
-          Math.ceil((latest.resendAvailableAtMs - nowMs) / 1e3)
-        );
-        return {
-          blocked: "cooldown",
-          retryAfterSeconds
-        };
-      }
-      if (recentForPhone.length >= cfg.maxSendsPerWindow) {
-        const oldestInWindow = recentForPhone[recentForPhone.length - 1];
-        const retryAfterSeconds = Math.max(
-          1,
-          Math.ceil((oldestInWindow.sentAtMs + cfg.windowMs - nowMs) / 1e3)
-        );
-        return {
-          blocked: "rate_limit",
-          retryAfterSeconds
-        };
-      }
-      return { blocked: null };
-    });
-    if (preCheck.blocked === "cooldown") {
-      res.setHeader("Retry-After", String(preCheck.retryAfterSeconds));
-      res.status(429).json({
-        error: `Mohon tunggu ${preCheck.retryAfterSeconds} detik sebelum meminta kode verifikasi baru.`,
-        retryAfterSeconds: preCheck.retryAfterSeconds
-      });
-      return;
-    }
-    if (preCheck.blocked === "rate_limit") {
-      res.setHeader("Retry-After", String(preCheck.retryAfterSeconds));
-      res.status(429).json({
-        error: "Batas pengiriman kode OTP untuk nomor ini tercapai (maksimal 3 kali dalam 15 menit). Anda tetap dapat mengirim laporan tanpa verifikasi WhatsApp.",
-        retryAfterSeconds: preCheck.retryAfterSeconds
-      });
-      return;
-    }
-    const challengeId = `otp_${crypto4.randomBytes(12).toString("hex")}`;
-    const rawOtpCode = generateSecureSixDigitOtp();
-    const otpHash = computeOtpHmac({
-      challengeId,
-      phoneHash,
-      purpose,
-      otpCode: rawOtpCode
-    });
-    const providerResult = await provider.sendAuthenticationOtp({
-      e164Phone,
-      otpCode: rawOtpCode,
-      challengeId,
-      ttlMinutes: Math.max(1, Math.round(cfg.ttlSeconds / 60))
-    });
-    const sentAtMs = Date.now();
-    const expiresAtMs = sentAtMs + cfg.ttlSeconds * 1e3;
-    const resendAvailableAtMs = sentAtMs + cfg.resendCooldownSeconds * 1e3;
-    const sentAtIso = new Date(sentAtMs).toISOString();
-    const expiresAtIso = new Date(expiresAtMs).toISOString();
-    const resendAvailableAtIso = new Date(resendAvailableAtMs).toISOString();
-    await withDatabaseWriteLock(async () => {
-      const currentDb = await loadDatabaseUnified();
-      const record = {
-        id: `och-${sentAtMs}-${crypto4.randomUUID().slice(0, 6)}`,
-        challengeId,
-        phoneHash,
-        phoneMasked,
-        otpHash,
-        purpose,
-        expiresAtMs,
-        expiresAt: expiresAtIso,
-        attempts: 0,
-        maxAttempts: cfg.maxAttempts,
-        sentAtMs,
-        sentAt: sentAtIso,
-        resendAvailableAtMs,
-        resendAvailableAt: resendAvailableAtIso,
-        provider: providerResult.provider,
-        providerMessageId: providerResult.providerMessageId,
-        deliveryStatus: providerResult.deliveryStatus,
-        createdAt: sentAtIso
-      };
-      currentDb.otpChallenges = [...currentDb.otpChallenges || [], record];
-      appendAuditLog(currentDb, {
-        actorId: "citizen-guest",
-        actorName: `Warga (${phoneMasked})`,
-        actorRole: "SYSTEM_OTP",
-        action: providerResult.ok ? "OTP_WHATSAPP_SENT" : "OTP_WHATSAPP_SEND_FAILED",
-        targetType: "otp",
-        targetId: challengeId,
-        details: providerResult.ok ? `Kode OTP dikirim ke ${phoneMasked} via ${providerResult.provider} (${providerResult.deliveryStatus}, tujuan: ${purpose}).` : `Pengiriman OTP ke ${phoneMasked} gagal (${providerResult.errorCode || "UNKNOWN"}).`,
-        ip: clientIp
-      });
-      await saveDatabaseUnified(currentDb);
-      db = currentDb;
-    });
-    if (!providerResult.ok) {
-      res.status(502).json({
-        error: providerResult.safeErrorMessage || "Gagal mengirim kode verifikasi WhatsApp. Silakan coba beberapa saat lagi.",
-        delivery_status: "failed"
-      });
-      return;
-    }
-    if (!isPostgresDriverEnabled()) {
-      ipTimestamps.push(sentAtMs);
-      otpIpSendHistory.set(clientIp, ipTimestamps);
-    }
-    res.status(200).json({
-      challenge_id: challengeId,
-      expires_at: expiresAtIso,
-      resend_available_at: resendAvailableAtIso,
-      delivery_status: providerResult.deliveryStatus,
-      mode: runtimeStatus.mode,
-      is_simulation: runtimeStatus.isSimulation,
-      phone_masked: phoneMasked,
-      max_attempts: cfg.maxAttempts
-    });
-  });
-  app2.post("/api/otp/whatsapp/verify", async (req, res) => {
-    if (!isAllowedOrigin(req)) {
-      res.status(403).json({ error: "Origin permintaan verifikasi kode tidak diizinkan." });
-      return;
-    }
-    const body = req.body;
-    const challengeId = typeof body?.challenge_id === "string" ? body.challenge_id.trim() : "";
-    const rawPhone = typeof body?.phone === "string" ? body.phone.trim() : "";
-    const rawOtp = typeof body?.otp === "string" ? body.otp.replace(/\s+/g, "").trim() : "";
-    if (!challengeId || !rawPhone || !/^\d{6}$/.test(rawOtp)) {
-      res.status(400).json({
-        error: "Kode verifikasi tidak sesuai atau sudah kedaluwarsa."
-      });
-      return;
-    }
-    const e164Phone = normalizePhoneToE164(rawPhone);
-    if (!e164Phone) {
-      res.status(400).json({
-        error: "Kode verifikasi tidak sesuai atau sudah kedaluwarsa."
-      });
-      return;
-    }
-    const phoneHash = hashNormalizedPhone(e164Phone);
-    const phoneMasked = maskE164Phone(e164Phone);
-    const clientIp = getClientIp(req);
-    const cfg = getOtpConfigValues();
-    const outcome = await withDatabaseWriteLock(async () => {
-      const currentDb = await loadDatabaseUnified();
-      const challenges = Array.isArray(currentDb.otpChallenges) ? currentDb.otpChallenges : [];
-      const idx = challenges.findIndex((c) => c.challengeId === challengeId);
-      if (idx === -1) {
-        return { ok: false, status: 400, error: "Kode verifikasi tidak sesuai atau sudah kedaluwarsa." };
-      }
-      const challenge = challenges[idx];
-      const nowMs = Date.now();
-      if (!timingSafeHexEquals(challenge.phoneHash, phoneHash)) {
-        return { ok: false, status: 400, error: "Kode verifikasi tidak sesuai atau sudah kedaluwarsa." };
-      }
-      if (challenge.verifiedAt || challenge.consumedAt) {
-        appendAuditLog(currentDb, {
-          actorId: "citizen-guest",
-          actorName: `Warga (${phoneMasked})`,
-          actorRole: "SYSTEM_OTP",
-          action: "OTP_WHATSAPP_REPLAY_BLOCKED",
-          targetType: "otp",
-          targetId: challengeId,
-          details: `Percobaan pemakaian ulang challenge OTP untuk ${phoneMasked} ditolak.`,
-          ip: clientIp
-        });
-        await saveDatabaseUnified(currentDb);
-        db = currentDb;
-        return { ok: false, status: 400, error: "Kode verifikasi tidak sesuai atau sudah kedaluwarsa." };
-      }
-      if (nowMs > challenge.expiresAtMs) {
-        appendAuditLog(currentDb, {
-          actorId: "citizen-guest",
-          actorName: `Warga (${phoneMasked})`,
-          actorRole: "SYSTEM_OTP",
-          action: "OTP_WHATSAPP_EXPIRED",
-          targetType: "otp",
-          targetId: challengeId,
-          details: `Verifikasi OTP untuk ${phoneMasked} ditolak karena kode sudah kedaluwarsa.`,
-          ip: clientIp
-        });
-        await saveDatabaseUnified(currentDb);
-        db = currentDb;
-        return { ok: false, status: 400, error: "Kode verifikasi tidak sesuai atau sudah kedaluwarsa." };
-      }
-      if (challenge.attempts >= challenge.maxAttempts) {
-        return {
-          ok: false,
-          status: 429,
-          error: "Batas maksimal percobaan verifikasi (5 kali) telah tercapai. Silakan minta kode verifikasi baru.",
-          remainingAttempts: 0
-        };
-      }
-      const expectedHash = computeOtpHmac({
-        challengeId: challenge.challengeId,
-        phoneHash: challenge.phoneHash,
-        purpose: challenge.purpose,
-        otpCode: rawOtp
-      });
-      if (!timingSafeHexEquals(expectedHash, challenge.otpHash)) {
-        challenge.attempts += 1;
-        const remainingAttempts = Math.max(0, challenge.maxAttempts - challenge.attempts);
-        challenges[idx] = challenge;
-        currentDb.otpChallenges = challenges;
-        appendAuditLog(currentDb, {
-          actorId: "citizen-guest",
-          actorName: `Warga (${phoneMasked})`,
-          actorRole: "SYSTEM_OTP",
-          action: "OTP_WHATSAPP_VERIFY_FAILED",
-          targetType: "otp",
-          targetId: challengeId,
-          details: `Percobaan OTP salah untuk ${phoneMasked} (${challenge.attempts}/${challenge.maxAttempts}).`,
-          ip: clientIp
-        });
-        await saveDatabaseUnified(currentDb);
-        db = currentDb;
-        return {
-          ok: false,
-          status: remainingAttempts === 0 ? 429 : 400,
-          error: remainingAttempts === 0 ? "Batas maksimal percobaan verifikasi tercapai. Silakan minta kode verifikasi baru." : "Kode verifikasi tidak sesuai atau sudah kedaluwarsa.",
-          remainingAttempts
-        };
-      }
-      const verifiedAtIso = new Date(nowMs).toISOString();
-      const grantExpiresAtMs = nowMs + cfg.grantTtlMs;
-      const grantExpiresAtIso = new Date(grantExpiresAtMs).toISOString();
-      const { grantToken, grantTokenHash } = createSignedVerificationGrant({
-        challengeId: challenge.challengeId,
-        phoneHash: challenge.phoneHash,
-        purpose: challenge.purpose,
-        verifiedAt: verifiedAtIso,
-        expiresAtMs: grantExpiresAtMs
-      });
-      challenge.verifiedAt = verifiedAtIso;
-      challenge.grantTokenHash = grantTokenHash;
-      challenge.grantExpiresAtMs = grantExpiresAtMs;
-      challenges[idx] = challenge;
-      currentDb.otpChallenges = challenges;
-      appendAuditLog(currentDb, {
-        actorId: "citizen-guest",
-        actorName: `Warga (${phoneMasked})`,
-        actorRole: "SYSTEM_OTP",
-        action: "OTP_WHATSAPP_VERIFIED",
-        targetType: "otp",
-        targetId: challengeId,
-        details: `Nomor WhatsApp ${phoneMasked} berhasil diverifikasi melalui OTP (${challenge.provider}).`,
-        ip: clientIp
-      });
-      await saveDatabaseUnified(currentDb);
-      db = currentDb;
-      return {
-        ok: true,
-        grantToken,
-        verifiedAtIso,
-        grantExpiresAtIso,
-        isSimulation: challenge.provider === "mock_dev"
-      };
-    });
-    if (!outcome.ok) {
-      res.status(outcome.status).json({
-        verified: false,
-        error: outcome.error,
-        remainingAttempts: "remainingAttempts" in outcome ? outcome.remainingAttempts : void 0
-      });
-      return;
-    }
-    clearDevSimulationPreview(challengeId);
-    res.status(200).json({
-      verified: true,
-      verification_grant: outcome.grantToken,
-      verified_at: outcome.verifiedAtIso,
-      grant_expires_at: outcome.grantExpiresAtIso,
-      phone_masked: phoneMasked,
-      is_simulation: outcome.isSimulation
-    });
-  });
-  app2.get("/api/otp/dev-simulation/:challengeId", (req, res) => {
-    if (isProductionRuntime()) {
-      res.status(404).json({ error: "Endpoint tidak tersedia." });
-      return;
-    }
-    const preview = getDevSimulationPreview(req.params.challengeId);
-    if (!preview) {
-      res.status(404).json({ error: "Pratinjau simulasi OTP tidak ditemukan atau sudah kedaluwarsa." });
-      return;
-    }
-    res.json({
-      simulation: true,
-      challenge_id: preview.challengeId,
-      phone_masked: preview.phoneMasked,
-      otp_code: preview.otpCode,
-      template_name: preview.templateName,
-      notice: "MODE SIMULASI OTP (DEVELOPMENT) \u2014 Pesan WhatsApp sungguhan tidak dikirim. Fitur ini otomatis dinonaktifkan di Production."
-    });
-  });
-  app2.get("/api/webhooks/whatsapp", (req, res) => {
-    const mode = typeof req.query["hub.mode"] === "string" ? req.query["hub.mode"] : "";
-    const token = typeof req.query["hub.verify_token"] === "string" ? req.query["hub.verify_token"] : "";
-    const challenge = typeof req.query["hub.challenge"] === "string" ? req.query["hub.challenge"] : "";
-    const expectedToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN?.trim() || "";
-    if (mode === "subscribe" && expectedToken && token && timingSafeMatchString(token, expectedToken)) {
-      res.status(200).type("text/plain").send(challenge);
-      return;
-    }
-    res.status(403).json({ error: "Verifikasi webhook WhatsApp ditolak." });
-  });
-  app2.post("/api/webhooks/whatsapp", async (req, res) => {
-    const rawBody = req.rawBody;
-    const signature = req.header("x-hub-signature-256");
-    if (!rawBody || !verifyMetaWebhookSignature(rawBody, signature)) {
-      res.status(403).json({ error: "Signature webhook Meta tidak valid." });
-      return;
-    }
-    const payload = req.body;
-    const statusUpdates = [];
-    for (const entry of payload?.entry || []) {
-      for (const change of entry?.changes || []) {
-        for (const st of change?.value?.statuses || []) {
-          if (typeof st?.id === "string" && st.id && (st.status === "sent" || st.status === "delivered" || st.status === "read" || st.status === "failed")) {
-            statusUpdates.push({
-              messageId: st.id,
-              status: st.status,
-              eventKey: computeWebhookEventKey(st.id, st.status, st.timestamp)
-            });
-          }
-        }
-      }
-    }
-    let updatedCount = 0;
-    let deduplicatedCount = 0;
-    if (statusUpdates.length > 0) {
-      await withDatabaseWriteLock(async () => {
-        const currentDb = await loadDatabaseUnified();
-        const challenges = Array.isArray(currentDb.otpChallenges) ? currentDb.otpChallenges : [];
-        const seenEventKeys = new Set(currentDb.webhookEventKeys || []);
-        let changed = false;
-        for (const upd of statusUpdates) {
-          let isNewEvent = true;
-          if (isPostgresDriverEnabled()) {
-            isNewEvent = await recordWebhookEventIfNewPg({
-              eventKey: upd.eventKey,
-              provider: "whatsapp_cloud_api",
-              messageId: upd.messageId,
-              deliveryStatus: upd.status
-            });
-          } else if (seenEventKeys.has(upd.eventKey)) {
-            isNewEvent = false;
-          } else {
-            seenEventKeys.add(upd.eventKey);
-          }
-          if (!isNewEvent) {
-            deduplicatedCount += 1;
-            continue;
-          }
-          const target = challenges.find((c) => c.providerMessageId === upd.messageId);
-          if (target) {
-            target.deliveryStatus = upd.status;
-            updatedCount += 1;
-            changed = true;
-            appendAuditLog(currentDb, {
-              actorId: "meta-webhook",
-              actorName: "Webhook WhatsApp Cloud API",
-              actorRole: "SYSTEM_OTP",
-              action: "OTP_DELIVERY_STATUS_UPDATED",
-              targetType: "otp",
-              targetId: target.challengeId,
-              details: `Status pengiriman OTP untuk ${target.phoneMasked} diperbarui menjadi "${upd.status}".`
-            });
-          } else {
-            changed = true;
-          }
-        }
-        if (changed) {
-          currentDb.otpChallenges = challenges;
-          currentDb.webhookEventKeys = Array.from(seenEventKeys).slice(-5e3);
-          await saveDatabaseUnified(currentDb);
-          db = currentDb;
-        }
-      });
-    }
-    res.status(200).json({
-      received: true,
-      updated: updatedCount,
-      deduplicated: deduplicatedCount
-    });
   });
   const reverseGeocodeCache = /* @__PURE__ */ new Map();
   const reverseGeocodeRateMap = /* @__PURE__ */ new Map();
@@ -8902,7 +8738,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       }
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       const created = {
-        id: `stf-${Date.now()}-${crypto4.randomUUID().slice(0, 6)}`,
+        id: `stf-${Date.now()}-${crypto6.randomUUID().slice(0, 6)}`,
         username: cleanUsername,
         fullName: cleanFullName,
         role,
@@ -9022,11 +8858,9 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       storageStatus: getStorageStatusInfo()
     });
   });
-  app2.get("/api/admin/preflight", requireStaffAuth("canManageSettings"), async (req, res) => {
+  app2.get("/api/admin/preflight", requireStaffAuth("canManageSettings"), async (_req, res) => {
     try {
-      const forceRefreshMeta = req.query.refresh === "1" || req.query.refresh === "true";
       const report = await runProductionPreflightCheck({
-        forceRefreshMeta,
         dataDir: getDataDir(),
         rootDir: ROOT_DIR
       });
@@ -9116,15 +8950,35 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       const normalizedDescription = typeof incoming.description === "string" && incoming.description.trim() ? incoming.description.trim() : `Laporan keluhan warga terkait masalah ${normalizedCategory.replace(/_/g, " ")} (${normalizedSubtype || "Umum"}) di wilayah ${normalizedLocation}, Ciputat.`;
       const rawNameInput = typeof incoming.reporterName === "string" ? incoming.reporterName.trim() : "";
       const rawPhoneInput = typeof incoming.reporterPhone === "string" ? incoming.reporterPhone.trim() : "";
-      const rawGrantInput = typeof incoming.whatsappVerificationGrant === "string" ? incoming.whatsappVerificationGrant.trim() : "";
+      const rawEmailInput = typeof incoming.reporterEmail === "string" ? incoming.reporterEmail.trim() : "";
+      const rawEmailGrantInput = typeof incoming.emailVerificationGrant === "string" ? incoming.emailVerificationGrant.trim() : "";
+      if (incoming.reporterEmail !== void 0 && typeof incoming.reporterEmail !== "string" || incoming.emailVerificationGrant !== void 0 && typeof incoming.emailVerificationGrant !== "string") {
+        res.status(400).json({ error: "Data Email atau bukti verifikasi Email tidak valid." });
+        return;
+      }
       const explicitMode = incoming.identityMode;
       const normalizedIdentityMode = explicitMode === "identified" || explicitMode === "anonymous_public" || explicitMode === "fully_anonymous" ? explicitMode : incoming.isAnonymous ? rawPhoneInput || isRealReporterName2(rawNameInput) ? "anonymous_public" : "fully_anonymous" : "identified";
       const normalizedIsAnonymous = normalizedIdentityMode === "anonymous_public" || normalizedIdentityMode === "fully_anonymous";
       const effectiveRawName = normalizedIdentityMode === "fully_anonymous" ? "" : rawNameInput;
       const normalizedE164Phone = normalizedIdentityMode === "fully_anonymous" ? null : normalizePhoneToE164(rawPhoneInput);
+      const normalizedReporterEmail = normalizedIdentityMode === "fully_anonymous" ? null : normalizeEmailAddress(rawEmailInput);
+      if (normalizedIdentityMode !== "fully_anonymous" && rawEmailInput && !normalizedReporterEmail) {
+        res.status(400).json({ error: "Format alamat Email pelapor tidak valid." });
+        return;
+      }
+      const emailGrantCheck = rawEmailGrantInput ? verifySignedEmailVerificationGrant(rawEmailGrantInput) : null;
+      if (rawEmailGrantInput) {
+        const expectedEmailHash = normalizedReporterEmail ? hashNormalizedEmail(normalizedReporterEmail) : null;
+        if (!normalizedReporterEmail || !emailGrantCheck?.valid || !emailGrantCheck.challengeId || !emailGrantCheck.recipientHash || !emailGrantCheck.grantTokenHash || typeof emailGrantCheck.expiresAtMs !== "number" || emailGrantCheck.purpose !== "report_submission" || !expectedEmailHash || !timingSafeEmailOtpHashEquals(emailGrantCheck.recipientHash, expectedEmailHash)) {
+          res.status(400).json({
+            error: "Bukti verifikasi Email tidak valid, tidak sesuai dengan alamat Email, atau sudah kedaluwarsa. Silakan verifikasi ulang."
+          });
+          return;
+        }
+      }
       if (normalizedIdentityMode !== "fully_anonymous" && rawPhoneInput && !normalizedE164Phone) {
         res.status(400).json({
-          error: "Format nomor WhatsApp tidak valid. Gunakan format Indonesia aktif (misal 0812xxxxxxxx atau +62812xxxxxxxx), atau kosongkan jika tidak ingin mencantumkan kontak."
+          error: "Format nomor telepon tidak valid. Gunakan format Indonesia aktif (misal 0812xxxxxxxx atau +62812xxxxxxxx), atau kosongkan jika tidak ingin mencantumkan kontak."
         });
         return;
       }
@@ -9207,45 +9061,44 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         if (currentDb.reports.some((r) => r.id === officialId)) {
           return { mode: "conflict", officialId };
         }
-        let contactVerificationStatus = normalizedReporterPhone ? "unverified" : "none";
-        let contactVerifiedAt;
-        if (rawGrantInput && normalizedIdentityMode !== "fully_anonymous") {
-          if (!normalizedReporterPhone) {
-            return {
-              mode: "invalid_grant",
-              error: "Nomor WhatsApp wajib sesuai dengan nomor yang diverifikasi OTP."
-            };
-          }
-          const grantCheck = verifySignedVerificationGrant(rawGrantInput);
-          const expectedPhoneHash = hashNormalizedPhone(normalizedReporterPhone);
-          if (!grantCheck.valid || !grantCheck.challengeId || !grantCheck.phoneHash || !grantCheck.grantTokenHash || grantCheck.purpose !== "report_submission" || !timingSafeHexEquals(grantCheck.phoneHash, expectedPhoneHash)) {
-            return {
-              mode: "invalid_grant",
-              error: "Bukti verifikasi WhatsApp tidak valid atau sudah kedaluwarsa. Silakan verifikasi ulang nomor WhatsApp Anda atau lanjutkan tanpa OTP."
-            };
-          }
-          const challenges = Array.isArray(currentDb.otpChallenges) ? currentDb.otpChallenges : [];
-          const chIdx = challenges.findIndex(
-            (c) => c.challengeId === grantCheck.challengeId && c.grantTokenHash && timingSafeHexEquals(c.grantTokenHash, grantCheck.grantTokenHash)
+        const contactVerificationStatus = normalizedReporterPhone ? "unverified" : "none";
+        const contactVerifiedAt = void 0;
+        let reporterEmailVerifiedAt;
+        if (emailGrantCheck) {
+          const emailChallenge = await getEmailOtpChallenge(
+            emailGrantCheck.challengeId,
+            emailGrantCheck.recipientHash
           );
-          if (chIdx === -1) {
+          if (!emailChallenge || emailChallenge.purpose !== "report_submission" || !emailChallenge.verifiedAt || emailChallenge.consumedAt || !emailChallenge.grantTokenHash || typeof emailChallenge.grantExpiresAtMs !== "number" || emailChallenge.grantExpiresAtMs <= nowMs || emailChallenge.grantExpiresAtMs !== emailGrantCheck.expiresAtMs || emailChallenge.verifiedAt !== emailGrantCheck.verifiedAt || !timingSafeEmailOtpHashEquals(
+            emailChallenge.grantTokenHash,
+            emailGrantCheck.grantTokenHash
+          )) {
             return {
               mode: "invalid_grant",
-              error: "Bukti verifikasi WhatsApp tidak ditemukan. Silakan verifikasi ulang."
+              error: "Bukti verifikasi Email sudah digunakan, tidak ditemukan, atau kedaluwarsa. Silakan minta kode verifikasi baru."
             };
           }
-          const matchedChallenge = challenges[chIdx];
-          if (!matchedChallenge.verifiedAt || matchedChallenge.consumedAt || matchedChallenge.grantExpiresAtMs && nowMs > matchedChallenge.grantExpiresAtMs) {
+          const expectedEmailState = {
+            attempts: emailChallenge.attempts,
+            verifiedAt: emailChallenge.verifiedAt,
+            consumedAt: emailChallenge.consumedAt,
+            grantTokenHash: emailChallenge.grantTokenHash
+          };
+          const consumedEmailChallenge = {
+            ...emailChallenge,
+            consumedAt: nowIso
+          };
+          const emailGrantConsumed = await updateEmailOtpChallenge(
+            consumedEmailChallenge,
+            expectedEmailState
+          );
+          if (!emailGrantConsumed) {
             return {
               mode: "invalid_grant",
-              error: "Bukti verifikasi WhatsApp sudah digunakan atau kedaluwarsa. Silakan minta kode verifikasi baru."
+              error: "Bukti verifikasi Email sedang digunakan atau sudah tidak berlaku. Silakan verifikasi ulang."
             };
           }
-          matchedChallenge.consumedAt = nowIso;
-          challenges[chIdx] = matchedChallenge;
-          currentDb.otpChallenges = challenges;
-          contactVerificationStatus = "whatsapp_otp_verified";
-          contactVerifiedAt = matchedChallenge.verifiedAt;
+          reporterEmailVerifiedAt = emailChallenge.verifiedAt;
         }
         const linkedReporterId = await resolveOrCreateCitizenReporterUnified(currentDb, {
           rawName: effectiveRawName,
@@ -9261,6 +9114,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         const trackingTokenHash = hashSecretToken(rawTrackingToken);
         const createdAtValue = nowWib;
         const encryptedReportPhone = normalizedReporterPhone ? encryptContactPhone(normalizedReporterPhone) : void 0;
+        const encryptedReporterEmail = normalizedReporterEmail ? encryptContactEmail(normalizedReporterEmail) : void 0;
         const finalPhotos = prePersistedInline.photos.length > 0 ? prePersistedInline.photos.map((p, idx) => ({
           ...p,
           id: p.id || `ph-${officialId}-${idx + 1}`,
@@ -9309,6 +9163,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           coordinates: normalizedCoords,
           photoUrl: withPersistedPhotos.photoUrl,
           reporterPhone: normalizedReporterPhone,
+          reporterEmailVerified: Boolean(reporterEmailVerifiedAt),
           isAnonymous: normalizedIsAnonymous,
           existingReports: currentDb.reports
         });
@@ -9330,6 +9185,8 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         const prepared = {
           ...withPersistedPhotos,
           trackingTokenHash,
+          reporterEmail: encryptedReporterEmail,
+          reporterEmailVerifiedAt,
           status: initialStatus,
           urgency: void 0,
           priorityUpdatedAt: void 0,
@@ -9356,7 +9213,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           false
         );
         const newNotification = {
-          id: `notif-${Date.now()}-${crypto4.randomUUID().slice(0, 5)}`,
+          id: `notif-${Date.now()}-${crypto6.randomUUID().slice(0, 5)}`,
           reportId: prepared.id,
           reportTitle: prepared.title,
           status: prepared.status,
@@ -9649,7 +9506,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         const noteText = requestedPublicNote || defaultDescription;
         const actorLabel = `${session.fullName} (${session.department || nextAssignedDept || "Posko CiGap"})`;
         const newStep = {
-          id: `t-${Date.now()}-${crypto4.randomUUID().slice(0, 5)}`,
+          id: `t-${Date.now()}-${crypto6.randomUUID().slice(0, 5)}`,
           status,
           title: statusInfo?.label || status,
           description: noteText,
@@ -9665,7 +9522,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         const nextPriorityHistory = Array.isArray(existing.priorityHistory) ? [...existing.priorityHistory] : [];
         if (priorityChanged) {
           nextPriorityHistory.push({
-            id: `prio-${Date.now()}-${crypto4.randomUUID().slice(0, 5)}`,
+            id: `prio-${Date.now()}-${crypto6.randomUUID().slice(0, 5)}`,
             previousPriority: existing.urgency,
             newPriority: normalizedNextUrgency,
             reason: priorityReason?.trim() || void 0,
@@ -9720,7 +9577,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         );
         const createdNotifications = [];
         const mainNotif = {
-          id: `notif-${Date.now()}-${crypto4.randomUUID().slice(0, 5)}`,
+          id: `notif-${Date.now()}-${crypto6.randomUUID().slice(0, 5)}`,
           reportId: updated.id,
           reportTitle: updated.title,
           status: updated.status,
@@ -9734,7 +9591,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         createdNotifications.push(mainNotif);
         if (delayTriggered && status !== existing.status) {
           createdNotifications.push({
-            id: `notif-delay-${Date.now()}-${crypto4.randomUUID().slice(0, 5)}`,
+            id: `notif-delay-${Date.now()}-${crypto6.randomUUID().slice(0, 5)}`,
             reportId: updated.id,
             reportTitle: updated.title,
             status: updated.status,
@@ -9940,7 +9797,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         const nextPriorityHistory = Array.isArray(existing.priorityHistory) ? [...existing.priorityHistory] : [];
         if (priorityChanged) {
           nextPriorityHistory.push({
-            id: `prio-${Date.now()}-${crypto4.randomUUID().slice(0, 5)}`,
+            id: `prio-${Date.now()}-${crypto6.randomUUID().slice(0, 5)}`,
             previousPriority: existing.urgency,
             newPriority: nextUrgency,
             reason: "Penyesuaian melalui menu Edit Laporan petugas",
@@ -9958,7 +9815,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         const rawNextResolved = prePersistedEditPhotos ? prePersistedEditPhotos.resolvedPhotoUrl ?? existing.resolvedPhotoUrl : validatedPutResolvedPhoto !== void 0 ? validatedPutResolvedPhoto : typeof body.resolvedPhotoUrl === "string" ? body.resolvedPhotoUrl.trim() || void 0 : existing.resolvedPhotoUrl;
         const nextResolvedPhotoUrl = rawNextResolved && rawNextResolved.startsWith("/api/media/") ? sanitizePublicPhotoUrl(rawNextResolved, { allowedOrigins: putAllowedOrigins }) : rawNextResolved;
         const editStep = {
-          id: `t-edit-${Date.now()}-${crypto4.randomUUID().slice(0, 5)}`,
+          id: `t-edit-${Date.now()}-${crypto6.randomUUID().slice(0, 5)}`,
           status: existing.status,
           title: "Informasi Laporan Diperbarui",
           description: "Perubahan data laporan disimpan oleh Posko Terpadu CiGap.",

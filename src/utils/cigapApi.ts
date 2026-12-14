@@ -2,6 +2,7 @@ import {
   AuditLogEntry,
   CitizenReporterDetail,
   CitizenReporterSummary,
+  EmailOtpClientStatus,
   IdentityMode,
   ProductionPreflightReport,
   ReportItem,
@@ -15,7 +16,6 @@ import {
   SystemSettings,
   UrgencyLevel,
   UserFeedback,
-  WhatsAppOtpClientStatus,
 } from '../types';
 
 export type CreateReportPayload = Omit<
@@ -37,8 +37,9 @@ export type CreateReportPayload = Omit<
   honestyDeclared: boolean;
   clientSubmissionKey?: string;
   identityMode?: IdentityMode;
-  whatsappVerificationGrant?: string;
   whatsappUpdatesConsent?: boolean;
+  reporterEmail?: string;
+  emailVerificationGrant?: string;
 };
 
 export interface CreateReportResponse {
@@ -857,57 +858,55 @@ export async function reverseGeocodeCiputat(
   return res.json();
 }
 
-// --- WhatsApp OTP Verification (Meta Cloud API / Development Simulation) ---
+// --- Email OTP Verification (Gmail SMTP Real Email Delivery Only) ---
 
-export interface SendWhatsAppOtpResponse {
+export interface SendEmailOtpResponse {
   challenge_id: string;
   expires_at: string;
   resend_available_at: string;
-  delivery_status: 'sent' | 'delivered' | 'read' | 'failed' | 'simulated_dev';
-  mode: 'real_whatsapp' | 'dev_mock';
-  is_simulation: boolean;
-  phone_masked: string;
+  delivery_status:
+    | 'accepted_by_smtp_server'
+    | 'sent'
+    | 'delivered'
+    | 'read'
+    | 'failed'
+    | 'bounced'
+    | 'complained'
+    | 'suppressed';
+  mode: 'real_gmail_smtp';
+  email_masked: string;
   max_attempts: number;
+  status_message?: string;
 }
 
-export interface VerifyWhatsAppOtpResponse {
+export interface VerifyEmailOtpResponse {
   verified: boolean;
   verification_grant: string;
   verified_at: string;
   grant_expires_at: string;
-  phone_masked: string;
-  is_simulation: boolean;
+  email_masked: string;
 }
 
-export interface DevOtpSimulationPreviewResponse {
-  simulation: true;
-  challenge_id: string;
-  phone_masked: string;
-  otp_code: string;
-  template_name: string;
-  notice: string;
-}
-
-export async function fetchWhatsAppOtpStatus(): Promise<WhatsAppOtpClientStatus> {
-  const res = await fetch('/api/otp/whatsapp/status', {
+export async function fetchEmailOtpStatus(): Promise<EmailOtpClientStatus> {
+  const res = await fetch('/api/otp/email/status', {
     method: 'GET',
     credentials: 'same-origin',
   });
   if (!res.ok) {
-    throw await parseErrorResponse(res, 'Gagal memeriksa status layanan verifikasi WhatsApp.');
+    throw await parseErrorResponse(res, 'Gagal memeriksa status layanan verifikasi Email.');
   }
-  return parseJsonSuccess<WhatsAppOtpClientStatus>(
+  return parseJsonSuccess<EmailOtpClientStatus>(
     res,
-    'Respons status layanan OTP WhatsApp tidak valid.'
+    'Respons status layanan OTP Email tidak valid.'
   );
 }
 
-export async function sendWhatsAppOtpOnServer(payload: {
-  phone: string;
+export async function sendEmailOtpOnServer(payload: {
+  email: string;
   purpose?: 'report_submission' | 'contact_verification';
   consent: boolean;
-}): Promise<SendWhatsAppOtpResponse> {
-  const res = await fetch('/api/otp/whatsapp/send', {
+}): Promise<SendEmailOtpResponse> {
+  const res = await fetch('/api/otp/email/send', {
     method: 'POST',
     credentials: 'same-origin',
     headers: {
@@ -915,26 +914,26 @@ export async function sendWhatsAppOtpOnServer(payload: {
       'X-Requested-With': 'CiGap-Web',
     },
     body: JSON.stringify({
-      phone: payload.phone,
+      email: payload.email,
       purpose: payload.purpose || 'report_submission',
       consent: payload.consent,
     }),
   });
   if (!res.ok) {
-    throw await parseErrorResponse(res, 'Gagal mengirim kode verifikasi WhatsApp.');
+    throw await parseErrorResponse(res, 'Gagal mengirim kode verifikasi Email.');
   }
-  return parseJsonSuccess<SendWhatsAppOtpResponse>(
+  return parseJsonSuccess<SendEmailOtpResponse>(
     res,
-    'Respons pengiriman OTP WhatsApp tidak valid.'
+    'Respons pengiriman OTP Email tidak valid.'
   );
 }
 
-export async function verifyWhatsAppOtpOnServer(payload: {
+export async function verifyEmailOtpOnServer(payload: {
   challenge_id: string;
-  phone: string;
+  email: string;
   otp: string;
-}): Promise<VerifyWhatsAppOtpResponse> {
-  const res = await fetch('/api/otp/whatsapp/verify', {
+}): Promise<VerifyEmailOtpResponse> {
+  const res = await fetch('/api/otp/email/verify', {
     method: 'POST',
     credentials: 'same-origin',
     headers: {
@@ -944,30 +943,10 @@ export async function verifyWhatsAppOtpOnServer(payload: {
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    throw await parseErrorResponse(res, 'Kode verifikasi tidak sesuai atau sudah kedaluwarsa.');
+    throw await parseErrorResponse(res, 'Kode verifikasi Email tidak sesuai atau sudah kedaluwarsa.');
   }
-  return parseJsonSuccess<VerifyWhatsAppOtpResponse>(
+  return parseJsonSuccess<VerifyEmailOtpResponse>(
     res,
-    'Respons verifikasi OTP WhatsApp tidak valid.'
+    'Respons verifikasi OTP Email tidak valid.'
   );
 }
-
-/**
- * Strictly development/Live Preview simulation inbox preview.
- * Returns null in Production or when real Meta WhatsApp Cloud API is active.
- */
-export async function fetchDevOtpSimulationPreview(
-  challengeId: string
-): Promise<DevOtpSimulationPreviewResponse | null> {
-  const res = await fetch(`/api/otp/dev-simulation/${encodeURIComponent(challengeId)}`, {
-    method: 'GET',
-    credentials: 'same-origin',
-  });
-  if (!res.ok) return null;
-  try {
-    return (await res.json()) as DevOtpSimulationPreviewResponse;
-  } catch {
-    return null;
-  }
-}
-

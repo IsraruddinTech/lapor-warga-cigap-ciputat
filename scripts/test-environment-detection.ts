@@ -28,10 +28,9 @@ import {
   resolveDeploymentEnvironment,
 } from '../server/runtimeEnv.ts';
 import {
-  getDevSimulationPreview,
-  isProductionRuntime,
-  resolveActiveOtpProvider,
-} from '../server/whatsappOtp.ts';
+  isEmailOtpProductionRuntime,
+  resolveActiveEmailOtpProvider,
+} from '../server/emailOtp.ts';
 import { runProductionPreflightCheck } from '../server/preflightChecker.ts';
 
 interface TestResult {
@@ -51,7 +50,7 @@ const ISOLATED_ENV_KEYS = [
   'CIGAP_DATA_DIR',
   'CIGAP_ADMIN_PASSCODE',
   'CIGAP_ALLOW_SAMPLE_RESET',
-  'WHATSAPP_PROVIDER',
+  'EMAIL_OTP_PROVIDER',
   'DATABASE_URL',
   'DATABASE_URL_UNPOOLED',
 ] as const;
@@ -115,7 +114,7 @@ async function main() {
         CIGAP_STORAGE_DRIVER: 'json',
         DATABASE_URL: undefined,
         DATABASE_URL_UNPOOLED: undefined,
-        WHATSAPP_PROVIDER: 'mock_dev',
+        EMAIL_OTP_PROVIDER: 'simulated_dev',
       },
       async () => {
         assert.equal(resolveDeploymentEnvironment(), 'preview');
@@ -136,9 +135,9 @@ async function main() {
         assert.equal(report.deploymentInfo.vercelEnv, 'preview');
         assert.equal(report.deploymentInfo.nodeEnv, 'production');
         assert.equal(report.deploymentInfo.gitBranch, 'staging');
-        // Preview must NOT relax WhatsApp provider security or cutover gate
-        const waItem = report.items.find((i) => i.id === 'whatsapp_provider');
-        assert.equal(waItem?.status, 'INVALID', 'mock_dev on Preview must stay INVALID (hardened)');
+        // Preview must NOT relax Email OTP provider security or cutover gate
+        const emailOtpItem = report.items.find((i) => i.id === 'email_otp_provider');
+        assert.equal(emailOtpItem?.status, 'INVALID', 'simulated_dev on Preview must stay INVALID (hardened)');
         assert.equal(report.overall.canCutoverProduction, false);
       }
     );
@@ -188,7 +187,7 @@ async function main() {
       () => {
         assert.equal(resolveDeploymentEnvironment(), 'development');
         assert.equal(isHardenedCloudRuntime(), false);
-        assert.equal(isProductionRuntime(), false);
+        assert.equal(isEmailOtpProductionRuntime(), false);
       }
     );
   });
@@ -204,7 +203,7 @@ async function main() {
       () => {
         assert.equal(resolveDeploymentEnvironment(), 'production');
         assert.equal(isHardenedCloudRuntime(), true);
-        assert.equal(isProductionRuntime(), true);
+        assert.equal(isEmailOtpProductionRuntime(), true);
       }
     );
   });
@@ -242,12 +241,12 @@ async function main() {
     );
   });
 
-  // 8. isProductionRuntime() stays true on Preview, Production, and any VERCEL truthy runtime
-  await runTest('8. isProductionRuntime() tetap true pada Preview, Production, dan cloud VERCEL truthy', async () => {
+  // 8. isEmailOtpProductionRuntime() stays true on Preview, Production, and any VERCEL truthy runtime
+  await runTest('8. isEmailOtpProductionRuntime() tetap true pada Preview, Production, dan cloud VERCEL truthy', async () => {
     await withIsolatedEnv(
       { VERCEL: '1', VERCEL_ENV: 'preview', NODE_ENV: 'production' },
       () => {
-        assert.equal(isProductionRuntime(), true);
+        assert.equal(isEmailOtpProductionRuntime(), true);
         assert.equal(isHardenedCloudRuntime(), true);
       }
     );
@@ -255,7 +254,7 @@ async function main() {
     await withIsolatedEnv(
       { VERCEL: '1', VERCEL_ENV: 'production', NODE_ENV: 'production' },
       () => {
-        assert.equal(isProductionRuntime(), true);
+        assert.equal(isEmailOtpProductionRuntime(), true);
         assert.equal(isHardenedCloudRuntime(), true);
       }
     );
@@ -263,7 +262,7 @@ async function main() {
     await withIsolatedEnv(
       { VERCEL: '1', VERCEL_ENV: undefined, NODE_ENV: 'development' },
       () => {
-        assert.equal(isProductionRuntime(), true);
+        assert.equal(isEmailOtpProductionRuntime(), true);
         assert.equal(isHardenedCloudRuntime(), true);
       }
     );
@@ -283,7 +282,7 @@ async function main() {
       VERCEL_ENV: 'preview',
       VERCEL_GIT_COMMIT_REF: 'staging',
       NODE_ENV: 'production',
-      WHATSAPP_PROVIDER: 'mock_dev',
+      EMAIL_OTP_PROVIDER: 'simulated_dev',
       DATABASE_URL: undefined,
       DATABASE_URL_UNPOOLED: undefined,
     },
@@ -299,22 +298,29 @@ async function main() {
         assert.ok(addr && typeof addr === 'object');
         const baseUrl = `http://127.0.0.1:${addr.port}`;
 
-        // 9. OTP simulation endpoint & dev mock provider blocked on Preview
-        await runTest('9. Endpoint simulasi OTP & provider mock_dev tetap diblokir pada Preview', async () => {
-          assert.equal(getDevSimulationPreview('ch-test-preview'), null);
-          const resolvedProvider = resolveActiveOtpProvider();
+        // 9. Removed Email OTP simulation endpoint & WhatsApp OTP routes all return 404, and non-gmail_smtp provider is blocked
+        await runTest('9. Endpoint simulasi Email OTP & WhatsApp OTP yang dihapus mengembalikan 404 serta provider non-Gmail-SMTP diblokir', async () => {
+          const resolvedProvider = resolveActiveEmailOtpProvider();
           assert.equal(
             resolvedProvider.provider,
             null,
-            'mock_dev OTP provider must be blocked on Vercel Preview'
+            'Non-gmail_smtp Email OTP provider must always be blocked'
           );
+          assert.equal(resolvedProvider.status.mode, 'unconfigured_blocked');
 
-          const simRes = await fetch(`${baseUrl}/api/otp/dev-simulation/ch-test-preview`);
-          assert.equal(
-            simRes.status,
-            404,
-            `GET /api/otp/dev-simulation/:id must return 404 on Preview, got ${simRes.status}`
-          );
+          for (const removedPath of [
+            '/api/otp/email/dev-simulation/ch-test-preview',
+            '/api/otp/whatsapp/status',
+            '/api/otp/dev-simulation/ch-test-preview',
+            '/api/webhooks/whatsapp',
+          ]) {
+            const removedRes = await fetch(`${baseUrl}${removedPath}`);
+            assert.equal(
+              removedRes.status,
+              404,
+              `Removed endpoint ${removedPath} must return 404, got ${removedRes.status}`
+            );
+          }
         });
 
         // 10. Sample reset endpoint blocked on Preview + /api/admin/preflight reports 'preview'
