@@ -2853,6 +2853,9 @@ var REQUIRED_POSTGRES_TABLES = [
   "idempotency_records",
   "ticket_sequences",
   "otp_challenges",
+  "push_subscriptions",
+  "notification_deliveries",
+  "email_suppression_list",
   "audit_logs",
   "system_settings",
   "media_objects",
@@ -3472,7 +3475,8 @@ async function loadSnapshotFromPostgres(overrideTarget) {
     ),
     pool.query(
       `SELECT * FROM otp_challenges
-       WHERE sent_at >= NOW() - INTERVAL '24 hours'
+       WHERE channel = 'whatsapp'
+         AND sent_at >= NOW() - INTERVAL '24 hours'
        ORDER BY sent_at ASC`
     ),
     pool.query("SELECT entity_type, year, last_seq FROM ticket_sequences"),
@@ -4209,7 +4213,7 @@ import path2 from "path";
 var STATIC_ASSETS_MANIFEST = {
   version: 1,
   generated: true,
-  generatedAt: "2026-12-13T08:40:00.596Z",
+  generatedAt: "2026-12-14T08:16:32.253Z",
   sourceDir: "dist/assets/images",
   entries: [
     {

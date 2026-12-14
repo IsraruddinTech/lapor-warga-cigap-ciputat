@@ -37,6 +37,9 @@ export const REQUIRED_POSTGRES_TABLES = [
   'idempotency_records',
   'ticket_sequences',
   'otp_challenges',
+  'push_subscriptions',
+  'notification_deliveries',
+  'email_suppression_list',
   'audit_logs',
   'system_settings',
   'media_objects',
@@ -1029,7 +1032,8 @@ export async function loadSnapshotFromPostgres(
     ),
     pool.query(
       `SELECT * FROM otp_challenges
-       WHERE sent_at >= NOW() - INTERVAL '24 hours'
+       WHERE channel = 'whatsapp'
+         AND sent_at >= NOW() - INTERVAL '24 hours'
        ORDER BY sent_at ASC`
     ),
     pool.query('SELECT entity_type, year, last_seq FROM ticket_sequences'),
