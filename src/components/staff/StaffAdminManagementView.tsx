@@ -1027,7 +1027,7 @@ export const StaffAdminManagementView: React.FC<StaffAdminManagementViewProps> =
         </div>
       )}
 
-      {/* 13-Point Production Preflight Checker */}
+      {/* Production Preflight Checker */}
       <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-4">
           <div>
@@ -1037,11 +1037,11 @@ export const StaffAdminManagementView: React.FC<StaffAdminManagementViewProps> =
               ) : (
                 <ShieldAlert size={18} className="text-amber-600 dark:text-amber-400" />
               )}
-              Production Preflight Checker (13 Poin)
+              Production Preflight Checker ({preflight?.overall.totalCount ?? 10} Poin)
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Verifikasi langsung kesiapan PostgreSQL, Private Media Storage, Meta WhatsApp Cloud API,
-              Template Authentication, Webhook, dan Keamanan Kriptografi tanpa mengekspos rahasia.
+              Verifikasi langsung kesiapan PostgreSQL, Private Media Storage, Email OTP (Gmail SMTP),
+              dan Keamanan Kriptografi tanpa mengekspos rahasia.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -1074,7 +1074,7 @@ export const StaffAdminManagementView: React.FC<StaffAdminManagementViewProps> =
         {preflightLoading && !preflight ? (
           <div className="py-10 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
             <Loader2 size={16} className="animate-spin" />
-            Menjalankan 13 pemeriksaan kesiapan Production...
+            Menjalankan pemeriksaan kesiapan Production...
           </div>
         ) : preflight ? (
           <div className="space-y-4">
@@ -1112,16 +1112,16 @@ export const StaffAdminManagementView: React.FC<StaffAdminManagementViewProps> =
 
               <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50">
                 <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                  WhatsApp OTP Production
+                  Email OTP Production
                 </div>
                 <div
                   className={`mt-1 text-sm font-bold ${
-                    preflight.overall.whatsappOtpProductionReady
+                    preflight.overall.emailOtpProductionReady
                       ? 'text-emerald-700 dark:text-emerald-400'
                       : 'text-amber-700 dark:text-amber-400'
                   }`}
                 >
-                  {preflight.overall.whatsappOtpProductionReady ? 'READY (LIVE META)' : 'BELUM AKTIF'}
+                  {preflight.overall.emailOtpProductionReady ? 'READY (GMAIL SMTP)' : 'BELUM AKTIF'}
                 </div>
               </div>
 
@@ -1146,7 +1146,7 @@ export const StaffAdminManagementView: React.FC<StaffAdminManagementViewProps> =
               </div>
             </div>
 
-            {/* 13-Point Detailed Checklist */}
+            {/* Detailed Preflight Checklist */}
             <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
               <table className="w-full text-left border-collapse">
                 <thead>

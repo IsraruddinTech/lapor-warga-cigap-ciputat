@@ -17,9 +17,13 @@ import type { ReportItem, ReportStatus } from '../src/types';
 import { STATUS_LABELS } from '../src/data/cigapConstants';
 import {
   buildCitizenShareWhatsAppMessage,
+  buildReportSubmissionWhatsAppMessage,
   generateAdminWhatsAppUrl,
   generateCitizenShareWhatsAppUrl,
+  generateReportSubmissionWhatsAppUrl,
   getPublicStatusShareCondition,
+  isPersistedTicketId,
+  resolveOfficialWhatsAppDestination,
   STATUS_SHARE_CONDITION_MAP,
 } from '../src/utils/whatsappNotification';
 
@@ -286,6 +290,120 @@ async function main(): Promise<void> {
     assert.ok(adminRejectedText.includes('*LAPORAN DITOLAK*'));
     assert.ok(adminRejectedText.toLowerCase().includes('ditolak'));
     assert.equal(adminRejectedText.toLowerCase().includes('sedang dalam penanganan'), false);
+  });
+
+  // 9. Post-submission WhatsApp confirmation message menggunakan data aktual laporan tersimpan & format resmi
+  await runTest('9. Post-submission WhatsApp confirmation message dynamically uses persisted report fields', () => {
+    const persisted = makeSyntheticReport({
+      id: 'CPT-2026-142',
+      category: 'infrastruktur_fasilitas',
+      title: 'Kerusakan Jalan di Tikungan Pasar Ciputat',
+      locationName: 'Jalan Otista Raya',
+      kelurahan: 'Ciputat',
+      createdAt: '14 Des 2026, 09:15 WIB',
+      status: 'diterima',
+      description: 'Aspal berlubang sepanjang 2 meter dan tergenang saat hujan.',
+    });
+
+    const msg = buildReportSubmissionWhatsAppMessage(persisted);
+    assert.ok(msg.startsWith('Assalamualaikum.'));
+    assert.ok(msg.includes('INFORMASI LAPORAN'));
+    assert.ok(msg.includes('Nomor Laporan: CPT-2026-142'));
+    assert.ok(msg.includes('Kategori: Infrastruktur & Fasilitas'));
+    assert.ok(msg.includes('Judul: Kerusakan Jalan di Tikungan Pasar Ciputat'));
+    assert.ok(msg.includes('Lokasi: Jalan Otista Raya, Kel. Ciputat'));
+    assert.ok(msg.includes('Tanggal Laporan: 14 Des 2026, 09:15 WIB'));
+    assert.ok(msg.includes('Status: Menunggu Verifikasi'));
+    assert.ok(msg.includes('Deskripsi:\nAspal berlubang sepanjang 2 meter dan tergenang saat hujan.'));
+    assert.ok(msg.includes('Laporan tersebut telah berhasil tercatat pada sistem CiGap.'));
+    assert.ok(msg.includes('apabila tautan pelacakan publik tersedia.'));
+    assert.ok(msg.trimEnd().endsWith('Terima kasih.'));
+  });
+
+  // 10. URL wa.me memakai encodeURIComponent & tidak pernah mengarang nomor WhatsApp jika belum dikonfigurasi
+  await runTest('10. Post-submission wa.me URL properly encodes text and never fabricates a destination number', () => {
+    const persisted = makeSyntheticReport({
+      id: 'CPT-2026-143',
+      title: 'Lampu PJU Padam & Kabel Kendur',
+      description: 'Perlu pengecekan segera (RT 03/RW 05) #ciputat',
+    });
+
+    assert.equal(resolveOfficialWhatsAppDestination(undefined), null);
+    assert.equal(resolveOfficialWhatsAppDestination(''), null);
+
+    const openShareUrl = generateReportSubmissionWhatsAppUrl(persisted);
+    assert.ok(
+      openShareUrl.startsWith('https://wa.me/?text='),
+      `Expected open wa.me share URL when no official number is configured, got: ${openShareUrl}`
+    );
+    const decodedOpen = decodeWhatsAppText(openShareUrl);
+    assert.ok(decodedOpen.includes('Nomor Laporan: CPT-2026-143'));
+    assert.ok(decodedOpen.includes('Lampu PJU Padam & Kabel Kendur'));
+    assert.ok(decodedOpen.includes('Perlu pengecekan segera (RT 03/RW 05) #ciputat'));
+
+    // When an explicit official destination is provided, it uses normalized 62... format
+    const directedUrl = generateReportSubmissionWhatsAppUrl(persisted, {
+      destinationPhone: '0812-3456-7890',
+    });
+    assert.ok(directedUrl.startsWith('https://wa.me/6281234567890?text='));
+    assert.equal(decodeWhatsAppText(directedUrl), decodedOpen);
+  });
+
+  // 11. Menolak pembuatan pesan/URL WhatsApp untuk laporan yang belum tersimpan atau nomor tiket tidak sah
+  await runTest('11. Post-submission WhatsApp builder rejects unsaved or non-persisted ticket IDs', () => {
+    for (const invalidId of ['', '   ', 'DRAFT-001', 'CPT-2026-XXX', 'TEMP-123']) {
+      assert.equal(isPersistedTicketId(invalidId), false, `Expected invalid ticket ID: ${invalidId}`);
+      assert.throws(() =>
+        buildReportSubmissionWhatsAppMessage(makeSyntheticReport({ id: invalidId }))
+      );
+      assert.throws(() =>
+        generateReportSubmissionWhatsAppUrl(makeSyntheticReport({ id: invalidId }))
+      );
+    }
+    assert.equal(isPersistedTicketId('CPT-2026-009'), true);
+    assert.equal(isPersistedTicketId('CPT-2026-1024'), true);
+  });
+
+  // 12. Pesan konfirmasi pasca-kirim bebas kebocoran OTP, email, telepon, token rahasia, catatan internal, dan tautan pelacakan bertoken
+  await runTest('12. Post-submission WhatsApp confirmation strips OTP, email, phone, tracking token, and unsafe URLs', () => {
+    const sentinelOtp = 'OTP: 849201';
+    const sentinelPhone = '081299988877';
+    const sentinelEmail = 'warga.pribadi@example.test';
+    const sentinelToken = 'CGP-SECRET-998877-AABBCC';
+    const sentinelInternal = 'INTERNAL_ADMIN_NOTE_ONLY';
+
+    const sensitiveReport = makeSyntheticReport({
+      id: 'CPT-2026-144',
+      title: `Saluran mampet hubungi ${sentinelPhone}`,
+      description: `Sudah verifikasi ${sentinelOtp}, email ${sentinelEmail}, token ${sentinelToken}.`,
+      reporterPhone: sentinelPhone,
+      reporterEmail: sentinelEmail,
+      internalNotes: sentinelInternal,
+      adminNotes: sentinelInternal,
+    });
+
+    // Unsafe tracking URL containing secret token must NOT be included
+    const msgWithUnsafeUrl = buildReportSubmissionWhatsAppMessage(sensitiveReport, {
+      publicTrackingUrl: `https://cigap.example.test/track?token=${sentinelToken}`,
+    });
+    const urlWithUnsafeLink = generateReportSubmissionWhatsAppUrl(sensitiveReport, {
+      publicTrackingUrl: `https://cigap.example.test/track?token=${sentinelToken}`,
+    });
+
+    for (const payload of [msgWithUnsafeUrl, urlWithUnsafeLink, decodeWhatsAppText(urlWithUnsafeLink)]) {
+      assert.equal(payload.includes('849201'), false, 'OTP code must NOT leak');
+      assert.equal(payload.includes(sentinelPhone), false, 'Personal phone must NOT leak');
+      assert.equal(payload.includes(sentinelEmail), false, 'Personal email must NOT leak');
+      assert.equal(payload.includes(sentinelToken), false, 'Tracking token must NOT leak');
+      assert.equal(payload.includes(sentinelInternal), false, 'Internal notes must NOT leak');
+      assert.equal(payload.includes('https://cigap.example.test/track'), false, 'Tokenized tracking URL must NOT be included');
+    }
+
+    // Safe public tracking URL without secret query params IS allowed
+    const msgWithSafeUrl = buildReportSubmissionWhatsAppMessage(sensitiveReport, {
+      publicTrackingUrl: 'https://cigap.example.test/tracking',
+    });
+    assert.ok(msgWithSafeUrl.includes('https://cigap.example.test/tracking'));
   });
 
   console.log(`\nSummary: ${passed} passed, ${failed} failed (total ${passed + failed})\n`);

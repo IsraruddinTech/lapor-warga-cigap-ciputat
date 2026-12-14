@@ -1,13 +1,13 @@
 #!/usr/bin/env tsx
 /**
  * CiGap — Production Preflight Checker CLI
- * Prints the 13-item readiness matrix without ever exposing secrets.
+ * Prints the production readiness matrix without ever exposing secrets.
  */
 import 'dotenv/config';
 import { runProductionPreflightCheck } from '../server/preflightChecker.ts';
 
 async function main() {
-  const report = await runProductionPreflightCheck({ forceRefreshMeta: true });
+  const report = await runProductionPreflightCheck();
   console.log('==============================================================');
   console.log(`CIGAP PRODUCTION PREFLIGHT CHECK (${report.checkedAt})`);
   console.log(
@@ -31,7 +31,7 @@ async function main() {
   console.log('--------------------------------------------------------------');
   console.log(`Database Ready            : ${report.overall.databaseReady ? 'YES' : 'NO'}`);
   console.log(`Private Media Ready       : ${report.overall.mediaReady ? 'YES' : 'NO'}`);
-  console.log(`WhatsApp OTP Prod Ready   : ${report.overall.whatsappOtpProductionReady ? 'YES' : 'NO'}`);
+  console.log(`Email OTP Prod Ready      : ${report.overall.emailOtpProductionReady ? 'YES' : 'NO'}`);
   console.log(`Ready for Prod Cutover    : ${report.overall.canCutoverProduction ? 'YES' : 'NO'}`);
   console.log(`Score                     : ${report.overall.readyCount}/${report.overall.totalCount} READY`);
 }

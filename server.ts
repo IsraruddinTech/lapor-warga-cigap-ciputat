@@ -19,27 +19,13 @@ import {
   type StaffPermission,
 } from './src/utils/rbac.ts';
 import {
-  clearDevSimulationPreview,
-  computeOtpHmac,
-  computeWebhookEventKey,
-  createSignedVerificationGrant,
   decryptContactPhone,
   encryptContactPhone,
-  generateSecureSixDigitOtp,
-  getDevSimulationPreview,
-  getOtpConfigValues,
-  getWhatsAppOtpRuntimeStatus,
   hashNormalizedPhone,
-  isProductionRuntime,
   maskE164Phone,
   normalizePhoneToE164,
-  resolveActiveOtpProvider,
   timingSafeHexEquals,
-  verifyMetaWebhookSignature,
-  verifySignedVerificationGrant,
-  type OtpPurpose,
-  type StoredOtpChallenge,
-} from './server/whatsappOtp.ts';
+} from './server/contactPhone.ts';
 import {
   encryptContactEmail,
   hashNormalizedEmail,
@@ -60,7 +46,6 @@ import {
   getStaffSessionFromPg,
   isPostgresDriverEnabled,
   loadSnapshotFromPostgres,
-  recordWebhookEventIfNewPg,
   syncSnapshotToPostgresTx,
   upsertMediaObjectInPg,
   upsertStaffSessionInPg,
@@ -68,6 +53,7 @@ import {
   withPgTransaction,
   type PgDatabaseSnapshot,
   type PgMediaObjectRecord,
+  type StoredOtpChallenge,
 } from './server/postgresRepo.ts';
 import {
   decodeAndValidateDataUrl,
@@ -606,8 +592,8 @@ function generateUniqueReporterId(database: CigapDatabase, now: Date = new Date(
  * 1. fully_anonymous -> NEVER creates/links a profile (returns null).
  * 2. Never auto-merge two citizens solely by matching name.
  * 3. Never auto-merge unverified phone numbers! Profile matching via normalizedPhoneHash
- *    ONLY happens when BOTH the incoming report phone is WhatsApp OTP verified AND
- *    an existing warga_pelapor profile holds the same verified normalizedPhoneHash.
+ *    ONLY applies to historical verified phone records (WhatsApp OTP has been removed;
+ *    Email OTP is now the sole OTP verification method).
  * 4. Contact phones are normalized to E.164 and encrypted at rest (AES-256-GCM).
  */
 function resolveOrCreateCitizenReporter(
@@ -1780,14 +1766,12 @@ export function createCigapServerApp(): express.Express {
     })
   );
 
-  // Register Email OTP routes after JSON parsing middleware and reuse the server's
-  // existing same-origin and client-IP policies. WhatsApp OTP routes remain separate.
+  // Register Email OTP routes (sole OTP identity verification method) after JSON parsing
+  // middleware, reusing the server's same-origin and client-IP policies.
   registerEmailOtpRoutes(app, {
     isAllowedOrigin,
     getClientIp,
   });
-
-  const otpIpSendHistory = new Map<string, number[]>();
 
   const getValidAdminSession = async (req: Request): Promise<StoredAdminSession | null> => {
     const cookies = parseCookies(req);
@@ -2937,613 +2921,6 @@ export function createCigapServerApp(): express.Express {
     }
   });
 
-  // =========================================================================
-  // WhatsApp OTP Verification (Meta Cloud API Official + Dev Simulation Only)
-  // =========================================================================
-
-  // Safe configuration & mode readiness check (NEVER returns credentials or tokens)
-  app.get('/api/otp/whatsapp/status', (_req: Request, res: Response) => {
-    const status = getWhatsAppOtpRuntimeStatus();
-    res.json({
-      mode: status.mode,
-      provider: status.provider,
-      isProduction: status.isProduction,
-      isSimulation: status.isSimulation,
-      realWhatsAppReady: status.realWhatsAppReady,
-      persistentDbReady: status.persistentDbReady,
-      templateApproved: status.templateApproved,
-      templateNameConfigured: status.templateNameConfigured,
-      templateLanguage: status.templateLanguage,
-      ttlSeconds: status.ttlSeconds,
-      resendCooldownSeconds: status.resendCooldownSeconds,
-      maxAttempts: status.maxAttempts,
-      maxSendsPerWindow: status.maxSendsPerWindow,
-      missingRequirements: status.missingRequirements,
-      statusMessage: status.statusMessage,
-    });
-  });
-
-  // Send 6-digit OTP via WhatsApp Business Cloud API (or dev-only mock in non-production)
-  app.post('/api/otp/whatsapp/send', async (req: Request, res: Response) => {
-    if (!isAllowedOrigin(req)) {
-      res.status(403).json({ error: 'Origin permintaan verifikasi WhatsApp tidak diizinkan.' });
-      return;
-    }
-
-    const { status: runtimeStatus, provider } = resolveActiveOtpProvider();
-    if (!provider || runtimeStatus.mode === 'unconfigured_blocked') {
-      res.status(503).json({
-        error: runtimeStatus.statusMessage,
-        mode: runtimeStatus.mode,
-        missingRequirements: runtimeStatus.missingRequirements,
-      });
-      return;
-    }
-
-    const body = req.body as {
-      phone?: unknown;
-      purpose?: unknown;
-      consent?: unknown;
-    };
-
-    if (body?.consent !== true) {
-      res.status(400).json({
-        error:
-          'Mohon setujui penerimaan kode verifikasi melalui WhatsApp terlebih dahulu sebelum meminta OTP.',
-      });
-      return;
-    }
-
-    const rawPhone = typeof body?.phone === 'string' ? body.phone.trim() : '';
-    const e164Phone = normalizePhoneToE164(rawPhone);
-    if (!e164Phone) {
-      res.status(400).json({
-        error:
-          'Format nomor WhatsApp tidak valid. Gunakan nomor aktif Indonesia (contoh: 0812xxxxxxxx atau +62812xxxxxxxx).',
-      });
-      return;
-    }
-
-    const purpose: OtpPurpose =
-      body?.purpose === 'contact_verification' ? 'contact_verification' : 'report_submission';
-
-    const cfg = getOtpConfigValues();
-    const nowMs = Date.now();
-    const clientIp = getClientIp(req);
-    const phoneHash = hashNormalizedPhone(e164Phone);
-    const phoneMasked = maskE164Phone(e164Phone);
-
-    // Per-IP rate limiting (persistent PostgreSQL table when PG enabled, else sliding window in memory)
-    let ipTimestamps: number[] = [];
-    if (isPostgresDriverEnabled()) {
-      const pgRate = await checkAndConsumePgRateLimit({
-        rateKey: `otp_ip:${clientIp}`,
-        windowMs: cfg.windowMs,
-        maxRequests: cfg.ipMaxSendsPerWindow,
-      });
-      if (!pgRate.allowed) {
-        res.setHeader('Retry-After', String(pgRate.retryAfterSeconds));
-        res.status(429).json({
-          error:
-            'Terlalu banyak permintaan kode OTP dari jaringan ini. Silakan tunggu beberapa menit sebelum mencoba lagi.',
-          retryAfterSeconds: pgRate.retryAfterSeconds,
-        });
-        return;
-      }
-    } else {
-      ipTimestamps = (otpIpSendHistory.get(clientIp) || []).filter(
-        (ts) => nowMs - ts <= cfg.windowMs
-      );
-      if (ipTimestamps.length >= cfg.ipMaxSendsPerWindow) {
-        const oldest = ipTimestamps[0] || nowMs;
-        const retryAfterSeconds = Math.max(1, Math.ceil((oldest + cfg.windowMs - nowMs) / 1000));
-        res.setHeader('Retry-After', String(retryAfterSeconds));
-        res.status(429).json({
-          error:
-            'Terlalu banyak permintaan kode OTP dari jaringan ini. Silakan tunggu beberapa menit sebelum mencoba lagi.',
-          retryAfterSeconds,
-        });
-        return;
-      }
-    }
-
-    // Per-phone cooldown & sliding-window rate limit check inside DB lock
-    const preCheck = await withDatabaseWriteLock(async () => {
-      const currentDb = await loadDatabaseUnified();
-      const challenges = Array.isArray(currentDb.otpChallenges) ? currentDb.otpChallenges : [];
-      const recentForPhone = challenges
-        .filter(
-          (ch) =>
-            ch.phoneHash === phoneHash &&
-            nowMs - ch.sentAtMs <= cfg.windowMs &&
-            ch.deliveryStatus !== 'failed'
-        )
-        .sort((a, b) => b.sentAtMs - a.sentAtMs);
-
-      const latest = recentForPhone[0];
-      if (latest && nowMs < latest.resendAvailableAtMs) {
-        const retryAfterSeconds = Math.max(
-          1,
-          Math.ceil((latest.resendAvailableAtMs - nowMs) / 1000)
-        );
-        return {
-          blocked: 'cooldown' as const,
-          retryAfterSeconds,
-        };
-      }
-
-      if (recentForPhone.length >= cfg.maxSendsPerWindow) {
-        const oldestInWindow = recentForPhone[recentForPhone.length - 1];
-        const retryAfterSeconds = Math.max(
-          1,
-          Math.ceil((oldestInWindow.sentAtMs + cfg.windowMs - nowMs) / 1000)
-        );
-        return {
-          blocked: 'rate_limit' as const,
-          retryAfterSeconds,
-        };
-      }
-
-      return { blocked: null };
-    });
-
-    if (preCheck.blocked === 'cooldown') {
-      res.setHeader('Retry-After', String(preCheck.retryAfterSeconds));
-      res.status(429).json({
-        error: `Mohon tunggu ${preCheck.retryAfterSeconds} detik sebelum meminta kode verifikasi baru.`,
-        retryAfterSeconds: preCheck.retryAfterSeconds,
-      });
-      return;
-    }
-
-    if (preCheck.blocked === 'rate_limit') {
-      res.setHeader('Retry-After', String(preCheck.retryAfterSeconds));
-      res.status(429).json({
-        error:
-          'Batas pengiriman kode OTP untuk nomor ini tercapai (maksimal 3 kali dalam 15 menit). Anda tetap dapat mengirim laporan tanpa verifikasi WhatsApp.',
-        retryAfterSeconds: preCheck.retryAfterSeconds,
-      });
-      return;
-    }
-
-    // Generate cryptographically secure 6-digit OTP & HMAC verifier (NEVER store raw OTP)
-    const challengeId = `otp_${crypto.randomBytes(12).toString('hex')}`;
-    const rawOtpCode = generateSecureSixDigitOtp();
-    const otpHash = computeOtpHmac({
-      challengeId,
-      phoneHash,
-      purpose,
-      otpCode: rawOtpCode,
-    });
-
-    const providerResult = await provider.sendAuthenticationOtp({
-      e164Phone,
-      otpCode: rawOtpCode,
-      challengeId,
-      ttlMinutes: Math.max(1, Math.round(cfg.ttlSeconds / 60)),
-    });
-
-    const sentAtMs = Date.now();
-    const expiresAtMs = sentAtMs + cfg.ttlSeconds * 1000;
-    const resendAvailableAtMs = sentAtMs + cfg.resendCooldownSeconds * 1000;
-    const sentAtIso = new Date(sentAtMs).toISOString();
-    const expiresAtIso = new Date(expiresAtMs).toISOString();
-    const resendAvailableAtIso = new Date(resendAvailableAtMs).toISOString();
-
-    await withDatabaseWriteLock(async () => {
-      const currentDb = await loadDatabaseUnified();
-      const record: StoredOtpChallenge = {
-        id: `och-${sentAtMs}-${crypto.randomUUID().slice(0, 6)}`,
-        challengeId,
-        phoneHash,
-        phoneMasked,
-        otpHash,
-        purpose,
-        expiresAtMs,
-        expiresAt: expiresAtIso,
-        attempts: 0,
-        maxAttempts: cfg.maxAttempts,
-        sentAtMs,
-        sentAt: sentAtIso,
-        resendAvailableAtMs,
-        resendAvailableAt: resendAvailableAtIso,
-        provider: providerResult.provider,
-        providerMessageId: providerResult.providerMessageId,
-        deliveryStatus: providerResult.deliveryStatus,
-        createdAt: sentAtIso,
-      };
-      currentDb.otpChallenges = [...(currentDb.otpChallenges || []), record];
-      appendAuditLog(currentDb, {
-        actorId: 'citizen-guest',
-        actorName: `Warga (${phoneMasked})`,
-        actorRole: 'SYSTEM_OTP',
-        action: providerResult.ok ? 'OTP_WHATSAPP_SENT' : 'OTP_WHATSAPP_SEND_FAILED',
-        targetType: 'otp',
-        targetId: challengeId,
-        details: providerResult.ok
-          ? `Kode OTP dikirim ke ${phoneMasked} via ${providerResult.provider} (${providerResult.deliveryStatus}, tujuan: ${purpose}).`
-          : `Pengiriman OTP ke ${phoneMasked} gagal (${providerResult.errorCode || 'UNKNOWN'}).`,
-        ip: clientIp,
-      });
-      await saveDatabaseUnified(currentDb);
-      db = currentDb;
-    });
-
-    if (!providerResult.ok) {
-      res.status(502).json({
-        error:
-          providerResult.safeErrorMessage ||
-          'Gagal mengirim kode verifikasi WhatsApp. Silakan coba beberapa saat lagi.',
-        delivery_status: 'failed',
-      });
-      return;
-    }
-
-    if (!isPostgresDriverEnabled()) {
-      ipTimestamps.push(sentAtMs);
-      otpIpSendHistory.set(clientIp, ipTimestamps);
-    }
-
-    // NEVER return OTP code in response body
-    res.status(200).json({
-      challenge_id: challengeId,
-      expires_at: expiresAtIso,
-      resend_available_at: resendAvailableAtIso,
-      delivery_status: providerResult.deliveryStatus,
-      mode: runtimeStatus.mode,
-      is_simulation: runtimeStatus.isSimulation,
-      phone_masked: phoneMasked,
-      max_attempts: cfg.maxAttempts,
-    });
-  });
-
-  // Verify 6-digit OTP and issue single-use HMAC-signed verification grant
-  app.post('/api/otp/whatsapp/verify', async (req: Request, res: Response) => {
-    if (!isAllowedOrigin(req)) {
-      res.status(403).json({ error: 'Origin permintaan verifikasi kode tidak diizinkan.' });
-      return;
-    }
-
-    const body = req.body as {
-      challenge_id?: unknown;
-      phone?: unknown;
-      otp?: unknown;
-    };
-    const challengeId = typeof body?.challenge_id === 'string' ? body.challenge_id.trim() : '';
-    const rawPhone = typeof body?.phone === 'string' ? body.phone.trim() : '';
-    const rawOtp = typeof body?.otp === 'string' ? body.otp.replace(/\s+/g, '').trim() : '';
-
-    if (!challengeId || !rawPhone || !/^\d{6}$/.test(rawOtp)) {
-      res.status(400).json({
-        error: 'Kode verifikasi tidak sesuai atau sudah kedaluwarsa.',
-      });
-      return;
-    }
-
-    const e164Phone = normalizePhoneToE164(rawPhone);
-    if (!e164Phone) {
-      res.status(400).json({
-        error: 'Kode verifikasi tidak sesuai atau sudah kedaluwarsa.',
-      });
-      return;
-    }
-
-    const phoneHash = hashNormalizedPhone(e164Phone);
-    const phoneMasked = maskE164Phone(e164Phone);
-    const clientIp = getClientIp(req);
-    const cfg = getOtpConfigValues();
-
-    const outcome = await withDatabaseWriteLock(async () => {
-      const currentDb = await loadDatabaseUnified();
-      const challenges = Array.isArray(currentDb.otpChallenges) ? currentDb.otpChallenges : [];
-      const idx = challenges.findIndex((c) => c.challengeId === challengeId);
-
-      if (idx === -1) {
-        return { ok: false as const, status: 400, error: 'Kode verifikasi tidak sesuai atau sudah kedaluwarsa.' };
-      }
-
-      const challenge = challenges[idx];
-      const nowMs = Date.now();
-
-      // Bind challenge strictly to phoneHash
-      if (!timingSafeHexEquals(challenge.phoneHash, phoneHash)) {
-        return { ok: false as const, status: 400, error: 'Kode verifikasi tidak sesuai atau sudah kedaluwarsa.' };
-      }
-
-      // Single-use check: cannot verify an already verified or consumed challenge
-      if (challenge.verifiedAt || challenge.consumedAt) {
-        appendAuditLog(currentDb, {
-          actorId: 'citizen-guest',
-          actorName: `Warga (${phoneMasked})`,
-          actorRole: 'SYSTEM_OTP',
-          action: 'OTP_WHATSAPP_REPLAY_BLOCKED',
-          targetType: 'otp',
-          targetId: challengeId,
-          details: `Percobaan pemakaian ulang challenge OTP untuk ${phoneMasked} ditolak.`,
-          ip: clientIp,
-        });
-        await saveDatabaseUnified(currentDb);
-        db = currentDb;
-        return { ok: false as const, status: 400, error: 'Kode verifikasi tidak sesuai atau sudah kedaluwarsa.' };
-      }
-
-      // Expiry check
-      if (nowMs > challenge.expiresAtMs) {
-        appendAuditLog(currentDb, {
-          actorId: 'citizen-guest',
-          actorName: `Warga (${phoneMasked})`,
-          actorRole: 'SYSTEM_OTP',
-          action: 'OTP_WHATSAPP_EXPIRED',
-          targetType: 'otp',
-          targetId: challengeId,
-          details: `Verifikasi OTP untuk ${phoneMasked} ditolak karena kode sudah kedaluwarsa.`,
-          ip: clientIp,
-        });
-        await saveDatabaseUnified(currentDb);
-        db = currentDb;
-        return { ok: false as const, status: 400, error: 'Kode verifikasi tidak sesuai atau sudah kedaluwarsa.' };
-      }
-
-      // Max attempts check
-      if (challenge.attempts >= challenge.maxAttempts) {
-        return {
-          ok: false as const,
-          status: 429,
-          error:
-            'Batas maksimal percobaan verifikasi (5 kali) telah tercapai. Silakan minta kode verifikasi baru.',
-          remainingAttempts: 0,
-        };
-      }
-
-      const expectedHash = computeOtpHmac({
-        challengeId: challenge.challengeId,
-        phoneHash: challenge.phoneHash,
-        purpose: challenge.purpose,
-        otpCode: rawOtp,
-      });
-
-      if (!timingSafeHexEquals(expectedHash, challenge.otpHash)) {
-        challenge.attempts += 1;
-        const remainingAttempts = Math.max(0, challenge.maxAttempts - challenge.attempts);
-        challenges[idx] = challenge;
-        currentDb.otpChallenges = challenges;
-        appendAuditLog(currentDb, {
-          actorId: 'citizen-guest',
-          actorName: `Warga (${phoneMasked})`,
-          actorRole: 'SYSTEM_OTP',
-          action: 'OTP_WHATSAPP_VERIFY_FAILED',
-          targetType: 'otp',
-          targetId: challengeId,
-          details: `Percobaan OTP salah untuk ${phoneMasked} (${challenge.attempts}/${challenge.maxAttempts}).`,
-          ip: clientIp,
-        });
-        await saveDatabaseUnified(currentDb);
-        db = currentDb;
-        return {
-          ok: false as const,
-          status: remainingAttempts === 0 ? 429 : 400,
-          error:
-            remainingAttempts === 0
-              ? 'Batas maksimal percobaan verifikasi tercapai. Silakan minta kode verifikasi baru.'
-              : 'Kode verifikasi tidak sesuai atau sudah kedaluwarsa.',
-          remainingAttempts,
-        };
-      }
-
-      // Success! Mark verifiedAt and issue short-lived HMAC-signed verification grant
-      const verifiedAtIso = new Date(nowMs).toISOString();
-      const grantExpiresAtMs = nowMs + cfg.grantTtlMs;
-      const grantExpiresAtIso = new Date(grantExpiresAtMs).toISOString();
-      const { grantToken, grantTokenHash } = createSignedVerificationGrant({
-        challengeId: challenge.challengeId,
-        phoneHash: challenge.phoneHash,
-        purpose: challenge.purpose,
-        verifiedAt: verifiedAtIso,
-        expiresAtMs: grantExpiresAtMs,
-      });
-
-      challenge.verifiedAt = verifiedAtIso;
-      challenge.grantTokenHash = grantTokenHash;
-      challenge.grantExpiresAtMs = grantExpiresAtMs;
-      challenges[idx] = challenge;
-      currentDb.otpChallenges = challenges;
-
-      appendAuditLog(currentDb, {
-        actorId: 'citizen-guest',
-        actorName: `Warga (${phoneMasked})`,
-        actorRole: 'SYSTEM_OTP',
-        action: 'OTP_WHATSAPP_VERIFIED',
-        targetType: 'otp',
-        targetId: challengeId,
-        details: `Nomor WhatsApp ${phoneMasked} berhasil diverifikasi melalui OTP (${challenge.provider}).`,
-        ip: clientIp,
-      });
-      await saveDatabaseUnified(currentDb);
-      db = currentDb;
-
-      return {
-        ok: true as const,
-        grantToken,
-        verifiedAtIso,
-        grantExpiresAtIso,
-        isSimulation: challenge.provider === 'mock_dev',
-      };
-    });
-
-    if (!outcome.ok) {
-      res.status(outcome.status).json({
-        verified: false,
-        error: outcome.error,
-        remainingAttempts: 'remainingAttempts' in outcome ? outcome.remainingAttempts : undefined,
-      });
-      return;
-    }
-
-    clearDevSimulationPreview(challengeId);
-
-    res.status(200).json({
-      verified: true,
-      verification_grant: outcome.grantToken,
-      verified_at: outcome.verifiedAtIso,
-      grant_expires_at: outcome.grantExpiresAtIso,
-      phone_masked: phoneMasked,
-      is_simulation: outcome.isSimulation,
-    });
-  });
-
-  // Strictly Development/Live Preview simulated inbox (NEVER active in Production or Real WhatsApp mode)
-  app.get('/api/otp/dev-simulation/:challengeId', (req: Request, res: Response) => {
-    if (isProductionRuntime()) {
-      res.status(404).json({ error: 'Endpoint tidak tersedia.' });
-      return;
-    }
-    const preview = getDevSimulationPreview(req.params.challengeId);
-    if (!preview) {
-      res.status(404).json({ error: 'Pratinjau simulasi OTP tidak ditemukan atau sudah kedaluwarsa.' });
-      return;
-    }
-    res.json({
-      simulation: true,
-      challenge_id: preview.challengeId,
-      phone_masked: preview.phoneMasked,
-      otp_code: preview.otpCode,
-      template_name: preview.templateName,
-      notice:
-        'MODE SIMULASI OTP (DEVELOPMENT) — Pesan WhatsApp sungguhan tidak dikirim. Fitur ini otomatis dinonaktifkan di Production.',
-    });
-  });
-
-  // Meta WhatsApp Cloud API Webhook verification (GET)
-  app.get('/api/webhooks/whatsapp', (req: Request, res: Response) => {
-    const mode = typeof req.query['hub.mode'] === 'string' ? req.query['hub.mode'] : '';
-    const token =
-      typeof req.query['hub.verify_token'] === 'string' ? req.query['hub.verify_token'] : '';
-    const challenge =
-      typeof req.query['hub.challenge'] === 'string' ? req.query['hub.challenge'] : '';
-    const expectedToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN?.trim() || '';
-
-    if (
-      mode === 'subscribe' &&
-      expectedToken &&
-      token &&
-      timingSafeMatchString(token, expectedToken)
-    ) {
-      res.status(200).type('text/plain').send(challenge);
-      return;
-    }
-    res.status(403).json({ error: 'Verifikasi webhook WhatsApp ditolak.' });
-  });
-
-  // Meta WhatsApp Cloud API Webhook delivery status callback (POST)
-  app.post('/api/webhooks/whatsapp', async (req: Request, res: Response) => {
-    const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
-    const signature = req.header('x-hub-signature-256');
-    if (!rawBody || !verifyMetaWebhookSignature(rawBody, signature)) {
-      res.status(403).json({ error: 'Signature webhook Meta tidak valid.' });
-      return;
-    }
-
-    const payload = req.body as {
-      entry?: Array<{
-        changes?: Array<{
-          value?: {
-            statuses?: Array<{ id?: string; status?: string; timestamp?: string }>;
-          };
-        }>;
-      }>;
-    };
-
-    const statusUpdates: Array<{
-      messageId: string;
-      status: 'sent' | 'delivered' | 'read' | 'failed';
-      eventKey: string;
-    }> = [];
-    for (const entry of payload?.entry || []) {
-      for (const change of entry?.changes || []) {
-        for (const st of change?.value?.statuses || []) {
-          if (
-            typeof st?.id === 'string' &&
-            st.id &&
-            (st.status === 'sent' ||
-              st.status === 'delivered' ||
-              st.status === 'read' ||
-              st.status === 'failed')
-          ) {
-            statusUpdates.push({
-              messageId: st.id,
-              status: st.status,
-              eventKey: computeWebhookEventKey(st.id, st.status, st.timestamp),
-            });
-          }
-        }
-      }
-    }
-
-    let updatedCount = 0;
-    let deduplicatedCount = 0;
-
-    if (statusUpdates.length > 0) {
-      await withDatabaseWriteLock(async () => {
-        const currentDb = await loadDatabaseUnified();
-        const challenges = Array.isArray(currentDb.otpChallenges) ? currentDb.otpChallenges : [];
-        const seenEventKeys = new Set(currentDb.webhookEventKeys || []);
-        let changed = false;
-
-        for (const upd of statusUpdates) {
-          let isNewEvent = true;
-          if (isPostgresDriverEnabled()) {
-            isNewEvent = await recordWebhookEventIfNewPg({
-              eventKey: upd.eventKey,
-              provider: 'whatsapp_cloud_api',
-              messageId: upd.messageId,
-              deliveryStatus: upd.status,
-            });
-          } else if (seenEventKeys.has(upd.eventKey)) {
-            isNewEvent = false;
-          } else {
-            seenEventKeys.add(upd.eventKey);
-          }
-
-          if (!isNewEvent) {
-            deduplicatedCount += 1;
-            continue;
-          }
-
-          const target = challenges.find((c) => c.providerMessageId === upd.messageId);
-          if (target) {
-            target.deliveryStatus = upd.status;
-            updatedCount += 1;
-            changed = true;
-            appendAuditLog(currentDb, {
-              actorId: 'meta-webhook',
-              actorName: 'Webhook WhatsApp Cloud API',
-              actorRole: 'SYSTEM_OTP',
-              action: 'OTP_DELIVERY_STATUS_UPDATED',
-              targetType: 'otp',
-              targetId: target.challengeId,
-              details: `Status pengiriman OTP untuk ${target.phoneMasked} diperbarui menjadi "${upd.status}".`,
-            });
-          } else {
-            changed = true;
-          }
-        }
-
-        if (changed) {
-          currentDb.otpChallenges = challenges;
-          currentDb.webhookEventKeys = Array.from(seenEventKeys).slice(-5000);
-          await saveDatabaseUnified(currentDb);
-          db = currentDb;
-        }
-      });
-    }
-
-    res.status(200).json({
-      received: true,
-      updated: updatedCount,
-      deduplicated: deduplicatedCount,
-    });
-  });
-
   // Reverse geocoding proxy for Kecamatan Ciputat map picker (strictly bounded, cached & rate-limited)
   const reverseGeocodeCache = new Map<
     string,
@@ -4516,12 +3893,10 @@ export function createCigapServerApp(): express.Express {
     });
   });
 
-  // 13-Point Production Preflight Checker (SUPER_ADMIN only — NEVER exposes secrets/tokens)
-  app.get('/api/admin/preflight', requireStaffAuth('canManageSettings'), async (req: Request, res: Response) => {
+  // Production Preflight Checker (SUPER_ADMIN only — NEVER exposes secrets/tokens)
+  app.get('/api/admin/preflight', requireStaffAuth('canManageSettings'), async (_req: Request, res: Response) => {
     try {
-      const forceRefreshMeta = req.query.refresh === '1' || req.query.refresh === 'true';
       const report = await runProductionPreflightCheck({
-        forceRefreshMeta,
         dataDir: getDataDir(),
         rootDir: ROOT_DIR,
       });
@@ -4593,7 +3968,6 @@ export function createCigapServerApp(): express.Express {
         identityMode?: unknown;
         reporterEmail?: unknown;
         emailVerificationGrant?: unknown;
-        whatsappVerificationGrant?: unknown;
         whatsappUpdatesConsent?: unknown;
       };
       if (
@@ -4667,10 +4041,6 @@ export function createCigapServerApp(): express.Express {
         typeof incoming.reporterPhone === 'string' ? incoming.reporterPhone.trim() : '';
       const rawEmailInput =
         typeof incoming.reporterEmail === 'string' ? incoming.reporterEmail.trim() : '';
-      const rawGrantInput =
-        typeof incoming.whatsappVerificationGrant === 'string'
-          ? incoming.whatsappVerificationGrant.trim()
-          : '';
       const rawEmailGrantInput =
         typeof incoming.emailVerificationGrant === 'string'
           ? incoming.emailVerificationGrant.trim()
@@ -4753,7 +4123,7 @@ export function createCigapServerApp(): express.Express {
       if (normalizedIdentityMode !== 'fully_anonymous' && rawPhoneInput && !normalizedE164Phone) {
         res.status(400).json({
           error:
-            'Format nomor WhatsApp tidak valid. Gunakan format Indonesia aktif (misal 0812xxxxxxxx atau +62812xxxxxxxx), atau kosongkan jika tidak ingin mencantumkan kontak.',
+            'Format nomor telepon tidak valid. Gunakan format Indonesia aktif (misal 0812xxxxxxxx atau +62812xxxxxxxx), atau kosongkan jika tidak ingin mencantumkan kontak.',
         });
         return;
       }
@@ -4884,70 +4254,11 @@ export function createCigapServerApp(): express.Express {
           return { mode: 'conflict' as const, officialId };
         }
 
-        // Backend-authoritative OTP verification grant check (NEVER trust client boolean flags!)
-        let contactVerificationStatus: ContactVerificationStatus = normalizedReporterPhone
+        // Phone contact is optional & unverified (Email OTP is the sole OTP verification method).
+        const contactVerificationStatus: ContactVerificationStatus = normalizedReporterPhone
           ? 'unverified'
           : 'none';
-        let contactVerifiedAt: string | undefined;
-
-        if (rawGrantInput && normalizedIdentityMode !== 'fully_anonymous') {
-          if (!normalizedReporterPhone) {
-            return {
-              mode: 'invalid_grant' as const,
-              error: 'Nomor WhatsApp wajib sesuai dengan nomor yang diverifikasi OTP.',
-            };
-          }
-          const grantCheck = verifySignedVerificationGrant(rawGrantInput);
-          const expectedPhoneHash = hashNormalizedPhone(normalizedReporterPhone);
-          if (
-            !grantCheck.valid ||
-            !grantCheck.challengeId ||
-            !grantCheck.phoneHash ||
-            !grantCheck.grantTokenHash ||
-            grantCheck.purpose !== 'report_submission' ||
-            !timingSafeHexEquals(grantCheck.phoneHash, expectedPhoneHash)
-          ) {
-            return {
-              mode: 'invalid_grant' as const,
-              error:
-                'Bukti verifikasi WhatsApp tidak valid atau sudah kedaluwarsa. Silakan verifikasi ulang nomor WhatsApp Anda atau lanjutkan tanpa OTP.',
-            };
-          }
-
-          const challenges = Array.isArray(currentDb.otpChallenges) ? currentDb.otpChallenges : [];
-          const chIdx = challenges.findIndex(
-            (c) =>
-              c.challengeId === grantCheck.challengeId &&
-              c.grantTokenHash &&
-              timingSafeHexEquals(c.grantTokenHash, grantCheck.grantTokenHash!)
-          );
-          if (chIdx === -1) {
-            return {
-              mode: 'invalid_grant' as const,
-              error: 'Bukti verifikasi WhatsApp tidak ditemukan. Silakan verifikasi ulang.',
-            };
-          }
-
-          const matchedChallenge = challenges[chIdx];
-          if (
-            !matchedChallenge.verifiedAt ||
-            matchedChallenge.consumedAt ||
-            (matchedChallenge.grantExpiresAtMs && nowMs > matchedChallenge.grantExpiresAtMs)
-          ) {
-            return {
-              mode: 'invalid_grant' as const,
-              error:
-                'Bukti verifikasi WhatsApp sudah digunakan atau kedaluwarsa. Silakan minta kode verifikasi baru.',
-            };
-          }
-
-          // Consume single-use verification grant atomically inside DB write lock
-          matchedChallenge.consumedAt = nowIso;
-          challenges[chIdx] = matchedChallenge;
-          currentDb.otpChallenges = challenges;
-          contactVerificationStatus = 'whatsapp_otp_verified';
-          contactVerifiedAt = matchedChallenge.verifiedAt;
-        }
+        const contactVerifiedAt: string | undefined = undefined;
 
         let reporterEmailVerifiedAt: string | undefined;
         if (emailGrantCheck) {

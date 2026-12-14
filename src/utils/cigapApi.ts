@@ -16,7 +16,6 @@ import {
   SystemSettings,
   UrgencyLevel,
   UserFeedback,
-  WhatsAppOtpClientStatus,
 } from '../types';
 
 export type CreateReportPayload = Omit<
@@ -38,7 +37,6 @@ export type CreateReportPayload = Omit<
   honestyDeclared: boolean;
   clientSubmissionKey?: string;
   identityMode?: IdentityMode;
-  whatsappVerificationGrant?: string;
   whatsappUpdatesConsent?: boolean;
   reporterEmail?: string;
   emailVerificationGrant?: string;
@@ -860,139 +858,25 @@ export async function reverseGeocodeCiputat(
   return res.json();
 }
 
-// --- WhatsApp OTP Verification (Meta Cloud API / Development Simulation) ---
-
-export interface SendWhatsAppOtpResponse {
-  challenge_id: string;
-  expires_at: string;
-  resend_available_at: string;
-  delivery_status: 'sent' | 'delivered' | 'read' | 'failed' | 'simulated_dev';
-  mode: 'real_whatsapp' | 'dev_mock';
-  is_simulation: boolean;
-  phone_masked: string;
-  max_attempts: number;
-}
-
-export interface VerifyWhatsAppOtpResponse {
-  verified: boolean;
-  verification_grant: string;
-  verified_at: string;
-  grant_expires_at: string;
-  phone_masked: string;
-  is_simulation: boolean;
-}
-
-export interface DevOtpSimulationPreviewResponse {
-  simulation: true;
-  challenge_id: string;
-  phone_masked: string;
-  otp_code: string;
-  template_name: string;
-  notice: string;
-}
-
-export async function fetchWhatsAppOtpStatus(): Promise<WhatsAppOtpClientStatus> {
-  const res = await fetch('/api/otp/whatsapp/status', {
-    method: 'GET',
-    credentials: 'same-origin',
-  });
-  if (!res.ok) {
-    throw await parseErrorResponse(res, 'Gagal memeriksa status layanan verifikasi WhatsApp.');
-  }
-  return parseJsonSuccess<WhatsAppOtpClientStatus>(
-    res,
-    'Respons status layanan OTP WhatsApp tidak valid.'
-  );
-}
-
-export async function sendWhatsAppOtpOnServer(payload: {
-  phone: string;
-  purpose?: 'report_submission' | 'contact_verification';
-  consent: boolean;
-}): Promise<SendWhatsAppOtpResponse> {
-  const res = await fetch('/api/otp/whatsapp/send', {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'CiGap-Web',
-    },
-    body: JSON.stringify({
-      phone: payload.phone,
-      purpose: payload.purpose || 'report_submission',
-      consent: payload.consent,
-    }),
-  });
-  if (!res.ok) {
-    throw await parseErrorResponse(res, 'Gagal mengirim kode verifikasi WhatsApp.');
-  }
-  return parseJsonSuccess<SendWhatsAppOtpResponse>(
-    res,
-    'Respons pengiriman OTP WhatsApp tidak valid.'
-  );
-}
-
-export async function verifyWhatsAppOtpOnServer(payload: {
-  challenge_id: string;
-  phone: string;
-  otp: string;
-}): Promise<VerifyWhatsAppOtpResponse> {
-  const res = await fetch('/api/otp/whatsapp/verify', {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'CiGap-Web',
-    },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    throw await parseErrorResponse(res, 'Kode verifikasi tidak sesuai atau sudah kedaluwarsa.');
-  }
-  return parseJsonSuccess<VerifyWhatsAppOtpResponse>(
-    res,
-    'Respons verifikasi OTP WhatsApp tidak valid.'
-  );
-}
-
-/**
- * Strictly development/Live Preview simulation inbox preview.
- * Returns null in Production or when real Meta WhatsApp Cloud API is active.
- */
-export async function fetchDevOtpSimulationPreview(
-  challengeId: string
-): Promise<DevOtpSimulationPreviewResponse | null> {
-  const res = await fetch(`/api/otp/dev-simulation/${encodeURIComponent(challengeId)}`, {
-    method: 'GET',
-    credentials: 'same-origin',
-  });
-  if (!res.ok) return null;
-  try {
-    return (await res.json()) as DevOtpSimulationPreviewResponse;
-  } catch {
-    return null;
-  }
-}
-
-// --- Email OTP Verification (Resend / Development Simulation) ---
+// --- Email OTP Verification (Gmail SMTP Real Email Delivery Only) ---
 
 export interface SendEmailOtpResponse {
   challenge_id: string;
   expires_at: string;
   resend_available_at: string;
   delivery_status:
+    | 'accepted_by_smtp_server'
     | 'sent'
     | 'delivered'
     | 'read'
     | 'failed'
-    | 'simulated_dev'
     | 'bounced'
     | 'complained'
     | 'suppressed';
-  mode: 'real_resend' | 'dev_mock';
-  is_simulation: boolean;
+  mode: 'real_gmail_smtp';
   email_masked: string;
   max_attempts: number;
+  status_message?: string;
 }
 
 export interface VerifyEmailOtpResponse {
@@ -1001,15 +885,6 @@ export interface VerifyEmailOtpResponse {
   verified_at: string;
   grant_expires_at: string;
   email_masked: string;
-  is_simulation: boolean;
-}
-
-export interface EmailOtpDevSimulationPreviewResponse {
-  simulation: true;
-  challenge_id: string;
-  email_masked: string;
-  otp_code: string;
-  notice: string;
 }
 
 export async function fetchEmailOtpStatus(): Promise<EmailOtpClientStatus> {
@@ -1074,26 +949,4 @@ export async function verifyEmailOtpOnServer(payload: {
     res,
     'Respons verifikasi OTP Email tidak valid.'
   );
-}
-
-/**
- * Development-only Email OTP preview. The backend returns 404 when the
- * simulation preview is unavailable, including in Production.
- */
-export async function fetchEmailOtpDevSimulationPreview(
-  challengeId: string
-): Promise<EmailOtpDevSimulationPreviewResponse | null> {
-  const res = await fetch(
-    `/api/otp/email/dev-simulation/${encodeURIComponent(challengeId)}`,
-    {
-      method: 'GET',
-      credentials: 'same-origin',
-    }
-  );
-  if (!res.ok) return null;
-  try {
-    return (await res.json()) as EmailOtpDevSimulationPreviewResponse;
-  } catch {
-    return null;
-  }
 }

@@ -27,16 +27,24 @@ import {
   Copy,
   KeyRound,
   ExternalLink,
-  Lock
+  Lock,
+  MessageSquare,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { ReportItem, ReportCategory, KelurahanCiputat, ThemeAccent, ReportPhoto, IdentityMode } from '../types';
-import { REPORT_CATEGORIES_HIERARCHY, STATUS_LABELS } from '../data/cigapConstants';
+import { CATEGORY_LABELS, REPORT_CATEGORIES_HIERARCHY, STATUS_LABELS } from '../data/cigapConstants';
 import { uploadReportPhoto, CreateReportPayload, CreateReportResponse } from '../utils/cigapApi';
 import { formatWibNow } from '../utils/reportHelpers';
 import { AntiFraudInfoModal } from './AntiFraudInfoModal';
 import { CiputatLiveLocationPicker } from './CiputatLiveLocationPicker';
-import { ReporterIdentitySection, VerifiedEmailState, VerifiedPhoneState } from './ReporterIdentitySection';
+import { ReporterIdentitySection, VerifiedEmailState } from './ReporterIdentitySection';
 import { getThemeColors } from '../utils/themeColors';
+import {
+  buildReportSubmissionWhatsAppMessage,
+  generateReportSubmissionWhatsAppUrl,
+  isPersistedTicketId,
+} from '../utils/whatsappNotification';
 import {
   CIPUTAT_DISTRICT_CENTER,
   detectKelurahanInPolygon,
@@ -80,9 +88,7 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
   const [reporterPhone, setReporterPhone] = useState('');
   const [reporterEmail, setReporterEmail] = useState('');
   const [identityMode, setIdentityMode] = useState<IdentityMode>('identified');
-  const [verifiedPhone, setVerifiedPhone] = useState<VerifiedPhoneState | null>(null);
   const [verifiedEmail, setVerifiedEmail] = useState<VerifiedEmailState | null>(null);
-  const [whatsappUpdatesConsent, setWhatsappUpdatesConsent] = useState(false);
   
   // Multi-photo states (stored on backend /uploads/)
   const [photos, setPhotos] = useState<ReportPhoto[]>([]);
@@ -114,7 +120,8 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
     report: ReportItem;
     trackingToken?: string;
   } | null>(null);
-  const [copiedField, setCopiedField] = useState<'ticket' | 'token' | null>(null);
+  const [copiedField, setCopiedField] = useState<'ticket' | 'token' | 'whatsapp' | null>(null);
+  const [showWhatsAppMessagePreview, setShowWhatsAppMessagePreview] = useState(false);
   const [isAntiFraudModalOpen, setIsAntiFraudModalOpen] = useState(false);
   const [isChangingCategory, setIsChangingCategory] = useState<boolean>(!initialCategory);
   const [selectedCoords, setSelectedCoords] = useState<{ lat: number; lng: number }>({
@@ -132,6 +139,7 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
       setIsSubmitting(false);
       setSubmittedReceipt(null);
       setCopiedField(null);
+      setShowWhatsAppMessagePreview(false);
       submissionKeyRef.current =
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID()
@@ -450,10 +458,6 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
     const effectiveIsAnonymous =
       identityMode === 'anonymous_public' || identityMode === 'fully_anonymous';
     const trimmedPhone = identityMode === 'fully_anonymous' ? '' : reporterPhone.trim();
-    const activeVerificationGrant =
-      verifiedPhone && trimmedPhone && verifiedPhone.phoneInput === trimmedPhone
-        ? verifiedPhone.grant
-        : undefined;
     const trimmedEmail = identityMode === 'fully_anonymous' ? '' : reporterEmail.trim().toLowerCase();
     const activeEmailVerificationGrant =
       verifiedEmail &&
@@ -479,8 +483,6 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
       reporterPhone: trimmedPhone || undefined,
       isAnonymous: effectiveIsAnonymous,
       identityMode,
-      whatsappVerificationGrant: activeVerificationGrant,
-      whatsappUpdatesConsent: Boolean(trimmedPhone) && whatsappUpdatesConsent,
       reporterEmail: trimmedEmail || undefined,
       emailVerificationGrant: activeEmailVerificationGrant,
       photoUrl: finalPrimaryPhoto,
@@ -521,9 +523,8 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
       setReporterPhone('');
       setReporterEmail('');
       setIdentityMode('identified');
-      setVerifiedPhone(null);
       setVerifiedEmail(null);
-      setWhatsappUpdatesConsent(false);
+      setShowWhatsAppMessagePreview(false);
     } catch (err) {
       const msg =
         err instanceof Error && err.message
@@ -537,7 +538,7 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
     }
   };
 
-  const handleCopyText = async (value: string, field: 'ticket' | 'token') => {
+  const handleCopyText = async (value: string, field: 'ticket' | 'token' | 'whatsapp') => {
     try {
       await navigator.clipboard.writeText(value);
       setCopiedField(field);
@@ -659,12 +660,18 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
             {/* Report Summary */}
             <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
               <div className="font-bold uppercase tracking-wider text-slate-400 text-[11px]">
-                Ringkasan Laporan
+                Ringkasan Laporan Tersimpan
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
                   <span className="text-slate-500 block">Judul Laporan</span>
                   <span className="font-bold text-slate-900 dark:text-white">{submittedReceipt.report.title}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Kategori</span>
+                  <span className="font-bold text-slate-900 dark:text-white">
+                    {CATEGORY_LABELS[submittedReceipt.report.category]?.label || submittedReceipt.report.category}
+                  </span>
                 </div>
                 <div>
                   <span className="text-slate-500 block">Tanggal & Waktu Kirim</span>
@@ -677,13 +684,87 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
                   </span>
                 </div>
                 <div>
-                  <span className="text-slate-500 block">Status Awal</span>
+                  <span className="text-slate-500 block">Status Laporan</span>
                   <span className="font-bold text-sky-700 dark:text-sky-400">
                     {STATUS_LABELS[submittedReceipt.report.status]?.label || submittedReceipt.report.status}
                   </span>
                 </div>
               </div>
             </div>
+
+            {/* Post-Submission Manual WhatsApp Confirmation Sharing (ONLY when persisted CPT ticket exists) */}
+            {isPersistedTicketId(submittedReceipt.report.id) && (() => {
+              const whatsappConfirmationText = buildReportSubmissionWhatsAppMessage(
+                submittedReceipt.report
+              );
+              const whatsappShareUrl = generateReportSubmissionWhatsAppUrl(
+                submittedReceipt.report
+              );
+              return (
+                <div className="p-4 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <div className="p-2 rounded-xl bg-emerald-600 text-white shrink-0 mt-0.5">
+                      <MessageSquare size={16} />
+                    </div>
+                    <div className="space-y-1">
+                      <h4 className="text-xs sm:text-sm font-extrabold text-emerald-950 dark:text-emerald-100">
+                        Bagikan Konfirmasi Laporan melalui WhatsApp
+                      </h4>
+                      <p className="text-[11px] text-emerald-900/90 dark:text-emerald-200/90 leading-relaxed">
+                        Siapkan format pesan konfirmasi otomatis dari data laporan tersimpan (<strong>{submittedReceipt.report.id}</strong>) tanpa menyertakan email, nomor pribadi, OTP, ataupun token rahasia. WhatsApp / WhatsApp Web akan terbuka dengan teks terisi—<strong>periksa pesan terlebih dahulu lalu tekan tombol kirim sendiri</strong>.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowWhatsAppMessagePreview((prev) => !prev)}
+                      className="px-3.5 py-2 rounded-xl text-xs font-bold bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <FileText size={13} />
+                      <span>{showWhatsAppMessagePreview ? 'Sembunyikan Pesan' : 'Buat Pesan WhatsApp'}</span>
+                      {showWhatsAppMessagePreview ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyText(whatsappConfirmationText, 'whatsapp')}
+                      className="px-3.5 py-2 rounded-xl text-xs font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      {copiedField === 'whatsapp' ? (
+                        <Check size={13} className="text-emerald-600" />
+                      ) : (
+                        <Copy size={13} />
+                      )}
+                      <span>{copiedField === 'whatsapp' ? 'Pesan Tersalin' : 'Salin Pesan'}</span>
+                    </button>
+
+                    <a
+                      href={whatsappShareUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-4 py-2 rounded-xl text-xs font-extrabold bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      <MessageSquare size={14} />
+                      <span>Bagikan melalui WhatsApp</span>
+                      <ExternalLink size={12} />
+                    </a>
+                  </div>
+
+                  {showWhatsAppMessagePreview && (
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 dark:text-emerald-300">
+                        Pratinjau Pesan WhatsApp (Siap Kirim Manual)
+                      </div>
+                      <pre className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800 text-[11px] text-slate-800 dark:text-slate-200 whitespace-pre-wrap font-sans leading-relaxed max-h-56 overflow-y-auto">
+                        {whatsappConfirmationText}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Next Actions */}
             <div className="pt-2 flex flex-col sm:flex-row items-center justify-end gap-2.5 border-t border-slate-100 dark:border-slate-800">
@@ -1168,7 +1249,7 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
             />
           </div>
 
-          {/* 5. Identitas Pelapor (3 Mode Transparan + Verifikasi Email dan WhatsApp OTP) */}
+          {/* 5. Identitas Pelapor (3 Mode Transparan + Verifikasi Email OTP) */}
           <ReporterIdentitySection
             identityMode={identityMode}
             onIdentityModeChange={setIdentityMode}
@@ -1176,14 +1257,10 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
             onReporterNameChange={setReporterName}
             reporterPhone={reporterPhone}
             onReporterPhoneChange={setReporterPhone}
-            verifiedPhone={verifiedPhone}
-            onVerifiedPhoneChange={setVerifiedPhone}
             reporterEmail={reporterEmail}
             onReporterEmailChange={setReporterEmail}
             verifiedEmail={verifiedEmail}
             onVerifiedEmailChange={setVerifiedEmail}
-            whatsappUpdatesConsent={whatsappUpdatesConsent}
-            onWhatsappUpdatesConsentChange={setWhatsappUpdatesConsent}
             elderlyMode={elderlyMode}
           />
 

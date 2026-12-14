@@ -13,12 +13,7 @@ import {
   probeMediaStorageConnectivity,
   type MediaStorageStatus,
 } from './mediaStorage.ts';
-import {
-  getWhatsAppOtpRuntimeStatus,
-  verifyMetaCredentialsAndTemplateLive,
-  verifyMetaWebhookSignature,
-  type MetaLiveVerificationResult,
-} from './whatsappOtp.ts';
+import { getEmailOtpRuntimeStatus } from './emailOtp.ts';
 import {
   getDeploymentEnvironmentDetails,
   isHardenedCloudRuntime,
@@ -265,17 +260,14 @@ export interface PreflightCheckItem {
     | 'migration_status'
     | 'legacy_data_integrity'
     | 'photo_storage'
-    | 'whatsapp_provider'
-    | 'system_user_token'
-    | 'phone_number_id'
-    | 'authentication_template'
+    | 'email_otp_provider'
+    | 'email_encryption_key'
     | 'otp_hash_secret'
     | 'phone_encryption_key'
-    | 'webhook_verification'
     | 'rate_limit_storage';
   order: number;
   label: string;
-  category: 'database' | 'media' | 'whatsapp' | 'security';
+  category: 'database' | 'media' | 'email_otp' | 'security';
   status: PreflightItemStatus;
   summary: string;
   actionHint?: string;
@@ -298,7 +290,7 @@ export interface ProductionPreflightReport {
   overall: {
     databaseReady: boolean;
     mediaReady: boolean;
-    whatsappOtpProductionReady: boolean;
+    emailOtpProductionReady: boolean;
     canCutoverProduction: boolean;
     readyCount: number;
     totalCount: number;
@@ -307,7 +299,7 @@ export interface ProductionPreflightReport {
   items: PreflightCheckItem[];
   requiredEnvChecklist: Array<{
     name: string;
-    group: 'database' | 'media' | 'whatsapp' | 'security';
+    group: 'database' | 'media' | 'email_otp' | 'security';
     configured: boolean;
     requiredForProduction: boolean;
     purpose: string;
@@ -525,11 +517,10 @@ export function inspectLegacyPostgresIntegrity(
 }
 
 /**
- * Runs the full 13-point CiGap Production Preflight Check.
+ * Runs the CiGap Production Preflight Check.
  * NEVER exposes secret values, connection strings, passwords, or tokens.
  */
 export async function runProductionPreflightCheck(options: {
-  forceRefreshMeta?: boolean;
   dataDir?: string;
   rootDir?: string;
   fetchImpl?: typeof fetch;
@@ -547,21 +538,16 @@ export async function runProductionPreflightCheck(options: {
     (isVercel ? path.join('/tmp', 'cigap-data') : path.join(rootDir, 'data'));
 
   // Run independent live checks concurrently
-  const [pgHealth, mediaProbe, metaLive]: [
+  const [pgHealth, mediaProbe]: [
     PostgresHealthReport,
-    { ok: boolean; detail: string },
-    MetaLiveVerificationResult
+    { ok: boolean; detail: string }
   ] = await Promise.all([
     checkPostgresHealthAndSchema(),
     probeMediaStorageConnectivity(),
-    verifyMetaCredentialsAndTemplateLive({
-      forceRefresh: options.forceRefreshMeta,
-      fetchImpl: options.fetchImpl,
-    }),
   ]);
 
   const mediaStatus: MediaStorageStatus = getMediaStorageStatus();
-  const otpRuntime = getWhatsAppOtpRuntimeStatus();
+  const emailOtpRuntime = getEmailOtpRuntimeStatus();
   const storageDriver = getConfiguredStorageDriver();
   const legacyCheck = isPostgresDriverEnabled()
     ? inspectLegacyPostgresIntegrity(pgHealth, rootDir, {
@@ -756,127 +742,121 @@ export async function runProductionPreflightCheck(options: {
     });
   }
 
-  // 6. WhatsApp Provider
+  // 6. Email OTP Provider (Gmail SMTP Only — Real Email Delivery)
   {
-    const configuredProvider = (process.env.WHATSAPP_PROVIDER || 'meta_cloud_api')
+    const configuredProvider = (process.env.EMAIL_OTP_PROVIDER || '')
       .trim()
       .toLowerCase();
+    const smtpHostConfigured =
+      (process.env.GMAIL_SMTP_HOST || '').trim().toLowerCase() === 'smtp.gmail.com';
+    const smtpPortConfigured = (process.env.GMAIL_SMTP_PORT || '').trim() === '465';
+    const smtpSecureConfigured =
+      (process.env.GMAIL_SMTP_SECURE || '').trim().toLowerCase() === 'true';
+    const smtpUserConfigured = emailOtpRuntime.smtpUserConfigured;
+    const smtpAppPasswordConfigured =
+      (process.env.GMAIL_SMTP_APP_PASSWORD || '').replace(/\s+/g, '').length >= 16;
+
     let status: PreflightItemStatus = 'NOT CONFIGURED';
     let summary = '';
     let actionHint: string | undefined;
 
-    if (configuredProvider !== 'meta_cloud_api') {
-      // Hardened cloud runtimes (both Vercel Production AND Vercel Preview) enforce strict INVALID
-      status = isHardenedRuntime ? 'INVALID' : 'NEEDS REVIEW';
-      summary = `WHATSAPP_PROVIDER="${configuredProvider}". Lingkungan cloud (Preview/Production) mewajibkan WHATSAPP_PROVIDER=meta_cloud_api.`;
-      actionHint = 'Set WHATSAPP_PROVIDER=meta_cloud_api untuk lingkungan Staging/Production.';
+    if (configuredProvider && configuredProvider !== 'gmail_smtp') {
+      status = 'INVALID';
+      summary = `EMAIL_OTP_PROVIDER="${configuredProvider}" tidak didukung. Sistem mewajibkan EMAIL_OTP_PROVIDER=gmail_smtp (mode simulasi dan provider lama telah dihapus).`;
+      actionHint =
+        'Set EMAIL_OTP_PROVIDER=gmail_smtp beserta GMAIL_SMTP_HOST, GMAIL_SMTP_PORT, GMAIL_SMTP_SECURE, GMAIL_SMTP_USER, dan GMAIL_SMTP_APP_PASSWORD di Environment Variables server.';
+    } else if (!configuredProvider) {
+      status = 'NOT CONFIGURED';
+      summary =
+        'EMAIL_OTP_PROVIDER belum dikonfigurasi (wajib "gmail_smtp"). Pengiriman Email OTP berada pada status fail-closed (unconfigured_blocked).';
+      actionHint =
+        'Lengkapi EMAIL_OTP_PROVIDER=gmail_smtp, GMAIL_SMTP_HOST=smtp.gmail.com, GMAIL_SMTP_PORT=465, GMAIL_SMTP_SECURE=true, GMAIL_SMTP_USER, dan GMAIL_SMTP_APP_PASSWORD di server.';
     } else if (!pgActive) {
       status = 'NEEDS REVIEW';
-      summary = `Provider diset ke meta_cloud_api (mode runtime saat ini: ${otpRuntime.mode}), namun WhatsApp OTP Production tetap NONAKTIF sampai PostgreSQL persisten aktif.`;
+      summary = `Provider Email OTP diset ke gmail_smtp (mode runtime: ${emailOtpRuntime.mode}), namun pengiriman OTP Email tetap diblokir sampai PostgreSQL persisten aktif.`;
       actionHint =
-        'Aktifkan PostgreSQL persisten terlebih dahulu sebelum menyalakan pengiriman OTP nyata.';
-    } else if (
-      metaLive.tokenStatus === 'READY' &&
-      metaLive.phoneNumberStatus === 'READY' &&
-      metaLive.liveApprovedAuthenticationTemplate
-    ) {
+        'Aktifkan PostgreSQL persisten (DATABASE_URL + CIGAP_STORAGE_DRIVER=postgres) sebelum mengaktifkan Email OTP Gmail SMTP.';
+    } else if (emailOtpRuntime.mode === 'real_gmail_smtp') {
       status = 'READY';
-      summary = `WhatsAppCloudApiProvider siap (Graph API ${metaLive.graphApiVersion}) dan terhubung dengan PostgreSQL persisten.`;
-    } else if (
-      metaLive.tokenStatus === 'INVALID' ||
-      metaLive.phoneNumberStatus === 'INVALID' ||
-      metaLive.templateStatus === 'INVALID'
-    ) {
-      status = 'INVALID';
       summary =
-        'WhatsAppCloudApiProvider dikonfigurasi tetapi kredensial/template Meta ditolak atau tidak valid. OTP nyata tetap nonaktif.';
-      actionHint = 'Perbaiki System User Token, Phone Number ID, atau Template Authentication di Meta.';
+        'Konfigurasi Email OTP Gmail SMTP dan PostgreSQL persisten tersedia di server (status ini menandakan kesiapan konfigurasi, bukan bukti penerimaan inbox).';
     } else {
       status = 'NOT CONFIGURED';
       summary =
-        'WhatsAppCloudApiProvider siap di kode tetapi kredensial Meta atau template APPROVED belum lengkap. Guest Reporting tetap berjalan normal.';
-      actionHint = 'Pasang kredensial Meta Cloud API di Vercel Secrets dan verifikasi template AUTHENTICATION APPROVED.';
+        emailOtpRuntime.missingRequirements.length > 0
+          ? `Konfigurasi Gmail SMTP belum lengkap: ${emailOtpRuntime.missingRequirements.join(' ')}`
+          : 'Konfigurasi Gmail SMTP Email OTP belum lengkap. Pelaporan warga tanpa OTP tetap berjalan normal.';
+      actionHint =
+        'Lengkapi EMAIL_OTP_PROVIDER=gmail_smtp, GMAIL_SMTP_HOST=smtp.gmail.com, GMAIL_SMTP_PORT=465, GMAIL_SMTP_SECURE=true, GMAIL_SMTP_USER, GMAIL_SMTP_APP_PASSWORD, OTP_HASH_SECRET, dan CIGAP_EMAIL_ENCRYPTION_KEY di environment server.';
     }
 
     items.push({
-      id: 'whatsapp_provider',
+      id: 'email_otp_provider',
       order: 6,
-      label: 'WhatsApp Provider',
-      category: 'whatsapp',
+      label: 'Email OTP Provider (Gmail SMTP)',
+      category: 'email_otp',
       status,
       summary,
       actionHint,
       meta: {
-        configuredProvider,
-        runtimeMode: otpRuntime.mode,
-        graphApiVersion: metaLive.graphApiVersion,
-        isSimulation: otpRuntime.isSimulation,
+        configuredProvider: configuredProvider || '(unset)',
+        runtimeMode: emailOtpRuntime.mode,
+        smtpHostConfigured,
+        smtpPortConfigured,
+        smtpSecureConfigured,
+        smtpUserConfigured,
+        smtpAppPasswordConfigured,
+        realGmailSmtpReady: emailOtpRuntime.realGmailSmtpReady,
       },
     });
   }
 
-  // 7. System User Token Validity (LIVE Meta Graph API check, NEVER reveals token)
-  items.push({
-    id: 'system_user_token',
-    order: 7,
-    label: 'System User Token Validity',
-    category: 'whatsapp',
-    status: metaLive.tokenStatus,
-    summary: metaLive.tokenDetail,
-    actionHint:
-      metaLive.tokenStatus === 'READY'
-        ? undefined
-        : 'Buat System User permanen di Meta Business Settings dengan izin whatsapp_business_messaging & whatsapp_business_management, lalu simpan token di Vercel Environment Variables (WHATSAPP_ACCESS_TOKEN).',
-    meta: {
-      configured: Boolean(process.env.WHATSAPP_ACCESS_TOKEN?.trim()),
-      permissionsCount: metaLive.tokenPermissions.length,
-    },
-  });
+  // 7. Email Encryption Key (NEVER reveals secret value)
+  {
+    const encKey = process.env.CIGAP_EMAIL_ENCRYPTION_KEY?.trim() || '';
+    const otpSecret = process.env.OTP_HASH_SECRET?.trim() || '';
+    const phoneKey = process.env.CIGAP_PHONE_ENCRYPTION_KEY?.trim() || '';
+    let status: PreflightItemStatus = 'NOT CONFIGURED';
+    let summary =
+      'CIGAP_EMAIL_ENCRYPTION_KEY belum dikonfigurasi (enkripsi AES-256-GCM alamat email pelapor masih memakai fallback sementara).';
+    let actionHint: string | undefined =
+      'Generate kunci acak terpisah minimal 32 karakter (openssl rand -hex 32) untuk CIGAP_EMAIL_ENCRYPTION_KEY di environment server.';
 
-  // 8. Phone Number ID (LIVE Meta Graph API check)
-  items.push({
-    id: 'phone_number_id',
-    order: 8,
-    label: 'Phone Number ID',
-    category: 'whatsapp',
-    status: metaLive.phoneNumberStatus,
-    summary: metaLive.phoneNumberDetail,
-    actionHint:
-      metaLive.phoneNumberStatus === 'READY'
-        ? undefined
-        : 'Set WHATSAPP_PHONE_NUMBER_ID numerik dari WhatsApp Manager dan pastikan aset nomor tersebut diberikan ke System User.',
-    meta: {
-      configured: Boolean(process.env.WHATSAPP_PHONE_NUMBER_ID?.trim()),
-      verifiedName: metaLive.verifiedName || null,
-    },
-  });
+    if (encKey.length > 0 && encKey.length < 32) {
+      status = encKey.length >= 16 ? 'NEEDS REVIEW' : 'INVALID';
+      summary = `CIGAP_EMAIL_ENCRYPTION_KEY terlalu pendek (${encKey.length} karakter). Minimal 32 karakter acak untuk Production.`;
+    } else if (
+      encKey.length >= 32 &&
+      ((otpSecret && encKey === otpSecret) || (phoneKey && encKey === phoneKey))
+    ) {
+      status = 'NEEDS REVIEW';
+      summary =
+        'CIGAP_EMAIL_ENCRYPTION_KEY sama dengan kunci rahasia lain. Pisahkan kunci untuk isolasi kriptografi.';
+    } else if (encKey.length >= 32) {
+      status = 'READY';
+      summary =
+        'CIGAP_EMAIL_ENCRYPTION_KEY terkonfigurasi kuat & terpisah untuk enkripsi AES-256-GCM alamat email pelapor.';
+      actionHint = undefined;
+    }
 
-  // 9. Authentication Template Status (LIVE GET /{WABA_ID}/message_templates)
-  items.push({
-    id: 'authentication_template',
-    order: 9,
-    label: 'Authentication Template Status',
-    category: 'whatsapp',
-    status: metaLive.templateStatus,
-    summary: metaLive.templateDetail,
-    actionHint:
-      metaLive.templateStatus === 'READY'
-        ? undefined
-        : 'Buat template kategori AUTHENTICATION (tombol COPY_CODE, bahasa sesuai WHATSAPP_OTP_TEMPLATE_LANGUAGE) di WhatsApp Manager dan tunggu hingga status aktual di Meta Graph API menjadi APPROVED.',
-    meta: {
-      actualStatus: metaLive.templateActualStatus || null,
-      actualCategory: metaLive.templateActualCategory || null,
-      actualLanguage: metaLive.templateActualLanguage || null,
-      hasOtpComponent: metaLive.templateHasOtpComponent ?? null,
-      codeExpirationMinutes: metaLive.templateCodeExpirationMinutes ?? null,
-    },
-  });
+    items.push({
+      id: 'email_encryption_key',
+      order: 7,
+      label: 'Email Encryption Key',
+      category: 'security',
+      status,
+      summary,
+      actionHint,
+      meta: { configured: encKey.length > 0, meetsProductionLength: encKey.length >= 32 },
+    });
+  }
 
-  // 10. OTP Hash Secret (NEVER reveals secret value)
+  // 8. OTP Hash Secret (NEVER reveals secret value)
   {
     const secret = process.env.OTP_HASH_SECRET?.trim() || '';
     let status: PreflightItemStatus = 'NOT CONFIGURED';
-    let summary = 'OTP_HASH_SECRET belum dikonfigurasi (saat ini menggunakan kunci sementara per-proses).';
+    let summary =
+      'OTP_HASH_SECRET belum dikonfigurasi (saat ini menggunakan kunci sementara per-proses).';
     let actionHint: string | undefined =
       'Generate secret acak minimal 32 karakter (openssl rand -hex 32) dan pasang di Vercel Environment Variables sebagai OTP_HASH_SECRET.';
 
@@ -885,13 +865,14 @@ export async function runProductionPreflightCheck(options: {
       summary = `OTP_HASH_SECRET terlalu pendek (${secret.length} karakter). Disarankan minimal 32 karakter acak untuk Production.`;
     } else if (secret.length >= 32) {
       status = 'READY';
-      summary = 'OTP_HASH_SECRET terkonfigurasi kuat (≥ 32 karakter) pada environment server.';
+      summary =
+        'OTP_HASH_SECRET terkonfigurasi kuat (≥ 32 karakter) untuk HMAC Email OTP dan verifikasi grant.';
       actionHint = undefined;
     }
 
     items.push({
       id: 'otp_hash_secret',
-      order: 10,
+      order: 8,
       label: 'OTP Hash Secret',
       category: 'security',
       status,
@@ -901,12 +882,13 @@ export async function runProductionPreflightCheck(options: {
     });
   }
 
-  // 11. Phone Encryption Key (NEVER reveals secret value)
+  // 9. Phone Encryption Key (NEVER reveals secret value)
   {
     const encKey = process.env.CIGAP_PHONE_ENCRYPTION_KEY?.trim() || '';
     const otpSecret = process.env.OTP_HASH_SECRET?.trim() || '';
     let status: PreflightItemStatus = 'NOT CONFIGURED';
-    let summary = 'CIGAP_PHONE_ENCRYPTION_KEY belum dikonfigurasi (enkripsi AES-256-GCM masih menggunakan fallback sementara).';
+    let summary =
+      'CIGAP_PHONE_ENCRYPTION_KEY belum dikonfigurasi (enkripsi AES-256-GCM masih menggunakan fallback sementara).';
     let actionHint: string | undefined =
       'Generate kunci acak terpisah minimal 32 karakter (openssl rand -hex 32) untuk CIGAP_PHONE_ENCRYPTION_KEY agar kontak warga terenkripsi persisten lintas redeploy.';
 
@@ -915,16 +897,18 @@ export async function runProductionPreflightCheck(options: {
       summary = `CIGAP_PHONE_ENCRYPTION_KEY terlalu pendek (${encKey.length} karakter). Minimal 32 karakter untuk Production.`;
     } else if (encKey.length >= 32 && otpSecret && encKey === otpSecret) {
       status = 'NEEDS REVIEW';
-      summary = 'CIGAP_PHONE_ENCRYPTION_KEY sama dengan OTP_HASH_SECRET. Pisahkan kedua kunci untuk isolasi kriptografi.';
+      summary =
+        'CIGAP_PHONE_ENCRYPTION_KEY sama dengan OTP_HASH_SECRET. Pisahkan kedua kunci untuk isolasi kriptografi.';
     } else if (encKey.length >= 32) {
       status = 'READY';
-      summary = 'CIGAP_PHONE_ENCRYPTION_KEY terkonfigurasi kuat & terpisah untuk enkripsi AES-256-GCM kontak warga.';
+      summary =
+        'CIGAP_PHONE_ENCRYPTION_KEY terkonfigurasi kuat & terpisah untuk enkripsi AES-256-GCM kontak warga.';
       actionHint = undefined;
     }
 
     items.push({
       id: 'phone_encryption_key',
-      order: 11,
+      order: 9,
       label: 'Phone Encryption Key',
       category: 'security',
       status,
@@ -934,78 +918,18 @@ export async function runProductionPreflightCheck(options: {
     });
   }
 
-  // 12. Webhook Verification
-  {
-    const verifyToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN?.trim() || '';
-    const appSecret = process.env.WHATSAPP_APP_SECRET?.trim() || '';
-    let status: PreflightItemStatus = 'NOT CONFIGURED';
-    let summary =
-      'WHATSAPP_WEBHOOK_VERIFY_TOKEN dan WHATSAPP_APP_SECRET belum dikonfigurasi (GET/POST /api/webhooks/whatsapp belum siap untuk callback Meta).';
-    let actionHint: string | undefined =
-      'Set WHATSAPP_WEBHOOK_VERIFY_TOKEN & WHATSAPP_APP_SECRET di Vercel, lalu daftarkan callback URL https://<domain>/api/webhooks/whatsapp di Meta App Dashboard.';
-
-    let hmacSelfTestOk = false;
-    if (verifyToken && appSecret) {
-      if (verifyToken.length < 16 || appSecret.length < 16) {
-        status = 'NEEDS REVIEW';
-        summary = 'Token verifikasi atau App Secret webhook terlalu pendek; periksa kembali nilai dari Meta App Dashboard.';
-      } else {
-        const probePayload = Buffer.from('{"object":"whatsapp_business_account","entry":[]}', 'utf8');
-        const validSig = `sha256=${crypto
-          .createHmac('sha256', appSecret)
-          .update(probePayload)
-          .digest('hex')}`;
-        const forgedSig = `sha256=${'0'.repeat(64)}`;
-        hmacSelfTestOk =
-          verifyMetaWebhookSignature(probePayload, validSig) &&
-          !verifyMetaWebhookSignature(probePayload, forgedSig) &&
-          !verifyMetaWebhookSignature(probePayload, undefined);
-
-        if (hmacSelfTestOk) {
-          status = 'READY';
-          summary =
-            'Webhook GET verification & POST X-Hub-Signature-256 (HMAC-SHA256 raw-body fail-closed + event deduplication) tervalidasi dan siap menerima callback Meta.';
-          actionHint = undefined;
-        } else {
-          status = 'INVALID';
-          summary = 'Uji mandiri verifikasi HMAC-SHA256 webhook gagal. Periksa WHATSAPP_APP_SECRET.';
-        }
-      }
-    } else if (verifyToken || appSecret) {
-      status = 'NEEDS REVIEW';
-      summary = `Konfigurasi webhook belum lengkap: ${
-        !verifyToken ? 'WHATSAPP_WEBHOOK_VERIFY_TOKEN kosong' : 'WHATSAPP_APP_SECRET kosong'
-      }.`;
-    }
-
-    items.push({
-      id: 'webhook_verification',
-      order: 12,
-      label: 'Webhook Verification',
-      category: 'whatsapp',
-      status,
-      summary,
-      actionHint,
-      meta: {
-        verifyTokenConfigured: Boolean(verifyToken),
-        appSecretConfigured: Boolean(appSecret),
-        hmacSelfTestPassed: hmacSelfTestOk,
-      },
-    });
-  }
-
-  // 13. Rate Limit Storage
+  // 10. Rate Limit Storage
   {
     let status: PreflightItemStatus = 'NOT CONFIGURED';
     let summary =
-      'Rate limiter OTP masih menggunakan memori proses lokal (tidak konsisten lintas instance Vercel Serverless).';
+      'Rate limiter Email OTP masih menggunakan memori proses lokal (tidak konsisten lintas instance Vercel Serverless).';
     let actionHint: string | undefined =
       'Aktifkan PostgreSQL (CIGAP_STORAGE_DRIVER=postgres) agar tabel otp_rate_limits & otp_challenges menyimpan rate limit lintas instance.';
 
     if (pgActive) {
       status = 'READY';
       summary =
-        'Rate limiting OTP (per-nomor, per-IP, cooldown 60 detik, batas 3/15 menit) tersimpan persisten di PostgreSQL (otp_rate_limits & otp_challenges).';
+        'Rate limiting Email OTP (per-email, per-IP, cooldown 60 detik, batas 3/15 menit) tersimpan persisten di PostgreSQL (otp_rate_limits & otp_challenges).';
       actionHint = undefined;
     } else if (pgHealth.connected && pgHealth.schemaValid) {
       status = 'NEEDS REVIEW';
@@ -1015,7 +939,7 @@ export async function runProductionPreflightCheck(options: {
 
     items.push({
       id: 'rate_limit_storage',
-      order: 13,
+      order: 10,
       label: 'Rate Limit Storage',
       category: 'security',
       status,
@@ -1041,14 +965,11 @@ export async function runProductionPreflightCheck(options: {
     byId.get('database_schema') === 'READY' &&
     byId.get('migration_status') === 'READY';
   const mediaReady = byId.get('photo_storage') === 'READY';
-  const whatsappOtpProductionReady =
+  const emailOtpProductionReady =
     databaseReady &&
-    byId.get('whatsapp_provider') === 'READY' &&
-    byId.get('system_user_token') === 'READY' &&
-    byId.get('phone_number_id') === 'READY' &&
-    byId.get('authentication_template') === 'READY' &&
+    byId.get('email_otp_provider') === 'READY' &&
+    byId.get('email_encryption_key') === 'READY' &&
     byId.get('otp_hash_secret') === 'READY' &&
-    byId.get('phone_encryption_key') === 'READY' &&
     byId.get('rate_limit_storage') === 'READY';
 
   const canCutoverProduction = databaseReady && mediaReady && countsByStatus.INVALID === 0;
@@ -1098,83 +1019,67 @@ export async function runProductionPreflightCheck(options: {
           : 'Token private store Vercel Blob (atau gunakan set variabel S3_* dengan CIGAP_MEDIA_DRIVER=s3)',
     },
     {
-      name: 'WHATSAPP_PROVIDER',
-      group: 'whatsapp',
-      configured:
-        (process.env.WHATSAPP_PROVIDER || 'meta_cloud_api').trim().toLowerCase() ===
-        'meta_cloud_api',
+      name: 'EMAIL_OTP_PROVIDER',
+      group: 'email_otp',
+      configured: (process.env.EMAIL_OTP_PROVIDER || '').trim().toLowerCase() === 'gmail_smtp',
       requiredForProduction: true,
-      purpose: 'Wajib "meta_cloud_api" di Production',
+      purpose: 'Wajib "gmail_smtp" untuk pengiriman Email OTP nyata melalui Gmail SMTP',
     },
     {
-      name: 'WHATSAPP_ACCESS_TOKEN',
-      group: 'whatsapp',
-      configured: Boolean(process.env.WHATSAPP_ACCESS_TOKEN?.trim()),
+      name: 'GMAIL_SMTP_HOST',
+      group: 'email_otp',
+      configured: (process.env.GMAIL_SMTP_HOST || '').trim().toLowerCase() === 'smtp.gmail.com',
       requiredForProduction: true,
-      purpose: 'System User Access Token permanen Meta (server-side only)',
+      purpose: 'Host SMTP Gmail (wajib smtp.gmail.com)',
     },
     {
-      name: 'WHATSAPP_PHONE_NUMBER_ID',
-      group: 'whatsapp',
-      configured: Boolean(process.env.WHATSAPP_PHONE_NUMBER_ID?.trim()),
+      name: 'GMAIL_SMTP_PORT',
+      group: 'email_otp',
+      configured: (process.env.GMAIL_SMTP_PORT || '').trim() === '465',
       requiredForProduction: true,
-      purpose: 'ID numerik nomor WhatsApp Business pengirim OTP',
+      purpose: 'Port SMTPS Gmail (wajib 465)',
     },
     {
-      name: 'WHATSAPP_BUSINESS_ACCOUNT_ID',
-      group: 'whatsapp',
-      configured: Boolean(process.env.WHATSAPP_BUSINESS_ACCOUNT_ID?.trim()),
+      name: 'GMAIL_SMTP_SECURE',
+      group: 'email_otp',
+      configured: (process.env.GMAIL_SMTP_SECURE || '').trim().toLowerCase() === 'true',
       requiredForProduction: true,
-      purpose: 'ID numerik WABA untuk validasi live template Authentication',
+      purpose: 'Wajib "true" untuk koneksi TLS langsung pada port 465',
     },
     {
-      name: 'WHATSAPP_OTP_TEMPLATE_NAME',
-      group: 'whatsapp',
-      configured: Boolean(process.env.WHATSAPP_OTP_TEMPLATE_NAME?.trim()),
+      name: 'GMAIL_SMTP_USER',
+      group: 'email_otp',
+      configured: emailOtpRuntime.smtpUserConfigured,
       requiredForProduction: true,
-      purpose: 'Nama template kategori AUTHENTICATION yang sudah APPROVED di Meta',
+      purpose: 'Alamat akun Gmail khusus aplikasi CiGap (juga digunakan sebagai pengirim CiGap <email>)',
     },
     {
-      name: 'WHATSAPP_OTP_TEMPLATE_LANGUAGE',
-      group: 'whatsapp',
-      configured: Boolean(process.env.WHATSAPP_OTP_TEMPLATE_LANGUAGE?.trim()),
+      name: 'GMAIL_SMTP_APP_PASSWORD',
+      group: 'email_otp',
+      configured: (process.env.GMAIL_SMTP_APP_PASSWORD || '').replace(/\s+/g, '').length >= 16,
       requiredForProduction: true,
-      purpose: 'Kode bahasa template (mis. "id")',
+      purpose: 'Google App Password 16 karakter (server-side only, tidak pernah ditampilkan atau dicatat ke log)',
     },
     {
-      name: 'META_GRAPH_API_VERSION',
-      group: 'whatsapp',
-      configured: Boolean(process.env.META_GRAPH_API_VERSION?.trim()),
+      name: 'CIGAP_EMAIL_ENCRYPTION_KEY',
+      group: 'security',
+      configured: (process.env.CIGAP_EMAIL_ENCRYPTION_KEY?.trim().length || 0) >= 32,
       requiredForProduction: true,
-      purpose: 'Versi Meta Graph API yang didukung (mis. "v21.0")',
-    },
-    {
-      name: 'WHATSAPP_WEBHOOK_VERIFY_TOKEN',
-      group: 'whatsapp',
-      configured: Boolean(process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN?.trim()),
-      requiredForProduction: true,
-      purpose: 'Token rahasia verifikasi GET /api/webhooks/whatsapp',
-    },
-    {
-      name: 'WHATSAPP_APP_SECRET',
-      group: 'whatsapp',
-      configured: Boolean(process.env.WHATSAPP_APP_SECRET?.trim()),
-      requiredForProduction: true,
-      purpose: 'App Secret Meta untuk validasi X-Hub-Signature-256 (HMAC-SHA256)',
+      purpose: 'Kunci rahasia ≥ 32 karakter terpisah untuk enkripsi AES-256-GCM alamat email pelapor',
     },
     {
       name: 'OTP_HASH_SECRET',
       group: 'security',
       configured: (process.env.OTP_HASH_SECRET?.trim().length || 0) >= 32,
       requiredForProduction: true,
-      purpose: 'Kunci rahasia ≥ 32 karakter untuk HMAC OTP & phone hash',
+      purpose: 'Kunci rahasia ≥ 32 karakter untuk HMAC Email OTP, grant verifikasi, & phone hash',
     },
     {
       name: 'CIGAP_PHONE_ENCRYPTION_KEY',
       group: 'security',
       configured: (process.env.CIGAP_PHONE_ENCRYPTION_KEY?.trim().length || 0) >= 32,
       requiredForProduction: true,
-      purpose: 'Kunci rahasia ≥ 32 karakter terpisah untuk enkripsi AES-256-GCM kontak warga',
+      purpose: 'Kunci rahasia ≥ 32 karakter terpisah untuk enkripsi AES-256-GCM kontak telepon warga',
     },
     {
       name: 'CIGAP_ADMIN_PASSCODE',
@@ -1201,7 +1106,7 @@ export async function runProductionPreflightCheck(options: {
     overall: {
       databaseReady,
       mediaReady,
-      whatsappOtpProductionReady,
+      emailOtpProductionReady,
       canCutoverProduction,
       readyCount: countsByStatus.READY,
       totalCount: items.length,

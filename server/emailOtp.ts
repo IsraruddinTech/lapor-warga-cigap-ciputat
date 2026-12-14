@@ -1,28 +1,40 @@
 import crypto from 'crypto';
+import nodemailer, { type Transporter } from 'nodemailer';
 import { isHardenedCloudRuntime } from './runtimeEnv.ts';
 
 export type EmailOtpPurpose = 'report_submission' | 'contact_verification';
 
+/**
+ * Persisted database delivery status values compatible with Migration 002
+ * (`chk_otp_challenges_delivery_status` on `public.otp_challenges`).
+ */
 export type EmailOtpDeliveryStatus =
   | 'sent'
   | 'delivered'
   | 'read'
   | 'failed'
-  | 'simulated_dev'
   | 'bounced'
   | 'complained'
   | 'suppressed';
 
-export type EmailOtpRuntimeMode = 'real_resend' | 'dev_mock' | 'unconfigured_blocked';
+/**
+ * Public API delivery status returned by POST /api/otp/email/send so the client
+ * accurately distinguishes SMTP server acceptance from verified mailbox delivery.
+ */
+export type EmailOtpApiDeliveryStatus =
+  | 'accepted_by_smtp_server'
+  | 'failed'
+  | 'unconfigured_blocked';
+
+export type EmailOtpRuntimeMode = 'real_gmail_smtp' | 'unconfigured_blocked';
 
 export interface EmailOtpRuntimeStatus {
   mode: EmailOtpRuntimeMode;
-  provider: 'resend' | 'simulated_dev';
+  provider: 'gmail_smtp';
   isProduction: boolean;
-  isSimulation: boolean;
-  realResendReady: boolean;
+  realGmailSmtpReady: boolean;
   persistentDbReady: boolean;
-  fromAddressConfigured: boolean;
+  smtpUserConfigured: boolean;
   ttlSeconds: number;
   resendCooldownSeconds: number;
   maxAttempts: number;
@@ -50,7 +62,7 @@ export interface StoredEmailOtpChallenge {
   consumedAt?: string;
   grantTokenHash?: string;
   grantExpiresAtMs?: number;
-  provider: 'resend' | 'simulated_dev';
+  provider: 'gmail_smtp';
   providerMessageId?: string;
   deliveryStatus: EmailOtpDeliveryStatus;
   createdAt: string;
@@ -75,15 +87,16 @@ export interface SendEmailOtpParams {
 
 export interface SendEmailOtpResult {
   ok: boolean;
-  provider: 'resend' | 'simulated_dev';
+  provider: 'gmail_smtp';
   providerMessageId?: string;
   deliveryStatus: EmailOtpDeliveryStatus;
+  apiDeliveryStatus: EmailOtpApiDeliveryStatus;
   safeErrorMessage?: string;
   errorCode?: string;
 }
 
 export interface EmailOtpProvider {
-  readonly name: 'resend' | 'simulated_dev';
+  readonly name: 'gmail_smtp';
   sendAuthenticationOtp(params: SendEmailOtpParams): Promise<SendEmailOtpResult>;
 }
 
@@ -102,16 +115,46 @@ export interface VerifiedEmailOtpGrant {
   grantTokenHash?: string;
 }
 
-interface EmailOtpDevSimulationPreview {
-  challengeId: string;
-  emailMasked: string;
-  otpCode: string;
-  expiresAtMs: number;
-  createdAt: string;
+export interface GmailSmtpResolvedConfig {
+  host: string;
+  port: number;
+  secure: boolean;
+  user: string;
+  appPassword: string;
+  fromHeader: string;
 }
 
-const EPHEMERAL_DEV_SECRET = crypto.randomBytes(32).toString('hex');
-const devSimulationInbox = new Map<string, EmailOtpDevSimulationPreview>();
+export interface SmtpSendMailResult {
+  messageId?: string;
+  accepted?: Array<string | { address: string }>;
+  rejected?: Array<string | { address: string }>;
+  response?: string;
+}
+
+export interface SmtpTransportLike {
+  sendMail(mailOptions: {
+    from: string;
+    to: string;
+    subject: string;
+    text: string;
+    html: string;
+  }): Promise<SmtpSendMailResult>;
+  close?: () => void;
+}
+
+export type GmailSmtpTransportFactory = (options: {
+  host: string;
+  port: number;
+  secure: boolean;
+  auth: { user: string; pass: string };
+  connectionTimeout: number;
+  greetingTimeout: number;
+  socketTimeout: number;
+}) => SmtpTransportLike;
+
+const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
+const ALLOWED_GMAIL_SMTP_HOST = 'smtp.gmail.com';
+const REQUIRED_GMAIL_SMTP_PORT = 465;
 
 export function isEmailOtpProductionRuntime(): boolean {
   return isHardenedCloudRuntime();
@@ -194,6 +237,16 @@ export function normalizeEmailAddress(raw?: string | null): string | null {
   return email;
 }
 
+/**
+ * Normalizes a Google App Password read from process.env by stripping separator
+ * whitespace (e.g. "abcd efgh ijkl mnop" -> "abcdefghijklmnop").
+ * Never logs or exposes the password value.
+ */
+export function normalizeGmailAppPassword(raw?: string | null): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/\s+/g, '');
+}
+
 export function maskEmailAddress(raw?: string | null): string {
   const email = normalizeEmailAddress(raw);
   if (!email) return '***';
@@ -205,14 +258,14 @@ export function maskEmailAddress(raw?: string | null): string {
 function getOtpHashSecret(): string {
   const configured = process.env.OTP_HASH_SECRET?.trim();
   if (configured && configured.length >= 32) return configured;
-  return EPHEMERAL_DEV_SECRET;
+  return EPHEMERAL_FALLBACK_SECRET;
 }
 
 function getEmailEncryptionKey(): Buffer {
   const configured =
     process.env.CIGAP_EMAIL_ENCRYPTION_KEY?.trim() ||
     process.env.OTP_HASH_SECRET?.trim() ||
-    EPHEMERAL_DEV_SECRET;
+    EPHEMERAL_FALLBACK_SECRET;
 
   return crypto
     .createHash('sha256')
@@ -260,7 +313,13 @@ export function decryptContactEmail(stored?: string | null): string | null {
   if (!value.startsWith('enc:v1:')) return normalizeEmailAddress(value);
 
   const parts = value.split(':');
-  if (parts.length !== 5 || !/^[0-9a-f]{24}$/i.test(parts[2]) || !/^[0-9a-f]{32}$/i.test(parts[3])) {
+  if (
+    parts.length !== 5 ||
+    !/^[0-9a-f]{24}$/i.test(parts[2]) ||
+    !/^[0-9a-f]{32}$/i.test(parts[3]) ||
+    !/^[0-9a-f]+$/i.test(parts[4]) ||
+    parts[4].length % 2 !== 0
+  ) {
     return null;
   }
 
@@ -401,26 +460,110 @@ export function verifySignedEmailVerificationGrant(grantToken: string): Verified
   }
 }
 
+function readGmailSmtpEnv(): {
+  config: GmailSmtpResolvedConfig | null;
+  errors: string[];
+  smtpUserConfigured: boolean;
+} {
+  const host = (process.env.GMAIL_SMTP_HOST || '').trim().toLowerCase();
+  const portRaw = (process.env.GMAIL_SMTP_PORT || '').trim();
+  const port = /^\d+$/.test(portRaw) ? Number(portRaw) : NaN;
+  const secureRaw = (process.env.GMAIL_SMTP_SECURE || '').trim().toLowerCase();
+  const userRaw = (process.env.GMAIL_SMTP_USER || '').trim();
+  const normalizedUser = normalizeEmailAddress(userRaw);
+  const appPassword = normalizeGmailAppPassword(process.env.GMAIL_SMTP_APP_PASSWORD);
+
+  const errors: string[] = [];
+
+  if (!host) {
+    errors.push('GMAIL_SMTP_HOST belum dikonfigurasi (wajib smtp.gmail.com).');
+  } else if (host !== ALLOWED_GMAIL_SMTP_HOST) {
+    errors.push(`GMAIL_SMTP_HOST tidak valid (wajib ${ALLOWED_GMAIL_SMTP_HOST}).`);
+  }
+
+  if (!portRaw || !Number.isInteger(port) || port !== REQUIRED_GMAIL_SMTP_PORT) {
+    errors.push(`GMAIL_SMTP_PORT tidak valid (wajib ${REQUIRED_GMAIL_SMTP_PORT}).`);
+  }
+
+  if (secureRaw !== 'true') {
+    errors.push('GMAIL_SMTP_SECURE wajib bernilai "true".');
+  }
+
+  if (!userRaw) {
+    errors.push('GMAIL_SMTP_USER belum dikonfigurasi di server.');
+  } else if (!normalizedUser) {
+    errors.push('Format alamat email pada GMAIL_SMTP_USER tidak valid.');
+  }
+
+  if (!appPassword) {
+    errors.push('GMAIL_SMTP_APP_PASSWORD belum dikonfigurasi di server.');
+  } else if (appPassword.length < 16) {
+    errors.push('GMAIL_SMTP_APP_PASSWORD tidak valid (Google App Password minimal 16 karakter).');
+  }
+
+  if (errors.length > 0 || !normalizedUser) {
+    return {
+      config: null,
+      errors,
+      smtpUserConfigured: Boolean(normalizedUser),
+    };
+  }
+
+  return {
+    config: {
+      host,
+      port,
+      secure: true,
+      user: normalizedUser,
+      appPassword,
+      fromHeader: `CiGap <${normalizedUser}>`,
+    },
+    errors: [],
+    smtpUserConfigured: true,
+  };
+}
+
+/**
+ * Evaluates Email OTP readiness. Gmail SMTP (smtp.gmail.com:465 TLS + App Password)
+ * is the ONLY supported delivery provider; all simulation/mock modes and legacy providers
+ * are permanently disabled in every environment.
+ * Note: readiness confirms server configuration only, not live mailbox receipt.
+ */
 export function getEmailOtpRuntimeStatus(): EmailOtpRuntimeStatus {
   const isProduction = isEmailOtpProductionRuntime();
-  const providerSetting = (process.env.EMAIL_OTP_PROVIDER || 'resend').trim().toLowerCase();
-  const resendApiKey = process.env.RESEND_API_KEY?.trim() || '';
-  const fromAddress = process.env.RESEND_FROM_EMAIL?.trim() || '';
+  const providerSetting = (process.env.EMAIL_OTP_PROVIDER || '').trim().toLowerCase();
+  const smtpEnv = readGmailSmtpEnv();
   const otpHashSecret = process.env.OTP_HASH_SECRET?.trim() || '';
   const emailEncryptionKey = process.env.CIGAP_EMAIL_ENCRYPTION_KEY?.trim() || '';
+  const phoneEncryptionKey = process.env.CIGAP_PHONE_ENCRYPTION_KEY?.trim() || '';
   const persistentDbReady =
     Boolean(process.env.DATABASE_URL?.trim()) &&
     process.env.CIGAP_STORAGE_DRIVER?.trim().toLowerCase() === 'postgres';
 
   const missingRequirements: string[] = [];
-  if (!resendApiKey) missingRequirements.push('RESEND_API_KEY belum dikonfigurasi di server.');
-  if (!fromAddress) missingRequirements.push('RESEND_FROM_EMAIL belum dikonfigurasi di server.');
+  if (!providerSetting) {
+    missingRequirements.push('EMAIL_OTP_PROVIDER belum dikonfigurasi (wajib "gmail_smtp").');
+  } else if (providerSetting !== 'gmail_smtp') {
+    missingRequirements.push(
+      `EMAIL_OTP_PROVIDER wajib bernilai "gmail_smtp" (nilai saat ini "${providerSetting}" tidak didukung).`
+    );
+  }
+
+  missingRequirements.push(...smtpEnv.errors);
+
   if (otpHashSecret.length < 32) {
     missingRequirements.push('OTP_HASH_SECRET minimal 32 karakter acak belum dikonfigurasi.');
   }
   if (emailEncryptionKey.length < 32) {
     missingRequirements.push(
       'CIGAP_EMAIL_ENCRYPTION_KEY minimal 32 karakter acak terpisah belum dikonfigurasi.'
+    );
+  } else if (
+    (otpHashSecret && emailEncryptionKey === otpHashSecret) ||
+    (phoneEncryptionKey && emailEncryptionKey === phoneEncryptionKey)
+  ) {
+    missingRequirements.push(
+      'CIGAP_EMAIL_ENCRYPTION_KEY wajib berbeda dari OTP_HASH_SECRET dan CIGAP_PHONE_ENCRYPTION_KEY.'
     );
   }
   if (!persistentDbReady) {
@@ -429,248 +572,288 @@ export function getEmailOtpRuntimeStatus(): EmailOtpRuntimeStatus {
     );
   }
 
-  const realResendReady =
-    providerSetting === 'resend' &&
-    Boolean(resendApiKey) &&
-    Boolean(fromAddress) &&
-    otpHashSecret.length >= 32 &&
-    emailEncryptionKey.length >= 32 &&
-    persistentDbReady;
+  const realGmailSmtpReady = missingRequirements.length === 0 && smtpEnv.config !== null;
 
-  if (realResendReady) {
+  if (realGmailSmtpReady) {
     return {
-      mode: 'real_resend',
-      provider: 'resend',
+      mode: 'real_gmail_smtp',
+      provider: 'gmail_smtp',
       isProduction,
-      isSimulation: false,
-      realResendReady: true,
-      persistentDbReady,
-      fromAddressConfigured: true,
+      realGmailSmtpReady: true,
+      persistentDbReady: true,
+      smtpUserConfigured: true,
       ...getEmailOtpConfigValues(),
       missingRequirements: [],
-      statusMessage: 'Email OTP siap dikirim melalui Resend dengan PostgreSQL persisten.',
-    };
-  }
-
-  if (isProduction || providerSetting === 'disabled' || providerSetting === 'resend' && isProduction) {
-    return {
-      mode: 'unconfigured_blocked',
-      provider: 'resend',
-      isProduction,
-      isSimulation: false,
-      realResendReady: false,
-      persistentDbReady,
-      fromAddressConfigured: Boolean(fromAddress),
-      ...getEmailOtpConfigValues(),
-      missingRequirements,
       statusMessage:
-        'Email OTP dinonaktifkan karena prasyarat Resend, secret enkripsi, atau PostgreSQL persisten belum lengkap.',
-    };
-  }
-
-  if (providerSetting !== 'resend' && providerSetting !== 'simulated_dev') {
-    return {
-      mode: 'unconfigured_blocked',
-      provider: 'simulated_dev',
-      isProduction: false,
-      isSimulation: false,
-      realResendReady: false,
-      persistentDbReady,
-      fromAddressConfigured: Boolean(fromAddress),
-      ...getEmailOtpConfigValues(),
-      missingRequirements: [`EMAIL_OTP_PROVIDER tidak dikenal: ${providerSetting}.`],
-      statusMessage: 'Konfigurasi provider Email OTP tidak dikenali.',
+        'Konfigurasi Email OTP melalui Gmail SMTP dan PostgreSQL persisten telah tersedia di server.',
     };
   }
 
   return {
-    mode: 'dev_mock',
-    provider: 'simulated_dev',
-    isProduction: false,
-    isSimulation: true,
-    realResendReady: false,
+    mode: 'unconfigured_blocked',
+    provider: 'gmail_smtp',
+    isProduction,
+    realGmailSmtpReady: false,
     persistentDbReady,
-    fromAddressConfigured: Boolean(fromAddress),
+    smtpUserConfigured: smtpEnv.smtpUserConfigured,
     ...getEmailOtpConfigValues(),
     missingRequirements,
     statusMessage:
-      'Email OTP menggunakan simulasi development. Email sungguhan tidak dikirim dan simulasi hanya tersedia di luar Production.',
+      'Layanan Email OTP belum dapat mengirim kode karena konfigurasi Gmail SMTP, kunci enkripsi, atau PostgreSQL persisten di server belum lengkap.',
   };
 }
 
-export function getEmailOtpDevSimulationPreview(
-  challengeId: string
-): EmailOtpDevSimulationPreview | null {
-  if (isEmailOtpProductionRuntime() || getEmailOtpRuntimeStatus().mode !== 'dev_mock') {
-    return null;
-  }
+function buildCigapOtpEmailContent(otpCode: string, ttlMinutes: number): {
+  subject: string;
+  html: string;
+  text: string;
+} {
+  const safeOtpCode = otpCode.replace(/\D/g, '').slice(0, 6);
+  const safeTtlMinutes = Math.max(1, Math.min(15, Math.round(ttlMinutes)));
 
-  const preview = devSimulationInbox.get(challengeId);
-  if (!preview) return null;
-  if (Date.now() > preview.expiresAtMs) {
-    devSimulationInbox.delete(challengeId);
-    return null;
-  }
-  return preview;
+  const html = [
+    '<!DOCTYPE html>',
+    '<html lang="id">',
+    '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>',
+    '<body style="margin:0;padding:0;background-color:#f4f7f6;font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,Arial,sans-serif;color:#1e293b;">',
+    '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:24px 12px;">',
+    '<tr><td align="center">',
+    '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:540px;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;overflow:hidden;">',
+    '<tr><td style="background:#0f172a;padding:20px 28px;color:#ffffff;">',
+    '<div style="font-size:18px;font-weight:800;letter-spacing:0.3px;">CiGap</div>',
+    '<div style="font-size:12px;color:#cbd5e1;margin-top:2px;">Lapor Warga CiGap Ciputat</div>',
+    '</td></tr>',
+    '<tr><td style="padding:28px;">',
+    '<p style="margin:0 0 14px;font-size:14px;line-height:1.6;color:#0f172a;font-weight:600;">Halo,</p>',
+    '<p style="margin:0 0 18px;font-size:14px;line-height:1.6;color:#334155;">Kami menerima permintaan verifikasi alamat email untuk pengiriman laporan melalui CiGap (Lapor Warga CiGap Ciputat).</p>',
+    '<p style="margin:0 0 10px;font-size:13px;font-weight:600;color:#475569;">Kode verifikasi email Anda:</p>',
+    `<div style="margin:0 0 20px;padding:18px 20px;background:#f1f5f9;border:1px solid #cbd5e1;border-radius:12px;text-align:center;font-family:'Courier New',Courier,monospace;font-size:32px;font-weight:800;letter-spacing:10px;color:#0f172a;">${safeOtpCode}</div>`,
+    `<p style="margin:0 0 12px;font-size:14px;line-height:1.6;color:#334155;">Kode berlaku selama <strong>${safeTtlMinutes} menit</strong>.</p>`,
+    '<p style="margin:0 0 12px;font-size:13px;line-height:1.6;color:#b91c1c;font-weight:600;">Jangan berikan kode ini kepada siapa pun.</p>',
+    '<p style="margin:0 0 18px;font-size:13px;line-height:1.6;color:#64748b;">Apabila Anda tidak merasa meminta verifikasi ini, abaikan email tersebut.</p>',
+    '<p style="margin:0;font-size:14px;line-height:1.6;color:#334155;">Terima kasih.</p>',
+    '</td></tr>',
+    '<tr><td style="padding:16px 28px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:12px;color:#64748b;line-height:1.6;">',
+    '<strong>Tim CiGap</strong><br>Lapor Warga CiGap Ciputat',
+    '</td></tr>',
+    '</table>',
+    '</td></tr>',
+    '</table>',
+    '</body>',
+    '</html>',
+  ].join('');
+
+  const text = [
+    'Halo,',
+    '',
+    'Kami menerima permintaan verifikasi alamat email untuk pengiriman laporan melalui CiGap (Lapor Warga CiGap Ciputat).',
+    '',
+    'Kode verifikasi email Anda:',
+    '',
+    safeOtpCode,
+    '',
+    `Kode berlaku selama ${safeTtlMinutes} menit.`,
+    '',
+    'Jangan berikan kode ini kepada siapa pun.',
+    '',
+    'Apabila Anda tidak merasa meminta verifikasi ini, abaikan email tersebut.',
+    '',
+    'Terima kasih.',
+    '',
+    'Tim CiGap',
+    'Lapor Warga CiGap Ciputat',
+  ].join('\n');
+
+  return {
+    subject: 'Kode Verifikasi Email — CiGap',
+    html,
+    text,
+  };
 }
 
-export function clearEmailOtpDevSimulationPreview(challengeId: string): void {
-  devSimulationInbox.delete(challengeId);
+function defaultCreateSmtpTransport(options: {
+  host: string;
+  port: number;
+  secure: boolean;
+  auth: { user: string; pass: string };
+  connectionTimeout: number;
+  greetingTimeout: number;
+  socketTimeout: number;
+}): Transporter {
+  return nodemailer.createTransport({
+    host: options.host,
+    port: options.port,
+    secure: options.secure,
+    auth: options.auth,
+    connectionTimeout: options.connectionTimeout,
+    greetingTimeout: options.greetingTimeout,
+    socketTimeout: options.socketTimeout,
+  });
 }
 
-class ResendEmailOtpProvider implements EmailOtpProvider {
-  readonly name = 'resend' as const;
+function extractAddressList(list?: Array<string | { address: string }>): string[] {
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((entry) => (typeof entry === 'string' ? entry : entry?.address || ''))
+    .map((addr) => normalizeEmailAddress(addr) || addr.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+export class GmailSmtpEmailOtpProvider implements EmailOtpProvider {
+  readonly name = 'gmail_smtp' as const;
+  private readonly createTransportFn: GmailSmtpTransportFactory;
+
+  constructor(createTransportFn: GmailSmtpTransportFactory = defaultCreateSmtpTransport) {
+    this.createTransportFn = createTransportFn;
+  }
 
   async sendAuthenticationOtp(params: SendEmailOtpParams): Promise<SendEmailOtpResult> {
-    const apiKey = process.env.RESEND_API_KEY?.trim() || '';
-    const from = process.env.RESEND_FROM_EMAIL?.trim() || '';
-    const email = normalizeEmailAddress(params.email);
+    const recipientEmail = normalizeEmailAddress(params.email);
+    const smtpEnv = readGmailSmtpEnv();
 
-    if (!apiKey || !from || !email) {
+    if (!smtpEnv.config || !recipientEmail) {
       return {
         ok: false,
-        provider: 'resend',
+        provider: 'gmail_smtp',
         deliveryStatus: 'failed',
-        errorCode: 'EMAIL_PROVIDER_NOT_CONFIGURED',
-        safeErrorMessage: 'Layanan email belum dikonfigurasi. Silakan coba kembali nanti.',
+        apiDeliveryStatus: 'failed',
+        errorCode: 'SMTP_NOT_CONFIGURED',
+        safeErrorMessage: 'Layanan pengiriman Email OTP melalui Gmail SMTP belum dikonfigurasi di server.',
       };
     }
 
-    const ttlMinutes = Math.max(1, Math.min(15, Math.round(params.ttlMinutes)));
-    const html = [
-      '<div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;color:#263b35">',
-      '<h2 style="margin:0 0 16px">Verifikasi Email CiGap</h2>',
-      '<p>Gunakan kode berikut untuk melanjutkan proses verifikasi email Anda:</p>',
-      `<div style="font-size:32px;font-weight:700;letter-spacing:8px;padding:16px 20px;background:#f2f5f1;border-radius:10px;text-align:center">${params.otpCode}</div>`,
-      `<p>Kode berlaku selama <strong>${ttlMinutes} menit</strong>.</p>`,
-      '<p>Jangan bagikan kode ini kepada siapa pun. Jika Anda tidak meminta kode ini, abaikan email ini.</p>',
-      '<p style="font-size:12px;color:#66736e">CiGap — Ciputat Sigap</p>',
-      '</div>',
-    ].join('');
+    const { subject, html, text } = buildCigapOtpEmailContent(params.otpCode, params.ttlMinutes);
 
-    const text = [
-      'Verifikasi Email CiGap',
-      '',
-      `Kode OTP Anda: ${params.otpCode}`,
-      `Kode berlaku selama ${ttlMinutes} menit.`,
-      'Jangan bagikan kode ini kepada siapa pun.',
-      'Jika Anda tidak meminta kode ini, abaikan email ini.',
-      '',
-      'CiGap — Ciputat Sigap',
-    ].join('\n');
+    const transporter = this.createTransportFn({
+      host: smtpEnv.config.host,
+      port: smtpEnv.config.port,
+      secure: smtpEnv.config.secure,
+      auth: {
+        user: smtpEnv.config.user,
+        pass: smtpEnv.config.appPassword,
+      },
+      connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
+      socketTimeout: 15_000,
+    });
 
     try {
-      const response = await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-          'Idempotency-Key': `cigap-email-otp-${params.challengeId}`.slice(0, 256),
-        },
-        body: JSON.stringify({
-          from,
-          to: [email],
-          subject: 'Kode Verifikasi Email CiGap',
-          html,
-          text,
-        }),
-        signal: AbortSignal.timeout(8_000),
+      const info = await transporter.sendMail({
+        from: smtpEnv.config.fromHeader,
+        to: recipientEmail,
+        subject,
+        text,
+        html,
       });
 
-      const payload = (await response.json().catch(() => ({}))) as {
-        id?: unknown;
-      };
+      const accepted = extractAddressList(info?.accepted);
+      const rejected = extractAddressList(info?.rejected);
+      const messageId =
+        typeof info?.messageId === 'string' && info.messageId.trim().length > 0
+          ? info.messageId.trim()
+          : undefined;
 
-      if (!response.ok) {
-        const errorCode =
-          response.status === 429
-            ? 'RESEND_RATE_LIMITED'
-            : response.status === 401 || response.status === 403
-            ? 'RESEND_AUTH_FAILED'
-            : `RESEND_HTTP_${response.status}`;
-
+      if (
+        !messageId ||
+        accepted.length === 0 ||
+        !accepted.includes(recipientEmail) ||
+        rejected.includes(recipientEmail)
+      ) {
         return {
           ok: false,
-          provider: 'resend',
+          provider: 'gmail_smtp',
           deliveryStatus: 'failed',
-          errorCode,
+          apiDeliveryStatus: 'failed',
+          errorCode: 'SMTP_RECIPIENT_REJECTED',
           safeErrorMessage:
-            response.status === 429
-              ? 'Layanan email sedang sibuk. Silakan tunggu sebelum mencoba kembali.'
-              : 'Email verifikasi gagal dikirim. Silakan coba kembali nanti.',
+            'Server email tidak menerima alamat tujuan ini. Periksa kembali alamat email Anda.',
         };
       }
 
       return {
         ok: true,
-        provider: 'resend',
-        providerMessageId: typeof payload.id === 'string' ? payload.id : undefined,
+        provider: 'gmail_smtp',
+        providerMessageId: messageId,
         deliveryStatus: 'sent',
+        apiDeliveryStatus: 'accepted_by_smtp_server',
       };
     } catch (error) {
-      const isTimeout =
-        error instanceof Error &&
-        (error.name === 'TimeoutError' || error.name === 'AbortError');
+      const smtpErr = error as {
+        code?: unknown;
+        responseCode?: unknown;
+        message?: unknown;
+        name?: unknown;
+      };
+      const code = typeof smtpErr?.code === 'string' ? smtpErr.code.toUpperCase() : '';
+      const responseCode =
+        typeof smtpErr?.responseCode === 'number' ? smtpErr.responseCode : undefined;
+      const errMsg = typeof smtpErr?.message === 'string' ? smtpErr.message.toLowerCase() : '';
+      const errName = typeof smtpErr?.name === 'string' ? smtpErr.name : '';
+
+      let errorCode = 'SMTP_DELIVERY_FAILED';
+      let safeErrorMessage =
+        'Email verifikasi gagal dikirim melalui server email. Silakan coba kembali nanti.';
+
+      if (
+        code === 'EAUTH' ||
+        responseCode === 535 ||
+        responseCode === 534 ||
+        errMsg.includes('invalid login') ||
+        errMsg.includes('username and password not accepted')
+      ) {
+        errorCode = 'SMTP_AUTH_FAILED';
+        safeErrorMessage =
+          'Autentikasi layanan Gmail SMTP di server ditolak. Silakan hubungi administrator CiGap.';
+      } else if (
+        code === 'ETIMEDOUT' ||
+        code === 'ESOCKETTIMEDOUT' ||
+        errName === 'TimeoutError' ||
+        errName === 'AbortError' ||
+        errMsg.includes('timeout') ||
+        errMsg.includes('timed out')
+      ) {
+        errorCode = 'SMTP_TIMEOUT';
+        safeErrorMessage =
+          'Server email tidak merespons tepat waktu. Silakan coba kembali beberapa saat lagi.';
+      } else if (
+        code === 'ECONNECTION' ||
+        code === 'ECONNREFUSED' ||
+        code === 'ECONNRESET' ||
+        code === 'ENOTFOUND' ||
+        code === 'EAI_AGAIN' ||
+        code === 'EDNS' ||
+        code === 'ESOCKET'
+      ) {
+        errorCode = 'SMTP_CONNECTION_ERROR';
+        safeErrorMessage =
+          'Tidak dapat terhubung ke server Gmail SMTP saat ini. Silakan coba kembali nanti.';
+      } else if (
+        responseCode === 421 ||
+        responseCode === 450 ||
+        responseCode === 451 ||
+        responseCode === 452 ||
+        responseCode === 454
+      ) {
+        errorCode = 'SMTP_RATE_LIMITED';
+        safeErrorMessage =
+          'Layanan pengiriman email sedang sibuk. Silakan tunggu beberapa saat sebelum mencoba kembali.';
+      }
 
       return {
         ok: false,
-        provider: 'resend',
+        provider: 'gmail_smtp',
         deliveryStatus: 'failed',
-        errorCode: isTimeout ? 'RESEND_TIMEOUT' : 'RESEND_NETWORK_ERROR',
-        safeErrorMessage: isTimeout
-          ? 'Layanan email tidak merespons tepat waktu. Silakan coba kembali.'
-          : 'Tidak dapat menghubungi layanan email. Silakan coba kembali nanti.',
+        apiDeliveryStatus: 'failed',
+        errorCode,
+        safeErrorMessage,
       };
+    } finally {
+      try {
+        transporter.close?.();
+      } catch {
+        // Ignore transport close errors
+      }
     }
-  }
-}
-
-class DevMockEmailOtpProvider implements EmailOtpProvider {
-  readonly name = 'simulated_dev' as const;
-
-  async sendAuthenticationOtp(params: SendEmailOtpParams): Promise<SendEmailOtpResult> {
-    if (isEmailOtpProductionRuntime()) {
-      return {
-        ok: false,
-        provider: 'simulated_dev',
-        deliveryStatus: 'failed',
-        errorCode: 'SIMULATION_BLOCKED_IN_PRODUCTION',
-        safeErrorMessage: 'Mode simulasi Email OTP tidak tersedia.',
-      };
-    }
-
-    const email = normalizeEmailAddress(params.email);
-    if (!email) {
-      return {
-        ok: false,
-        provider: 'simulated_dev',
-        deliveryStatus: 'failed',
-        errorCode: 'INVALID_EMAIL',
-        safeErrorMessage: 'Alamat email tidak valid.',
-      };
-    }
-
-    const config = getEmailOtpConfigValues();
-    const now = Date.now();
-
-    for (const [key, value] of devSimulationInbox.entries()) {
-      if (value.expiresAtMs <= now) devSimulationInbox.delete(key);
-    }
-
-    devSimulationInbox.set(params.challengeId, {
-      challengeId: params.challengeId,
-      emailMasked: maskEmailAddress(email),
-      otpCode: params.otpCode,
-      expiresAtMs: now + config.ttlSeconds * 1000,
-      createdAt: new Date(now).toISOString(),
-    });
-
-    return {
-      ok: true,
-      provider: 'simulated_dev',
-      providerMessageId: `sim_email_${crypto.randomBytes(8).toString('hex')}`,
-      deliveryStatus: 'simulated_dev',
-    };
   }
 }
 
@@ -680,11 +863,8 @@ export function resolveActiveEmailOtpProvider(): {
 } {
   const status = getEmailOtpRuntimeStatus();
 
-  if (status.mode === 'real_resend') {
-    return { status, provider: new ResendEmailOtpProvider() };
-  }
-  if (status.mode === 'dev_mock') {
-    return { status, provider: new DevMockEmailOtpProvider() };
+  if (status.mode === 'real_gmail_smtp') {
+    return { status, provider: new GmailSmtpEmailOtpProvider() };
   }
   return { status, provider: null };
 }

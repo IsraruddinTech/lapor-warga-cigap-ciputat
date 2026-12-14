@@ -2,12 +2,10 @@ import crypto from 'crypto';
 import type { Express, Request, Response } from 'express';
 import { checkAndConsumePgRateLimit, isPostgresDriverEnabled } from './postgresRepo.ts';
 import {
-  clearEmailOtpDevSimulationPreview,
   computeEmailOtpHmac,
   createSignedEmailVerificationGrant,
   generateEmailOtpCode,
   getEmailOtpConfigValues,
-  getEmailOtpDevSimulationPreview,
   getEmailOtpRuntimeStatus,
   hashNormalizedEmail,
   maskEmailAddress,
@@ -81,7 +79,10 @@ function sendInvalidChallenge(res: Response): void {
 }
 
 /**
- * Registers the separate Email OTP API. WhatsApp OTP routes and storage are untouched.
+ * Registers the Email OTP API (the sole OTP verification method in CiGap, powered
+ * exclusively by Gmail SMTP via Nodemailer and persisted in PostgreSQL). All
+ * simulation endpoints and WhatsApp OTP routes are permanently removed; WhatsApp
+ * is used solely for manual client-side report sharing via wa.me.
  * Route registration must happen after express.json() middleware is installed.
  */
 export function registerEmailOtpRoutes(
@@ -94,10 +95,9 @@ export function registerEmailOtpRoutes(
       mode: status.mode,
       provider: status.provider,
       isProduction: status.isProduction,
-      isSimulation: status.isSimulation,
-      realResendReady: status.realResendReady,
+      realGmailSmtpReady: status.realGmailSmtpReady,
       persistentDbReady: status.persistentDbReady,
-      fromAddressConfigured: status.fromAddressConfigured,
+      smtpUserConfigured: status.smtpUserConfigured,
       ttlSeconds: status.ttlSeconds,
       resendCooldownSeconds: status.resendCooldownSeconds,
       maxAttempts: status.maxAttempts,
@@ -114,10 +114,11 @@ export function registerEmailOtpRoutes(
     }
 
     const { status: runtimeStatus, provider } = resolveActiveEmailOtpProvider();
-    if (!provider || runtimeStatus.mode === 'unconfigured_blocked') {
+    if (!provider || runtimeStatus.mode !== 'real_gmail_smtp') {
       res.status(503).json({
         error: runtimeStatus.statusMessage,
-        mode: runtimeStatus.mode,
+        mode: 'unconfigured_blocked',
+        delivery_status: 'unconfigured_blocked',
         missingRequirements: runtimeStatus.missingRequirements,
       });
       return;
@@ -221,6 +222,7 @@ export function registerEmailOtpRoutes(
         return;
       }
 
+      // Always await SMTP sendMail() completion before responding (Vercel serverless safe)
       const providerResult = await provider.sendAuthenticationOtp({
         email: normalizedEmail,
         otpCode,
@@ -250,6 +252,7 @@ export function registerEmailOtpRoutes(
             providerResult.safeErrorMessage ||
             'Gagal mengirim kode verifikasi Email. Silakan coba beberapa saat lagi.',
           delivery_status: 'failed',
+          error_code: providerResult.errorCode || 'SMTP_DELIVERY_FAILED',
         });
         return;
       }
@@ -258,11 +261,11 @@ export function registerEmailOtpRoutes(
         challenge_id: challengeId,
         expires_at: expiresAt,
         resend_available_at: resendAvailableAt,
-        delivery_status: providerResult.deliveryStatus,
-        mode: runtimeStatus.mode,
-        is_simulation: runtimeStatus.isSimulation,
+        delivery_status: providerResult.apiDeliveryStatus,
+        mode: 'real_gmail_smtp',
         email_masked: recipientMasked,
         max_attempts: config.maxAttempts,
+        status_message: `Permintaan pengiriman kode OTP telah diterima server email untuk ${recipientMasked}. Silakan periksa kotak masuk atau folder spam email Anda.`,
       });
     } catch (error) {
       console.error('Email OTP send failed:', error instanceof Error ? error.message : 'unknown error');
@@ -378,14 +381,12 @@ export function registerEmailOtpRoutes(
         return;
       }
 
-      clearEmailOtpDevSimulationPreview(challengeId);
       res.status(200).json({
         verified: true,
         verification_grant: grant.grantToken,
         verified_at: verifiedAt,
         grant_expires_at: new Date(grantExpiresAtMs).toISOString(),
         email_masked: maskEmailAddress(normalizedEmail),
-        is_simulation: challenge.provider === 'simulated_dev',
       });
     } catch (error) {
       console.error('Email OTP verification failed:', error instanceof Error ? error.message : 'unknown error');
@@ -394,21 +395,5 @@ export function registerEmailOtpRoutes(
         error: 'Layanan verifikasi Email belum siap. Silakan coba kembali nanti.',
       });
     }
-  });
-
-  app.get('/api/otp/email/dev-simulation/:challengeId', (req: Request, res: Response) => {
-    const preview = getEmailOtpDevSimulationPreview(req.params.challengeId);
-    if (!preview) {
-      res.status(404).json({ error: 'Pratinjau simulasi Email OTP tidak ditemukan atau sudah kedaluwarsa.' });
-      return;
-    }
-    res.json({
-      simulation: true,
-      challenge_id: preview.challengeId,
-      email_masked: preview.emailMasked,
-      otp_code: preview.otpCode,
-      notice:
-        'MODE SIMULASI EMAIL OTP (DEVELOPMENT) — Email sungguhan tidak dikirim. Fitur ini otomatis dinonaktifkan di Production.',
-    });
   });
 }
