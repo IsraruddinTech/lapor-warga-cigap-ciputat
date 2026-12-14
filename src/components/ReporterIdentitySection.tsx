@@ -5,6 +5,7 @@ import {
   Clock,
   EyeOff,
   Lock,
+  Mail,
   MessageSquare,
   RefreshCw,
   ShieldCheck,
@@ -12,18 +13,31 @@ import {
   UserCheck,
   UserX,
 } from 'lucide-react';
-import { IdentityMode, WhatsAppOtpClientStatus } from '../types';
+import { EmailOtpClientStatus, IdentityMode, WhatsAppOtpClientStatus } from '../types';
 import {
   DevOtpSimulationPreviewResponse,
+  EmailOtpDevSimulationPreviewResponse,
   fetchDevOtpSimulationPreview,
+  fetchEmailOtpDevSimulationPreview,
+  fetchEmailOtpStatus,
   fetchWhatsAppOtpStatus,
+  sendEmailOtpOnServer,
   sendWhatsAppOtpOnServer,
+  verifyEmailOtpOnServer,
   verifyWhatsAppOtpOnServer,
 } from '../utils/cigapApi';
 
 export interface VerifiedPhoneState {
   phoneInput: string;
   phoneMasked: string;
+  grant: string;
+  verifiedAt: string;
+  isSimulation: boolean;
+}
+
+export interface VerifiedEmailState {
+  emailInput: string;
+  emailMasked: string;
   grant: string;
   verifiedAt: string;
   isSimulation: boolean;
@@ -40,6 +54,10 @@ interface ReporterIdentitySectionProps {
   onVerifiedPhoneChange: (val: VerifiedPhoneState | null) => void;
   whatsappUpdatesConsent: boolean;
   onWhatsappUpdatesConsentChange: (val: boolean) => void;
+  reporterEmail?: string;
+  onReporterEmailChange?: (val: string) => void;
+  verifiedEmail?: VerifiedEmailState | null;
+  onVerifiedEmailChange?: (val: VerifiedEmailState | null) => void;
   elderlyMode?: boolean;
 }
 
@@ -61,10 +79,16 @@ export const ReporterIdentitySection: React.FC<ReporterIdentitySectionProps> = (
   onVerifiedPhoneChange,
   whatsappUpdatesConsent,
   onWhatsappUpdatesConsentChange,
+  reporterEmail = '',
+  onReporterEmailChange = () => undefined,
+  verifiedEmail = null,
+  onVerifiedEmailChange = () => undefined,
   elderlyMode,
 }) => {
   const [otpStatus, setOtpStatus] = useState<WhatsAppOtpClientStatus | null>(null);
+  const [emailOtpStatus, setEmailOtpStatus] = useState<EmailOtpClientStatus | null>(null);
   const [otpConsent, setOtpConsent] = useState(false);
+  const [emailOtpConsent, setEmailOtpConsent] = useState(false);
 
   // Active challenge state
   const [challengeId, setChallengeId] = useState<string | null>(null);
@@ -81,6 +105,19 @@ export const ReporterIdentitySection: React.FC<ReporterIdentitySectionProps> = (
   const [otpInfo, setOtpInfo] = useState<string | null>(null);
   const [devPreview, setDevPreview] = useState<DevOtpSimulationPreviewResponse | null>(null);
 
+  // Email OTP challenge state is kept separate from the WhatsApp OTP flow.
+  const [emailChallengeId, setEmailChallengeId] = useState<string | null>(null);
+  const [challengeEmailMasked, setChallengeEmailMasked] = useState('');
+  const [emailExpiresAtMs, setEmailExpiresAtMs] = useState(0);
+  const [emailResendAvailableAtMs, setEmailResendAvailableAtMs] = useState(0);
+  const [emailOtpInput, setEmailOtpInput] = useState('');
+  const [isSendingEmailOtp, setIsSendingEmailOtp] = useState(false);
+  const [isVerifyingEmailOtp, setIsVerifyingEmailOtp] = useState(false);
+  const [emailOtpError, setEmailOtpError] = useState<string | null>(null);
+  const [emailOtpInfo, setEmailOtpInfo] = useState<string | null>(null);
+  const [emailDevPreview, setEmailDevPreview] =
+    useState<EmailOtpDevSimulationPreviewResponse | null>(null);
+
   useEffect(() => {
     let active = true;
     fetchWhatsAppOtpStatus()
@@ -88,21 +125,31 @@ export const ReporterIdentitySection: React.FC<ReporterIdentitySectionProps> = (
         if (active) setOtpStatus(res);
       })
       .catch(() => {
-        // Non-blocking: citizen can still submit report without OTP
+        // Non-blocking: citizen can still submit report without WhatsApp OTP.
+      });
+    fetchEmailOtpStatus()
+      .then((res) => {
+        if (active) setEmailOtpStatus(res);
+      })
+      .catch(() => {
+        // Non-blocking: email is optional and the send endpoint remains authoritative.
       });
     return () => {
       active = false;
     };
   }, []);
 
-  // Countdown timer tick while an OTP challenge or cooldown is active
+  // Shared one-second tick for the independent WhatsApp and Email OTP countdowns.
   useEffect(() => {
-    if (!challengeId && resendAvailableAtMs <= Date.now()) return;
+    const hasActiveWhatsAppTimer = Boolean(challengeId) || resendAvailableAtMs > Date.now();
+    const hasActiveEmailTimer =
+      Boolean(emailChallengeId) || emailResendAvailableAtMs > Date.now();
+    if (!hasActiveWhatsAppTimer && !hasActiveEmailTimer) return;
     const timer = window.setInterval(() => {
       setNowTickMs(Date.now());
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [challengeId, resendAvailableAtMs]);
+  }, [challengeId, resendAvailableAtMs, emailChallengeId, emailResendAvailableAtMs]);
 
   const resetOtpFlow = () => {
     setChallengeId(null);
@@ -115,15 +162,30 @@ export const ReporterIdentitySection: React.FC<ReporterIdentitySectionProps> = (
     setDevPreview(null);
   };
 
+  const resetEmailOtpFlow = () => {
+    setEmailChallengeId(null);
+    setChallengeEmailMasked('');
+    setEmailExpiresAtMs(0);
+    setEmailResendAvailableAtMs(0);
+    setEmailOtpInput('');
+    setEmailOtpError(null);
+    setEmailOtpInfo(null);
+    setEmailDevPreview(null);
+  };
+
   const handleModeSelect = (nextMode: IdentityMode) => {
     onIdentityModeChange(nextMode);
     if (nextMode === 'fully_anonymous') {
       onReporterNameChange('');
       onReporterPhoneChange('');
       onVerifiedPhoneChange(null);
+      onReporterEmailChange('');
+      onVerifiedEmailChange(null);
       onWhatsappUpdatesConsentChange(false);
       setOtpConsent(false);
+      setEmailOtpConsent(false);
       resetOtpFlow();
+      resetEmailOtpFlow();
     }
   };
 
@@ -137,6 +199,109 @@ export const ReporterIdentitySection: React.FC<ReporterIdentitySectionProps> = (
     }
     if (!nextVal.trim()) {
       onWhatsappUpdatesConsentChange(false);
+    }
+  };
+
+  const handleEmailChange = (nextVal: string) => {
+    onReporterEmailChange(nextVal);
+    const normalizedNext = nextVal.trim().toLowerCase();
+    if (verifiedEmail && verifiedEmail.emailInput.toLowerCase() !== normalizedNext) {
+      onVerifiedEmailChange(null);
+    }
+    if (emailChallengeId) {
+      resetEmailOtpFlow();
+    }
+    if (!normalizedNext) {
+      setEmailOtpConsent(false);
+    }
+  };
+
+  const handleSendEmailOtp = async () => {
+    const cleanEmail = reporterEmail.trim().toLowerCase();
+    if (!cleanEmail) {
+      setEmailOtpError('Masukkan alamat Email terlebih dahulu.');
+      return;
+    }
+    if (!emailOtpConsent) {
+      setEmailOtpError('Centang persetujuan penerimaan kode verifikasi melalui Email terlebih dahulu.');
+      return;
+    }
+
+    setIsSendingEmailOtp(true);
+    setEmailOtpError(null);
+    setEmailOtpInfo(null);
+    setEmailDevPreview(null);
+
+    try {
+      const res = await sendEmailOtpOnServer({
+        email: cleanEmail,
+        purpose: 'report_submission',
+        consent: true,
+      });
+      setEmailChallengeId(res.challenge_id);
+      setChallengeEmailMasked(res.email_masked);
+      setEmailExpiresAtMs(new Date(res.expires_at).getTime());
+      setEmailResendAvailableAtMs(new Date(res.resend_available_at).getTime());
+      setNowTickMs(Date.now());
+      setEmailOtpInput('');
+      setEmailOtpInfo(
+        res.is_simulation
+          ? `Mode simulasi Email OTP aktif untuk ${res.email_masked}. Email sungguhan tidak dikirim.`
+          : `Kode verifikasi 6 digit telah dikirim melalui Email ke ${res.email_masked}.`
+      );
+
+      if (res.is_simulation) {
+        const preview = await fetchEmailOtpDevSimulationPreview(res.challenge_id);
+        if (preview) setEmailDevPreview(preview);
+      }
+    } catch (err) {
+      setEmailOtpError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Gagal mengirim kode verifikasi Email.'
+      );
+    } finally {
+      setIsSendingEmailOtp(false);
+    }
+  };
+
+  const handleVerifyEmailOtp = async () => {
+    if (!emailChallengeId) return;
+    const cleanOtp = emailOtpInput.replace(/\D/g, '').slice(0, 6);
+    if (cleanOtp.length !== 6) {
+      setEmailOtpError('Masukkan tepat 6 digit kode verifikasi Email.');
+      return;
+    }
+
+    setIsVerifyingEmailOtp(true);
+    setEmailOtpError(null);
+    try {
+      const cleanEmail = reporterEmail.trim().toLowerCase();
+      const res = await verifyEmailOtpOnServer({
+        challenge_id: emailChallengeId,
+        email: cleanEmail,
+        otp: cleanOtp,
+      });
+      if (res.verified && res.verification_grant) {
+        onVerifiedEmailChange({
+          emailInput: cleanEmail,
+          emailMasked: res.email_masked,
+          grant: res.verification_grant,
+          verifiedAt: res.verified_at,
+          isSimulation: res.is_simulation,
+        });
+        resetEmailOtpFlow();
+      } else {
+        setEmailOtpError('Kode verifikasi Email tidak sesuai atau sudah kedaluwarsa.');
+      }
+    } catch (err) {
+      setEmailOtpError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Kode verifikasi Email tidak sesuai atau sudah kedaluwarsa.'
+      );
+    } finally {
+      setIsVerifyingEmailOtp(false);
     }
   };
 
@@ -237,9 +402,23 @@ export const ReporterIdentitySection: React.FC<ReporterIdentitySectionProps> = (
   const isPhoneVerified = Boolean(
     verifiedPhone && verifiedPhone.phoneInput === reporterPhone.trim() && reporterPhone.trim()
   );
+  const isEmailVerified = Boolean(
+    verifiedEmail &&
+      verifiedEmail.emailInput.toLowerCase() === reporterEmail.trim().toLowerCase() &&
+      reporterEmail.trim()
+  );
   const remainingExpirySec = Math.max(0, Math.ceil((expiresAtMs - nowTickMs) / 1000));
   const remainingCooldownSec = Math.max(0, Math.ceil((resendAvailableAtMs - nowTickMs) / 1000));
+  const remainingEmailExpirySec = Math.max(
+    0,
+    Math.ceil((emailExpiresAtMs - nowTickMs) / 1000)
+  );
+  const remainingEmailCooldownSec = Math.max(
+    0,
+    Math.ceil((emailResendAvailableAtMs - nowTickMs) / 1000)
+  );
   const isOtpBlocked = otpStatus?.mode === 'unconfigured_blocked';
+  const isEmailOtpBlocked = emailOtpStatus?.mode === 'unconfigured_blocked';
 
   return (
     <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 space-y-3.5">
@@ -361,7 +540,7 @@ export const ReporterIdentitySection: React.FC<ReporterIdentitySectionProps> = (
                 {identityMode === 'anonymous_public' && (
                   <span className="font-normal text-amber-700 dark:text-amber-400">
                     {' '}
-                    — disembunyikan dari publik
+                    â€” disembunyikan dari publik
                   </span>
                 )}
               </label>
@@ -376,7 +555,54 @@ export const ReporterIdentitySection: React.FC<ReporterIdentitySectionProps> = (
 
             <div>
               <label className="text-[11px] font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                Nomor WhatsApp (Opsional, Privat — tidak pernah ditampilkan ke publik)
+                Alamat Email (Opsional, Privat â€” tidak ditampilkan ke publik)
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="email"
+                  autoComplete="email"
+                  value={reporterEmail}
+                  onChange={(e) => handleEmailChange(e.target.value)}
+                  placeholder="contoh@email.com"
+                  className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs focus:ring-2 focus:ring-sky-500 focus:outline-none"
+                />
+                {!isEmailVerified && (
+                  <button
+                    type="button"
+                    disabled={
+                      !reporterEmail.trim() ||
+                      !emailOtpConsent ||
+                      isSendingEmailOtp ||
+                      isEmailOtpBlocked ||
+                      remainingEmailCooldownSec > 0
+                    }
+                    onClick={() => void handleSendEmailOtp()}
+                    className="px-4 py-2.5 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:text-slate-500 text-white shadow-xs inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    {isSendingEmailOtp ? (
+                      <>
+                        <RefreshCw size={13} className="animate-spin" />
+                        <span>Mengirim Kode...</span>
+                      </>
+                    ) : remainingEmailCooldownSec > 0 ? (
+                      <>
+                        <Clock size={13} />
+                        <span>Kirim Ulang ({remainingEmailCooldownSec}d)</span>
+                      </>
+                    ) : (
+                      <>
+                        <Mail size={13} />
+                        <span>{emailChallengeId ? 'Kirim Ulang OTP' : 'Verifikasi Email'}</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div>
+              <label className="text-[11px] font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                Nomor WhatsApp (Opsional, Privat â€” tidak pernah ditampilkan ke publik)
               </label>
               <div className="flex flex-col sm:flex-row gap-2">
                 <input
@@ -421,6 +647,176 @@ export const ReporterIdentitySection: React.FC<ReporterIdentitySectionProps> = (
             </div>
           </div>
 
+          {/* Email OTP Status / Consent / Verification Area */}
+          {reporterEmail.trim().length > 0 && (
+            <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-3">
+              {emailOtpStatus && (
+                <div
+                  className={`p-2.5 rounded-lg text-[11px] leading-snug flex items-start gap-2 ${
+                    emailOtpStatus.mode === 'real_resend'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                      : emailOtpStatus.mode === 'dev_mock'
+                      ? 'bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+                      : 'bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  <ShieldCheck size={14} className="shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-extrabold block">
+                      {emailOtpStatus.mode === 'real_resend'
+                        ? 'Email OTP melalui Resend Aktif'
+                        : emailOtpStatus.mode === 'dev_mock'
+                        ? 'Mode Simulasi Email OTP (Development)'
+                        : 'Verifikasi Email OTP Belum Aktif di Server'}
+                    </span>
+                    <span>{emailOtpStatus.statusMessage}</span>
+                  </div>
+                </div>
+              )}
+
+              {isEmailVerified && verifiedEmail ? (
+                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-800 flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2 text-xs text-emerald-900 dark:text-emerald-200">
+                    <CheckCircle2 size={16} className="text-emerald-600 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="font-extrabold">Alamat Email berhasil diverifikasi.</div>
+                      <div className="text-[11px] text-emerald-700 dark:text-emerald-300 mt-0.5">
+                        Email terverifikasi ({verifiedEmail.emailMasked})
+                        {verifiedEmail.isSimulation
+                          ? ' — melalui Mode Simulasi OTP Development'
+                          : ''}. Verifikasi ini membuktikan akses ke alamat Email tersebut.
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onVerifiedEmailChange(null);
+                      resetEmailOtpFlow();
+                    }}
+                    className="text-[11px] font-bold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline shrink-0 cursor-pointer"
+                  >
+                    Ubah
+                  </button>
+                </div>
+              ) : (
+                <>
+                  {!isEmailOtpBlocked && (
+                    <label className="flex items-start gap-2 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={emailOtpConsent}
+                        onChange={(e) => {
+                          setEmailOtpConsent(e.target.checked);
+                          if (e.target.checked && emailOtpError?.includes('persetujuan')) {
+                            setEmailOtpError(null);
+                          }
+                        }}
+                        className="mt-0.5 rounded w-3.5 h-3.5 text-indigo-600 focus:ring-indigo-500 shrink-0"
+                      />
+                      <span className="leading-relaxed">
+                        Saya menyetujui pengiriman <strong>kode OTP 6 digit</strong> ke alamat Email di atas untuk memverifikasi akses ke Email tersebut.
+                      </span>
+                    </label>
+                  )}
+
+                  {emailChallengeId && (
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className="font-bold text-slate-800 dark:text-slate-200">
+                          Masukkan Kode OTP 6 Digit ({challengeEmailMasked})
+                        </span>
+                        <span
+                          className={`font-mono font-bold inline-flex items-center gap-1 ${
+                            remainingEmailExpirySec <= 30
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-sky-700 dark:text-sky-400'
+                          }`}
+                        >
+                          <Clock size={12} />
+                          {remainingEmailExpirySec > 0
+                            ? `Berlaku ${formatSecondsMmSs(remainingEmailExpirySec)}`
+                            : 'Kode kedaluwarsa'}
+                        </span>
+                      </div>
+
+                      {emailDevPreview?.simulation && (
+                        <div className="p-2.5 rounded-lg bg-amber-100/80 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-[11px] text-amber-950 dark:text-amber-100 space-y-1">
+                          <div className="font-extrabold uppercase tracking-wider text-[10px]">
+                            Simulasi Kotak Masuk Email (Development Only)
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span>{emailDevPreview.notice}</span>
+                            <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 font-mono font-black text-sm tracking-widest border border-amber-300 dark:border-amber-700">
+                              {emailDevPreview.otp_code}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          autoComplete="one-time-code"
+                          maxLength={6}
+                          value={emailOtpInput}
+                          onChange={(e) =>
+                            setEmailOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))
+                          }
+                          placeholder="Masukkan 6 digit kode"
+                          className="flex-1 px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-mono text-sm tracking-[0.25em] text-center focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={
+                            isVerifyingEmailOtp ||
+                            emailOtpInput.length !== 6 ||
+                            remainingEmailExpirySec <= 0
+                          }
+                          onClick={() => void handleVerifyEmailOtp()}
+                          className="px-4 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:text-slate-500 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          {isVerifyingEmailOtp ? (
+                            <>
+                              <RefreshCw size={13} className="animate-spin" />
+                              <span>Memeriksa...</span>
+                            </>
+                          ) : (
+                            <>
+                              <ShieldCheck size={13} />
+                              <span>Verifikasi Kode</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {emailOtpInfo && !emailOtpError && (
+                    <p className="text-[11px] text-sky-700 dark:text-sky-300 font-medium">
+                      {emailOtpInfo}
+                    </p>
+                  )}
+
+                  {emailOtpError && (
+                    <div
+                      role="alert"
+                      className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-[11px] font-semibold text-rose-700 dark:text-rose-300 flex items-start gap-1.5"
+                    >
+                      <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                      <span>{emailOtpError}</span>
+                    </div>
+                  )}
+
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    Email belum diverifikasi OTP. Anda tetap dapat mengirim laporan dengan Email opsional ini, tetapi alamatnya tidak ditandai terverifikasi.
+                  </p>
+                </>
+              )}
+            </div>
+          )}
+
           {/* OTP Status / Consent / Verification Area (shown when phone is typed) */}
           {reporterPhone.trim().length > 0 && (
             <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-3">
@@ -458,7 +854,7 @@ export const ReporterIdentitySection: React.FC<ReporterIdentitySectionProps> = (
                       <div className="font-extrabold">Nomor WhatsApp berhasil diverifikasi.</div>
                       <div className="text-[11px] text-emerald-700 dark:text-emerald-300 mt-0.5">
                         Nomor terverifikasi ({verifiedPhone.phoneMasked})
-                        {verifiedPhone.isSimulation ? ' — melalui Mode Simulasi OTP Development' : ''}.
+                        {verifiedPhone.isSimulation ? ' â€” melalui Mode Simulasi OTP Development' : ''}.
                         Verifikasi ini membuktikan kepemilikan nomor WhatsApp (bukan verifikasi KTP).
                       </div>
                     </div>
@@ -525,7 +921,7 @@ export const ReporterIdentitySection: React.FC<ReporterIdentitySectionProps> = (
                           </div>
                           <div className="flex items-center justify-between gap-2">
                             <span>
-                              Template <code className="font-mono">{devPreview.template_name}</code> — Kode OTP simulasi:
+                              Template <code className="font-mono">{devPreview.template_name}</code> â€” Kode OTP simulasi:
                             </span>
                             <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 font-mono font-black text-sm tracking-widest border border-amber-300 dark:border-amber-700">
                               {devPreview.otp_code}

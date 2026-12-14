@@ -310,6 +310,27 @@ export interface WhatsAppOtpClientStatus {
   statusMessage: string;
 }
 
+export type EmailOtpRuntimeMode =
+  | 'real_resend'
+  | 'dev_mock'
+  | 'unconfigured_blocked';
+
+export interface EmailOtpClientStatus {
+  mode: EmailOtpRuntimeMode;
+  provider: 'resend' | 'simulated_dev';
+  isProduction: boolean;
+  isSimulation: boolean;
+  realResendReady: boolean;
+  persistentDbReady: boolean;
+  fromAddressConfigured: boolean;
+  ttlSeconds: number;
+  resendCooldownSeconds: number;
+  maxAttempts: number;
+  maxSendsPerWindow: number;
+  missingRequirements: string[];
+  statusMessage: string;
+}
+
 export interface AuditLogEntry {
   id: string;
   timestamp: string;

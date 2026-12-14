@@ -2,6 +2,7 @@ import {
   AuditLogEntry,
   CitizenReporterDetail,
   CitizenReporterSummary,
+  EmailOtpClientStatus,
   IdentityMode,
   ProductionPreflightReport,
   ReportItem,
@@ -39,6 +40,8 @@ export type CreateReportPayload = Omit<
   identityMode?: IdentityMode;
   whatsappVerificationGrant?: string;
   whatsappUpdatesConsent?: boolean;
+  reporterEmail?: string;
+  emailVerificationGrant?: string;
 };
 
 export interface CreateReportResponse {
@@ -971,3 +974,126 @@ export async function fetchDevOtpSimulationPreview(
   }
 }
 
+// --- Email OTP Verification (Resend / Development Simulation) ---
+
+export interface SendEmailOtpResponse {
+  challenge_id: string;
+  expires_at: string;
+  resend_available_at: string;
+  delivery_status:
+    | 'sent'
+    | 'delivered'
+    | 'read'
+    | 'failed'
+    | 'simulated_dev'
+    | 'bounced'
+    | 'complained'
+    | 'suppressed';
+  mode: 'real_resend' | 'dev_mock';
+  is_simulation: boolean;
+  email_masked: string;
+  max_attempts: number;
+}
+
+export interface VerifyEmailOtpResponse {
+  verified: boolean;
+  verification_grant: string;
+  verified_at: string;
+  grant_expires_at: string;
+  email_masked: string;
+  is_simulation: boolean;
+}
+
+export interface EmailOtpDevSimulationPreviewResponse {
+  simulation: true;
+  challenge_id: string;
+  email_masked: string;
+  otp_code: string;
+  notice: string;
+}
+
+export async function fetchEmailOtpStatus(): Promise<EmailOtpClientStatus> {
+  const res = await fetch('/api/otp/email/status', {
+    method: 'GET',
+    credentials: 'same-origin',
+  });
+  if (!res.ok) {
+    throw await parseErrorResponse(res, 'Gagal memeriksa status layanan verifikasi Email.');
+  }
+  return parseJsonSuccess<EmailOtpClientStatus>(
+    res,
+    'Respons status layanan OTP Email tidak valid.'
+  );
+}
+
+export async function sendEmailOtpOnServer(payload: {
+  email: string;
+  purpose?: 'report_submission' | 'contact_verification';
+  consent: boolean;
+}): Promise<SendEmailOtpResponse> {
+  const res = await fetch('/api/otp/email/send', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'CiGap-Web',
+    },
+    body: JSON.stringify({
+      email: payload.email,
+      purpose: payload.purpose || 'report_submission',
+      consent: payload.consent,
+    }),
+  });
+  if (!res.ok) {
+    throw await parseErrorResponse(res, 'Gagal mengirim kode verifikasi Email.');
+  }
+  return parseJsonSuccess<SendEmailOtpResponse>(
+    res,
+    'Respons pengiriman OTP Email tidak valid.'
+  );
+}
+
+export async function verifyEmailOtpOnServer(payload: {
+  challenge_id: string;
+  email: string;
+  otp: string;
+}): Promise<VerifyEmailOtpResponse> {
+  const res = await fetch('/api/otp/email/verify', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'CiGap-Web',
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw await parseErrorResponse(res, 'Kode verifikasi Email tidak sesuai atau sudah kedaluwarsa.');
+  }
+  return parseJsonSuccess<VerifyEmailOtpResponse>(
+    res,
+    'Respons verifikasi OTP Email tidak valid.'
+  );
+}
+
+/**
+ * Development-only Email OTP preview. The backend returns 404 when the
+ * simulation preview is unavailable, including in Production.
+ */
+export async function fetchEmailOtpDevSimulationPreview(
+  challengeId: string
+): Promise<EmailOtpDevSimulationPreviewResponse | null> {
+  const res = await fetch(
+    `/api/otp/email/dev-simulation/${encodeURIComponent(challengeId)}`,
+    {
+      method: 'GET',
+      credentials: 'same-origin',
+    }
+  );
+  if (!res.ok) return null;
+  try {
+    return (await res.json()) as EmailOtpDevSimulationPreviewResponse;
+  } catch {
+    return null;
+  }
+}

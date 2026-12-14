@@ -35,7 +35,7 @@ import { uploadReportPhoto, CreateReportPayload, CreateReportResponse } from '..
 import { formatWibNow } from '../utils/reportHelpers';
 import { AntiFraudInfoModal } from './AntiFraudInfoModal';
 import { CiputatLiveLocationPicker } from './CiputatLiveLocationPicker';
-import { ReporterIdentitySection, VerifiedPhoneState } from './ReporterIdentitySection';
+import { ReporterIdentitySection, VerifiedEmailState, VerifiedPhoneState } from './ReporterIdentitySection';
 import { getThemeColors } from '../utils/themeColors';
 import {
   CIPUTAT_DISTRICT_CENTER,
@@ -78,8 +78,10 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
   const [locationName, setLocationName] = useState('');
   const [reporterName, setReporterName] = useState('');
   const [reporterPhone, setReporterPhone] = useState('');
+  const [reporterEmail, setReporterEmail] = useState('');
   const [identityMode, setIdentityMode] = useState<IdentityMode>('identified');
   const [verifiedPhone, setVerifiedPhone] = useState<VerifiedPhoneState | null>(null);
+  const [verifiedEmail, setVerifiedEmail] = useState<VerifiedEmailState | null>(null);
   const [whatsappUpdatesConsent, setWhatsappUpdatesConsent] = useState(false);
   
   // Multi-photo states (stored on backend /uploads/)
@@ -452,6 +454,13 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
       verifiedPhone && trimmedPhone && verifiedPhone.phoneInput === trimmedPhone
         ? verifiedPhone.grant
         : undefined;
+    const trimmedEmail = identityMode === 'fully_anonymous' ? '' : reporterEmail.trim().toLowerCase();
+    const activeEmailVerificationGrant =
+      verifiedEmail &&
+      trimmedEmail &&
+      verifiedEmail.emailInput.trim().toLowerCase() === trimmedEmail
+        ? verifiedEmail.grant
+        : undefined;
 
     const reportPayload: CreateReportPayload = {
       title: title.trim(),
@@ -472,6 +481,8 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
       identityMode,
       whatsappVerificationGrant: activeVerificationGrant,
       whatsappUpdatesConsent: Boolean(trimmedPhone) && whatsappUpdatesConsent,
+      reporterEmail: trimmedEmail || undefined,
+      emailVerificationGrant: activeEmailVerificationGrant,
       photoUrl: finalPrimaryPhoto,
       photos: finalPhotos,
       honestyDeclared: isHonestyChecked,
@@ -508,8 +519,10 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
       setLocationName('');
       setReporterName('');
       setReporterPhone('');
+      setReporterEmail('');
       setIdentityMode('identified');
       setVerifiedPhone(null);
+      setVerifiedEmail(null);
       setWhatsappUpdatesConsent(false);
     } catch (err) {
       const msg =
@@ -1155,7 +1168,7 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
             />
           </div>
 
-          {/* 5. Identitas Pelapor (3 Mode Transparan + Verifikasi WhatsApp OTP Opsional) */}
+          {/* 5. Identitas Pelapor (3 Mode Transparan + Verifikasi Email dan WhatsApp OTP) */}
           <ReporterIdentitySection
             identityMode={identityMode}
             onIdentityModeChange={setIdentityMode}
@@ -1165,6 +1178,10 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
             onReporterPhoneChange={setReporterPhone}
             verifiedPhone={verifiedPhone}
             onVerifiedPhoneChange={setVerifiedPhone}
+            reporterEmail={reporterEmail}
+            onReporterEmailChange={setReporterEmail}
+            verifiedEmail={verifiedEmail}
+            onVerifiedEmailChange={setVerifiedEmail}
             whatsappUpdatesConsent={whatsappUpdatesConsent}
             onWhatsappUpdatesConsentChange={setWhatsappUpdatesConsent}
             elderlyMode={elderlyMode}

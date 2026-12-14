@@ -41,6 +41,15 @@ import {
   type StoredOtpChallenge,
 } from './server/whatsappOtp.ts';
 import {
+  encryptContactEmail,
+  hashNormalizedEmail,
+  normalizeEmailAddress,
+  timingSafeEmailOtpHashEquals,
+  verifySignedEmailVerificationGrant,
+} from './server/emailOtp.ts';
+import { getEmailOtpChallenge, updateEmailOtpChallenge } from './server/emailOtpRepo.ts';
+import { registerEmailOtpRoutes } from './server/emailOtpRoutes.ts';
+import {
   allocateUniqueReporterIdTx,
   allocateUniqueTicketIdTx,
   checkAndConsumePgRateLimit,
@@ -119,6 +128,9 @@ interface ReportSupportRecord {
 
 interface StoredReportItem extends ReportItem {
   trackingTokenHash?: string;
+  /** AES-256-GCM encrypted at rest; never exposed by public/staff report serializers. */
+  reporterEmail?: string;
+  reporterEmailVerifiedAt?: string;
 }
 
 interface StoredCitizenReporter {
@@ -1767,6 +1779,14 @@ export function createCigapServerApp(): express.Express {
       },
     })
   );
+
+  // Register Email OTP routes after JSON parsing middleware and reuse the server's
+  // existing same-origin and client-IP policies. WhatsApp OTP routes remain separate.
+  registerEmailOtpRoutes(app, {
+    isAllowedOrigin,
+    getClientIp,
+  });
+
   const otpIpSendHistory = new Map<string, number[]>();
 
   const getValidAdminSession = async (req: Request): Promise<StoredAdminSession | null> => {
@@ -4571,6 +4591,8 @@ export function createCigapServerApp(): express.Express {
         honestyDeclared?: unknown;
         clientSubmissionKey?: unknown;
         identityMode?: unknown;
+        reporterEmail?: unknown;
+        emailVerificationGrant?: unknown;
         whatsappVerificationGrant?: unknown;
         whatsappUpdatesConsent?: unknown;
       };
@@ -4643,10 +4665,25 @@ export function createCigapServerApp(): express.Express {
         typeof incoming.reporterName === 'string' ? incoming.reporterName.trim() : '';
       const rawPhoneInput =
         typeof incoming.reporterPhone === 'string' ? incoming.reporterPhone.trim() : '';
+      const rawEmailInput =
+        typeof incoming.reporterEmail === 'string' ? incoming.reporterEmail.trim() : '';
       const rawGrantInput =
         typeof incoming.whatsappVerificationGrant === 'string'
           ? incoming.whatsappVerificationGrant.trim()
           : '';
+      const rawEmailGrantInput =
+        typeof incoming.emailVerificationGrant === 'string'
+          ? incoming.emailVerificationGrant.trim()
+          : '';
+
+      if (
+        (incoming.reporterEmail !== undefined && typeof incoming.reporterEmail !== 'string') ||
+        (incoming.emailVerificationGrant !== undefined &&
+          typeof incoming.emailVerificationGrant !== 'string')
+      ) {
+        res.status(400).json({ error: 'Data Email atau bukti verifikasi Email tidak valid.' });
+        return;
+      }
 
       // Determine explicit 3-mode identity policy (backwards compatible with legacy isAnonymous boolean)
       const explicitMode = incoming.identityMode;
@@ -4665,13 +4702,53 @@ export function createCigapServerApp(): express.Express {
         normalizedIdentityMode === 'anonymous_public' ||
         normalizedIdentityMode === 'fully_anonymous';
 
-      // Fully anonymous mode collects NO personal name, NO phone, NO OTP, and NO WhatsApp updates consent
+      // Fully anonymous mode collects NO personal name, NO phone, NO Email, NO OTP, and NO WhatsApp updates consent
       const effectiveRawName =
         normalizedIdentityMode === 'fully_anonymous' ? '' : rawNameInput;
       const normalizedE164Phone =
         normalizedIdentityMode === 'fully_anonymous'
           ? null
           : normalizePhoneToE164(rawPhoneInput);
+      const normalizedReporterEmail =
+        normalizedIdentityMode === 'fully_anonymous' ? null : normalizeEmailAddress(rawEmailInput);
+
+      if (
+        normalizedIdentityMode !== 'fully_anonymous' &&
+        rawEmailInput &&
+        !normalizedReporterEmail
+      ) {
+        res.status(400).json({ error: 'Format alamat Email pelapor tidak valid.' });
+        return;
+      }
+
+      // Validate the signed grant and bind it to the submitted normalized email
+      // before any media is persisted. The challenge is reloaded and consumed
+      // atomically inside the report write transaction below.
+      const emailGrantCheck = rawEmailGrantInput
+        ? verifySignedEmailVerificationGrant(rawEmailGrantInput)
+        : null;
+      if (rawEmailGrantInput) {
+        const expectedEmailHash = normalizedReporterEmail
+          ? hashNormalizedEmail(normalizedReporterEmail)
+          : null;
+        if (
+          !normalizedReporterEmail ||
+          !emailGrantCheck?.valid ||
+          !emailGrantCheck.challengeId ||
+          !emailGrantCheck.recipientHash ||
+          !emailGrantCheck.grantTokenHash ||
+          typeof emailGrantCheck.expiresAtMs !== 'number' ||
+          emailGrantCheck.purpose !== 'report_submission' ||
+          !expectedEmailHash ||
+          !timingSafeEmailOtpHashEquals(emailGrantCheck.recipientHash, expectedEmailHash)
+        ) {
+          res.status(400).json({
+            error:
+              'Bukti verifikasi Email tidak valid, tidak sesuai dengan alamat Email, atau sudah kedaluwarsa. Silakan verifikasi ulang.',
+          });
+          return;
+        }
+      }
 
       if (normalizedIdentityMode !== 'fully_anonymous' && rawPhoneInput && !normalizedE164Phone) {
         res.status(400).json({
@@ -4872,6 +4949,60 @@ export function createCigapServerApp(): express.Express {
           contactVerifiedAt = matchedChallenge.verifiedAt;
         }
 
+        let reporterEmailVerifiedAt: string | undefined;
+        if (emailGrantCheck) {
+          // The signature was checked before media persistence. Bind it again to
+          // the challenge row and use compare-and-set consumption to prevent replay.
+          const emailChallenge = await getEmailOtpChallenge(
+            emailGrantCheck.challengeId!,
+            emailGrantCheck.recipientHash!
+          );
+          if (
+            !emailChallenge ||
+            emailChallenge.purpose !== 'report_submission' ||
+            !emailChallenge.verifiedAt ||
+            emailChallenge.consumedAt ||
+            !emailChallenge.grantTokenHash ||
+            typeof emailChallenge.grantExpiresAtMs !== 'number' ||
+            emailChallenge.grantExpiresAtMs <= nowMs ||
+            emailChallenge.grantExpiresAtMs !== emailGrantCheck.expiresAtMs ||
+            emailChallenge.verifiedAt !== emailGrantCheck.verifiedAt ||
+            !timingSafeEmailOtpHashEquals(
+              emailChallenge.grantTokenHash,
+              emailGrantCheck.grantTokenHash!
+            )
+          ) {
+            return {
+              mode: 'invalid_grant' as const,
+              error:
+                'Bukti verifikasi Email sudah digunakan, tidak ditemukan, atau kedaluwarsa. Silakan minta kode verifikasi baru.',
+            };
+          }
+
+          const expectedEmailState = {
+            attempts: emailChallenge.attempts,
+            verifiedAt: emailChallenge.verifiedAt,
+            consumedAt: emailChallenge.consumedAt,
+            grantTokenHash: emailChallenge.grantTokenHash,
+          };
+          const consumedEmailChallenge = {
+            ...emailChallenge,
+            consumedAt: nowIso,
+          };
+          const emailGrantConsumed = await updateEmailOtpChallenge(
+            consumedEmailChallenge,
+            expectedEmailState
+          );
+          if (!emailGrantConsumed) {
+            return {
+              mode: 'invalid_grant' as const,
+              error:
+                'Bukti verifikasi Email sedang digunakan atau sudah tidak berlaku. Silakan verifikasi ulang.',
+            };
+          }
+          reporterEmailVerifiedAt = emailChallenge.verifiedAt;
+        }
+
         // Link to warga_pelapor strictly per anonymity & OTP-verified deduplication policy
         const linkedReporterId = await resolveOrCreateCitizenReporterUnified(currentDb, {
           rawName: effectiveRawName,
@@ -4890,6 +5021,9 @@ export function createCigapServerApp(): express.Express {
         const createdAtValue = nowWib;
         const encryptedReportPhone = normalizedReporterPhone
           ? encryptContactPhone(normalizedReporterPhone)
+          : undefined;
+        const encryptedReporterEmail = normalizedReporterEmail
+          ? encryptContactEmail(normalizedReporterEmail)
           : undefined;
 
         const finalPhotos: ReportPhoto[] =
@@ -4948,6 +5082,7 @@ export function createCigapServerApp(): express.Express {
           coordinates: normalizedCoords,
           photoUrl: withPersistedPhotos.photoUrl,
           reporterPhone: normalizedReporterPhone,
+          reporterEmailVerified: Boolean(reporterEmailVerifiedAt),
           isAnonymous: normalizedIsAnonymous,
           existingReports: currentDb.reports,
         });
@@ -4980,6 +5115,8 @@ export function createCigapServerApp(): express.Express {
         const prepared: StoredReportItem = {
           ...withPersistedPhotos,
           trackingTokenHash,
+          reporterEmail: encryptedReporterEmail,
+          reporterEmailVerifiedAt,
           status: initialStatus,
           urgency: undefined,
           priorityUpdatedAt: undefined,
