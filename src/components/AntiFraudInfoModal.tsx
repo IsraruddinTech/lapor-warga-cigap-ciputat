@@ -70,10 +70,10 @@ export const AntiFraudInfoModal: React.FC<AntiFraudInfoModalProps> = ({
             </div>
             <div className="text-xs text-sky-900 dark:text-sky-200 space-y-1">
               <strong className="block text-sm font-bold text-slate-900 dark:text-white">
-                Komitmen Pengaduan Bersih & Bertanggung Jawab
+                Komitmen Pengaduan Bersih, Teknis Terukur, &amp; Bertanggung Jawab
               </strong>
               <p className="leading-relaxed">
-                Untuk mencegah penyalahgunaan sistem pengaduan publik tanpa login, Posko CIGAP menerapkan <strong>sistem verifikasi berlapis otomatis</strong> dan <strong>audit kurasi petugas lapangan</strong>. Warga tetap dapat melapor dengan cepat dan aman, sementara bot, spam, dan laporan hoaks otomatis tersaring.
+                Untuk mencegah penyalahgunaan sistem pengaduan publik tanpa login, Posko CIGAP menerapkan <strong>validasi teknis file foto di server, geofencing batas Kecamatan Ciputat, deteksi kandidat laporan serupa, dan peninjauan manual petugas posko</strong>. Foto tanpa metadata EXIF tetap diterima bila valid secara teknis, setiap tiket warga tetap dipertahankan secara terpisah, dan seluruh keputusan petugas tercatat di log audit.
               </p>
             </div>
           </div>

@@ -73,14 +73,25 @@ const PERMISSION_LABELS: { key: StaffPermission; label: string }[] = [
 
 const AUDIT_ACTION_OPTIONS = [
   { value: 'ALL', label: 'Semua Aktivitas' },
-  { value: 'STAFF_LOGIN', label: 'Login Petugas' },
-  { value: 'STAFF_LOGOUT', label: 'Logout Petugas' },
+  { value: 'REPORT_CREATED', label: 'Laporan Dibuat (REPORT_CREATED)' },
+  { value: 'TICKET_ISSUED', label: 'Nomor Tiket Terbit (TICKET_ISSUED)' },
+  { value: 'PHOTO_VALIDATION_PASSED', label: 'Foto Lolos Validasi Teknis' },
+  { value: 'PHOTO_VALIDATION_NEEDS_REVIEW', label: 'Foto Perlu Pemeriksaan Petugas' },
+  { value: 'PHOTO_VALIDATION_REJECTED', label: 'Foto Ditolak Validasi' },
+  { value: 'DUPLICATE_CANDIDATES_DETECTED', label: 'Kandidat Laporan Serupa Terdeteksi' },
+  { value: 'REPORT_RELATION_CREATED', label: 'Relasi Laporan Ditandai Terkait' },
+  { value: 'REPORT_RELATION_CONFIRMED', label: 'Relasi Utama/Pendukung Dikonfirmasi' },
+  { value: 'REPORT_RELATION_NOT_DUPLICATE', label: 'Ditandai Bukan Duplikat' },
+  { value: 'REPORT_RELATION_CANCELLED', label: 'Relasi Laporan Dibatalkan' },
+  { value: 'OFFICER_VERIFICATION_DECISION', label: 'Keputusan Verifikasi Petugas' },
   { value: 'REPORT_STATUS_UPDATED', label: 'Pembaruan Status Laporan' },
   { value: 'REVEAL_CITIZEN_CONTACT', label: 'Buka Kontak Pelapor' },
-  { value: 'STAFF_CREATED', label: 'Pembuatan Akun Petugas' },
-  { value: 'STAFF_UPDATED', label: 'Perubahan Akun Petugas' },
   { value: 'REPORT_EDITED', label: 'Edit Laporan' },
   { value: 'REPORT_DELETED', label: 'Hapus Laporan' },
+  { value: 'STAFF_LOGIN', label: 'Login Petugas' },
+  { value: 'STAFF_LOGOUT', label: 'Logout Petugas' },
+  { value: 'STAFF_CREATED', label: 'Pembuatan Akun Petugas' },
+  { value: 'STAFF_UPDATED', label: 'Perubahan Akun Petugas' },
   { value: 'SETTINGS_UPDATED', label: 'Ubah Pengaturan Sistem' },
 ];
 
@@ -112,6 +123,11 @@ export const StaffAdminManagementView: React.FC<StaffAdminManagementViewProps> =
   const [auditTotal, setAuditTotal] = useState(0);
   const [auditActionFilter, setAuditActionFilter] = useState('ALL');
   const [auditSearch, setAuditSearch] = useState('');
+  const [auditTicketId, setAuditTicketId] = useState('');
+  const [auditActor, setAuditActor] = useState('');
+  const [auditTargetStatus, setAuditTargetStatus] = useState('all');
+  const [auditDateFrom, setAuditDateFrom] = useState('');
+  const [auditDateTo, setAuditDateTo] = useState('');
   const [auditLoading, setAuditLoading] = useState(false);
   const [auditError, setAuditError] = useState('');
 
@@ -147,6 +163,11 @@ export const StaffAdminManagementView: React.FC<StaffAdminManagementViewProps> =
       const res = await fetchAuditLogs({
         action: auditActionFilter,
         search: auditSearch.trim() || undefined,
+        ticketId: auditTicketId.trim() || undefined,
+        actor: auditActor.trim() || undefined,
+        targetStatus: auditTargetStatus !== 'all' ? auditTargetStatus : undefined,
+        dateFrom: auditDateFrom || undefined,
+        dateTo: auditDateTo || undefined,
         limit: 150,
       });
       setAuditLogs(res.logs || []);
@@ -156,7 +177,15 @@ export const StaffAdminManagementView: React.FC<StaffAdminManagementViewProps> =
     } finally {
       setAuditLoading(false);
     }
-  }, [auditActionFilter, auditSearch]);
+  }, [
+    auditActionFilter,
+    auditSearch,
+    auditTicketId,
+    auditActor,
+    auditTargetStatus,
+    auditDateFrom,
+    auditDateTo,
+  ]);
 
   const loadSettings = useCallback(async () => {
     setSettingsLoading(true);
@@ -730,28 +759,82 @@ export const StaffAdminManagementView: React.FC<StaffAdminManagementViewProps> =
         </div>
 
         {/* Filters */}
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex flex-col sm:flex-row gap-3">
-          <div className="relative flex-1">
-            <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="relative sm:col-span-2">
+              <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={auditSearch}
+                onChange={(e) => setAuditSearch(e.target.value)}
+                placeholder="Cari rincian, alasan, atau kata kunci..."
+                className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+              />
+            </div>
+
+            <select
+              value={auditActionFilter}
+              onChange={(e) => setAuditActionFilter(e.target.value)}
+              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-medium"
+            >
+              {AUDIT_ACTION_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={auditTargetStatus}
+              onChange={(e) => setAuditTargetStatus(e.target.value)}
+              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-medium"
+            >
+              <option value="all">Semua Status Target</option>
+              <option value="diterima">Diterima</option>
+              <option value="diverifikasi">Diverifikasi</option>
+              <option value="dalam_peninjauan">Dalam Peninjauan</option>
+              <option value="diteruskan_ke_dinas">Diteruskan ke Dinas</option>
+              <option value="tindak_lanjut">Dalam Penanganan</option>
+              <option value="menunggu_tindak_lanjut">Menunggu Tindak Lanjut</option>
+              <option value="selesai">Selesai</option>
+              <option value="ditolak">Ditolak</option>
+            </select>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <input
               type="text"
-              value={auditSearch}
-              onChange={(e) => setAuditSearch(e.target.value)}
-              placeholder="Cari aktor, ID tiket, atau rincian aktivitas..."
-              className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+              value={auditTicketId}
+              onChange={(e) => setAuditTicketId(e.target.value)}
+              placeholder="Filter ID Tiket (cth: CPT-2026-001)"
+              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono"
             />
+            <input
+              type="text"
+              value={auditActor}
+              onChange={(e) => setAuditActor(e.target.value)}
+              placeholder="Filter aktor (nama / ID petugas / SYSTEM)"
+              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+            />
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] text-slate-400 shrink-0">Dari:</span>
+              <input
+                type="date"
+                value={auditDateFrom}
+                onChange={(e) => setAuditDateFrom(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] text-slate-400 shrink-0">Sampai:</span>
+              <input
+                type="date"
+                value={auditDateTo}
+                onChange={(e) => setAuditDateTo(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+              />
+            </div>
           </div>
-          <select
-            value={auditActionFilter}
-            onChange={(e) => setAuditActionFilter(e.target.value)}
-            className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-medium"
-          >
-            {AUDIT_ACTION_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
         </div>
 
         {auditError && (
@@ -781,47 +864,78 @@ export const StaffAdminManagementView: React.FC<StaffAdminManagementViewProps> =
                 <thead>
                   <tr className="border-b border-slate-100 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500 bg-slate-50/70 dark:bg-slate-950/40">
                     <th className="py-3 px-4 font-semibold">Waktu</th>
-                    <th className="py-3 px-4 font-semibold">Petugas</th>
+                    <th className="py-3 px-4 font-semibold">Petugas / Aktor</th>
                     <th className="py-3 px-4 font-semibold">Aksi</th>
                     <th className="py-3 px-4 font-semibold">Target</th>
-                    <th className="py-3 px-4 font-semibold">Rincian</th>
+                    <th className="py-3 px-4 font-semibold">Rincian, Alasan &amp; Metadata</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-                  {auditLogs.map((log) => (
-                    <tr key={log.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
-                      <td className="py-2.5 px-4 font-mono text-[11px] text-slate-500 whitespace-nowrap">
-                        {log.timestamp}
-                      </td>
-                      <td className="py-2.5 px-4 whitespace-nowrap">
-                        <div className="font-semibold text-slate-800 dark:text-slate-100">
-                          {log.actorName}
-                        </div>
-                        <div className="text-[10px] text-slate-400">
-                          {STAFF_ROLE_DEFINITIONS[log.actorRole]?.shortLabel || log.actorRole}
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-4 whitespace-nowrap">
-                        <span
-                          className={`inline-block px-2 py-0.5 rounded-md font-mono text-[10px] font-bold border ${
-                            log.action === 'REVEAL_CITIZEN_CONTACT'
-                              ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
-                              : log.action === 'REPORT_DELETED'
-                              ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
-                              : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                          }`}
-                        >
-                          {log.action}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-4 font-mono text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                        {log.targetId || log.targetType}
-                      </td>
-                      <td className="py-2.5 px-4 text-slate-600 dark:text-slate-300 max-w-md">
-                        {log.details}
-                      </td>
-                    </tr>
-                  ))}
+                  {auditLogs.map((log) => {
+                    const metaEntries = log.metadata
+                      ? Object.entries(log.metadata).slice(0, 6)
+                      : [];
+                    return (
+                      <tr key={log.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
+                        <td className="py-2.5 px-4 font-mono text-[11px] text-slate-500 whitespace-nowrap align-top">
+                          {log.timestamp}
+                        </td>
+                        <td className="py-2.5 px-4 whitespace-nowrap align-top">
+                          <div className="font-semibold text-slate-800 dark:text-slate-100">
+                            {log.actorName}
+                          </div>
+                          <div className="text-[10px] text-slate-400">
+                            {log.actorRole === 'SYSTEM'
+                              ? 'SISTEM'
+                              : STAFF_ROLE_DEFINITIONS[log.actorRole]?.shortLabel || log.actorRole}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4 whitespace-nowrap align-top">
+                          <span
+                            className={`inline-block px-2 py-0.5 rounded-md font-mono text-[10px] font-bold border ${
+                              log.action === 'REVEAL_CITIZEN_CONTACT' ||
+                              log.action === 'PHOTO_VALIDATION_NEEDS_REVIEW' ||
+                              log.action === 'DUPLICATE_CANDIDATES_DETECTED'
+                                ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                                : log.action === 'REPORT_DELETED' ||
+                                  log.action === 'PHOTO_VALIDATION_REJECTED'
+                                ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                                : log.action === 'PHOTO_VALIDATION_PASSED' ||
+                                  log.action === 'REPORT_RELATION_CONFIRMED' ||
+                                  log.action === 'OFFICER_VERIFICATION_DECISION'
+                                ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            {log.action}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-4 font-mono text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap align-top">
+                          {log.targetId || log.targetType}
+                        </td>
+                        <td className="py-2.5 px-4 text-slate-600 dark:text-slate-300 max-w-md space-y-1 align-top">
+                          <div>{log.details}</div>
+                          {log.reason && (
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                              <span className="font-semibold">Alasan:</span> {log.reason}
+                            </div>
+                          )}
+                          {metaEntries.length > 0 && (
+                            <div className="flex flex-wrap gap-1 pt-0.5">
+                              {metaEntries.map(([k, v]) => (
+                                <span
+                                  key={k}
+                                  className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-mono text-slate-600 dark:text-slate-300"
+                                >
+                                  {k}:{Array.isArray(v) ? v.join(',') : String(v)}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

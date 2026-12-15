@@ -1180,16 +1180,39 @@ async function main(): Promise<void> {
     // TEST 24: Media yang dirujuk dua laporan di mana salah satunya ditolak -> 403 (fail-closed)
     await runTest('24. Media referenced by two reports where one is ditolak returns 403 (fail-closed)', async () => {
       const sharedDual = await uploadDummyPhoto('24');
+      const ownPhoto24 = await uploadDummyPhoto('24b');
       const repActiveId = await createDummyReport({
         title: 'Laporan aktif pertama yang merujuk foto bersama Ciputat',
         photoUrl: sharedDual.url,
         ipSuffix: '24a',
       });
+      await assert.rejects(
+        () =>
+          createDummyReport({
+            title: 'Percobaan reuse foto laporan lain yang harus ditolak',
+            photoUrl: sharedDual.url,
+            ipSuffix: '24r',
+          }),
+        /400/
+      );
       const repRejectedId = await createDummyReport({
         title: 'Laporan kedua yang akan ditolak merujuk foto bersama Ciputat',
-        photoUrl: sharedDual.url,
+        photoUrl: ownPhoto24.url,
         ipSuffix: '24b',
       });
+
+      // Attach sharedDual reference to repRejectedId in isolated temp JSON DB to simulate legacy co-reference
+      const tmpDbPath = path.join(tmpDataDir, 'cigap-db.json');
+      const tmpDb = JSON.parse(fs.readFileSync(tmpDbPath, 'utf-8')) as {
+        reports: Array<{ id: string; photoUrl?: string; photos?: Array<{ id: string; url: string; uploadedAt?: string }> }>;
+      };
+      const rejEntry = tmpDb.reports.find((r) => r.id === repRejectedId);
+      assert.ok(rejEntry);
+      rejEntry.photos = [
+        ...(rejEntry.photos || []),
+        { id: 'ph-shared-24', url: `/api/media/${sharedDual.id}`, uploadedAt: 'now' },
+      ];
+      fs.writeFileSync(tmpDbPath, JSON.stringify(tmpDb, null, 2), 'utf-8');
 
       // Both active -> 200
       const beforeReject = await fetch(`${baseUrl}/api/media/${sharedDual.id}`);
@@ -1262,6 +1285,7 @@ async function main(): Promise<void> {
     // TEST 25: Media yang masih digunakan laporan lain tidak dihapus saat satu laporan dihapus
     await runTest('25. Shared media still used by another report is NOT deleted when one report is removed', async () => {
       const sharedKeep = await uploadDummyPhoto('25');
+      const ownPhoto25b = await uploadDummyPhoto('25b');
       const repKeepA = await createDummyReport({
         title: 'Laporan A yang akan dihapus namun berbagi foto Ciputat',
         photoUrl: sharedKeep.url,
@@ -1269,9 +1293,25 @@ async function main(): Promise<void> {
       });
       const repKeepB = await createDummyReport({
         title: 'Laporan B yang tetap aktif berbagi foto Ciputat',
-        photoUrl: sharedKeep.url,
+        photoUrl: ownPhoto25b.url,
         ipSuffix: '25b',
       });
+
+      const tmpDbPath = path.join(tmpDataDir, 'cigap-db.json');
+      const tmpDb = JSON.parse(fs.readFileSync(tmpDbPath, 'utf-8')) as {
+        reports: Array<{ id: string; photoUrl?: string; photos?: Array<{ id: string; url: string; uploadedAt?: string }> }>;
+        mediaObjects?: Array<{ id: string; reportId?: string | null }>;
+      };
+      const keepBEntry = tmpDb.reports.find((r) => r.id === repKeepB);
+      assert.ok(keepBEntry);
+      keepBEntry.photos = [
+        ...(keepBEntry.photos || []),
+        { id: 'ph-shared-25', url: `/api/media/${sharedKeep.id}`, uploadedAt: 'now' },
+      ];
+      const sharedMediaObj = (tmpDb.mediaObjects || []).find((m) => m.id === sharedKeep.id);
+      assert.ok(sharedMediaObj);
+      sharedMediaObj.reportId = repKeepB;
+      fs.writeFileSync(tmpDbPath, JSON.stringify(tmpDb, null, 2), 'utf-8');
 
       // Delete repKeepB (the latest owner whose ID was stored in media_objects.reportId!)
       const delB = await fetch(`${baseUrl}/api/reports/${repKeepB}`, {
@@ -1284,8 +1324,11 @@ async function main(): Promise<void> {
       });
       assert.equal(delB.status, 200);
       const delBJson = (await delB.json()) as { mediaCleanup: { attempted: number; deleted: number } };
-      assert.equal(delBJson.mediaCleanup.attempted, 0, 'Shared media must not be attempted for deletion');
-      assert.equal(delBJson.mediaCleanup.deleted, 0);
+      assert.equal(delBJson.mediaCleanup.attempted, 1, 'Only exclusive ownPhoto25b should be attempted for deletion');
+      assert.equal(delBJson.mediaCleanup.deleted, 1);
+
+      const ownDeleted = await fetch(`${baseUrl}/api/media/${ownPhoto25b.id}`);
+      assert.equal(ownDeleted.status, 404, 'Exclusive photo of deleted report must be removed');
 
       // Media must remain intact and accessible for surviving active report repKeepA
       const stillAccessible = await fetch(`${baseUrl}/api/media/${sharedKeep.id}`);

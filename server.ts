@@ -6,7 +6,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { INITIAL_NOTIFICATIONS, INITIAL_REPORTS, STATUS_LABELS, CATEGORY_LABELS } from './src/data/mockReports.ts';
-import { verifyReportAuthenticity } from './src/utils/fakeReportVerifier.ts';
+import { calculateDistanceMeters, verifyReportAuthenticity } from './src/utils/fakeReportVerifier.ts';
 import {
   isWithinBufferedMapBounds,
   SERVICE_AREA_OUTSIDE_MESSAGE,
@@ -66,8 +66,11 @@ import {
   processPendingMediaCleanups,
   readPrivateMediaObject,
   storePrivateMediaBuffer,
+  toReportPhotoValidationSummary,
   type PendingMediaCleanupRecord,
+  type SafePhotoValidationMeta,
 } from './server/mediaStorage.ts';
+import { analyzeReportDuplicates } from './server/duplicateDetector.ts';
 import { runProductionPreflightCheck } from './server/preflightChecker.ts';
 import { isHardenedCloudRuntime } from './server/runtimeEnv.ts';
 import {
@@ -85,14 +88,19 @@ import type {
   CitizenReporterDetail,
   CitizenReporterSummary,
   ContactVerificationStatus,
+  DuplicateAnalysisResult,
+  DuplicateRiskLevel,
   IdentityMode,
   KelurahanCiputat,
+  PhotoValidationStatus,
   PriorityHistoryEntry,
   PublicReportItem,
   ReportCategory,
   ReportItem,
   ReportNotification,
   ReportPhoto,
+  ReportPhotoValidationSummary,
+  ReportRelationInfo,
   ReportStatus,
   ReportTimelineStep,
   StaffDashboardSummary,
@@ -816,16 +824,88 @@ function sessionToStaffUser(s: StoredAdminSession): StaffUser {
   };
 }
 
-function appendAuditLog(
+const AUDIT_SENSITIVE_KEY_RE =
+  /(otp|code|token|grant|secret|password|hash|base64|dataurl|phone|telepon|email|exif|gps|lat|lng|device|model|imei)/i;
+
+export function redactAuditText(raw: string): string {
+  return raw
+    .replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, '[data-image-redacted]')
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[email-redacted]')
+    .replace(/(?:\+62|62|0)8[\d\s-]{7,14}/g, '[phone-redacted]')
+    .replace(/\b(?:tok|CIGAP)-[A-Za-z0-9-]{4,}\b/g, '[token-redacted]');
+}
+
+export function sanitizeAuditMetadataValue(value: unknown, depth: number = 0): unknown {
+  if (depth > 4 || value === undefined) return undefined;
+  if (value === null || typeof value === 'boolean' || typeof value === 'number') {
+    return typeof value === 'number' && !Number.isFinite(value) ? null : value;
+  }
+  if (typeof value === 'string') {
+    return redactAuditText(value.trim()).slice(0, 300);
+  }
+  if (Array.isArray(value)) {
+    return value
+      .slice(0, 20)
+      .map((item) => sanitizeAuditMetadataValue(item, depth + 1))
+      .filter((item) => item !== undefined);
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (AUDIT_SENSITIVE_KEY_RE.test(key) && key !== 'hasTrackingToken') {
+        continue;
+      }
+      const cleaned = sanitizeAuditMetadataValue(val, depth + 1);
+      if (cleaned !== undefined) {
+        out[key] = cleaned;
+      }
+    }
+    return out;
+  }
+  return undefined;
+}
+
+export function appendAuditLog(
   database: CigapDatabase,
   entry: Omit<AuditLogEntry, 'id' | 'timestamp' | 'createdAtIso'>
 ): AuditLogEntry {
+  const actorId = typeof entry.actorId === 'string' ? entry.actorId.trim() : '';
+  const actorName = typeof entry.actorName === 'string' ? entry.actorName.trim() : '';
+  const action = typeof entry.action === 'string' ? entry.action.trim() : '';
+  const details = typeof entry.details === 'string' ? redactAuditText(entry.details.trim()) : '';
+
+  if (!actorId || !actorName || !entry.actorRole || !action || !entry.targetType || !details) {
+    throw new Error('Entri audit log wajib memiliki actor, role, action, targetType, dan details.');
+  }
+
   const now = new Date();
+  const safeReason =
+    typeof entry.reason === 'string' && entry.reason.trim()
+      ? redactAuditText(entry.reason.trim()).slice(0, 400)
+      : undefined;
+  const safeMetadataRaw =
+    entry.metadata && typeof entry.metadata === 'object'
+      ? sanitizeAuditMetadataValue(entry.metadata)
+      : undefined;
+  const safeMetadata =
+    safeMetadataRaw && typeof safeMetadataRaw === 'object' && !Array.isArray(safeMetadataRaw)
+      ? (safeMetadataRaw as AuditLogEntry['metadata'])
+      : undefined;
+
   const record: AuditLogEntry = {
     id: `aud-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
     timestamp: formatWibNow(now),
     createdAtIso: now.toISOString(),
-    ...entry,
+    actorId,
+    actorName,
+    actorRole: entry.actorRole,
+    action,
+    targetType: entry.targetType,
+    targetId: entry.targetId,
+    details: details.slice(0, 1000),
+    reason: safeReason,
+    metadata: safeMetadata && Object.keys(safeMetadata).length > 0 ? safeMetadata : undefined,
+    ip: entry.ip,
   };
   const existing = Array.isArray(database.auditLogs) ? database.auditLogs : [];
   database.auditLogs = [record, ...existing].slice(0, MAX_AUDIT_LOGS);
@@ -1136,7 +1216,11 @@ function getClientIp(req: Request): string {
 
 function sanitizePublicReport(
   r: StoredReportItem,
-  options: { hasSupported?: boolean; allowedOrigins?: Iterable<string> } = {}
+  options: {
+    hasSupported?: boolean;
+    allowedOrigins?: Iterable<string>;
+    allReports?: readonly StoredReportItem[];
+  } = {}
 ): PublicReportItem {
   return serializePublicReport(r, options);
 }
@@ -1158,7 +1242,10 @@ function sanitizeStaffReport(
 
 function sanitizeTrackingReport(
   r: StoredReportItem,
-  options: { allowedOrigins?: Iterable<string> } = {}
+  options: {
+    allowedOrigins?: Iterable<string>;
+    allReports?: readonly StoredReportItem[];
+  } = {}
 ): TrackingReportItem {
   return serializeTrackingReport(r, options);
 }
@@ -1454,6 +1541,38 @@ class InlineMediaStorageError extends Error {
   }
 }
 
+function aggregateReportPhotoValidationSummary(
+  summaries: readonly (ReportPhotoValidationSummary | undefined | null)[]
+): ReportPhotoValidationSummary | undefined {
+  const validList = summaries.filter((s): s is ReportPhotoValidationSummary => Boolean(s));
+  if (validList.length === 0) return undefined;
+
+  let status: PhotoValidationStatus = 'valid';
+  if (validList.some((s) => s.status === 'invalid')) {
+    status = 'invalid';
+  } else if (validList.some((s) => s.status === 'needs_review')) {
+    status = 'needs_review';
+  }
+
+  const reasons = Array.from(
+    new Set(validList.flatMap((s) => (Array.isArray(s.reasons) ? s.reasons : [])))
+  );
+  const primary =
+    validList.find((s) => s.status === status) || validList[0];
+
+  return {
+    status,
+    detectedMime: primary.detectedMime,
+    width: primary.width,
+    height: primary.height,
+    sizeBytes: primary.sizeBytes,
+    exifStatus: primary.exifStatus,
+    reasons,
+    userMessage: primary.userMessage,
+    checkedAt: primary.checkedAt || new Date().toISOString(),
+  };
+}
+
 async function persistInlineDataUrlUnified(
   dataUrl: string,
   options: {
@@ -1461,8 +1580,15 @@ async function persistInlineDataUrlUnified(
     kind: 'bukti_pelapor' | 'hasil_penanganan';
     uploadedBy: string;
     reportId?: string | null;
+    originalFilename?: string | null;
+    declaredMimeType?: string | null;
   }
-): Promise<{ url: string; mediaRecord: PgMediaObjectRecord }> {
+): Promise<{
+  url: string;
+  mediaRecord: PgMediaObjectRecord;
+  validation: SafePhotoValidationMeta;
+  validationSummary: ReportPhotoValidationSummary;
+}> {
   const mediaStatus = getMediaStorageStatus();
   const isRuntimeVercel = Boolean(process.env.VERCEL);
   if (isRuntimeVercel && mediaStatus.driver === 'local_disk') {
@@ -1474,7 +1600,10 @@ async function persistInlineDataUrlUnified(
 
   let validated: ReturnType<typeof decodeAndValidateDataUrl>;
   try {
-    validated = decodeAndValidateDataUrl(dataUrl);
+    validated = decodeAndValidateDataUrl(dataUrl, {
+      originalFilename: options.originalFilename,
+      declaredMimeType: options.declaredMimeType,
+    });
   } catch (valErr) {
     if (valErr instanceof MediaValidationError) {
       throw new InlineMediaStorageError(valErr.message, valErr.statusCode);
@@ -1482,7 +1611,7 @@ async function persistInlineDataUrlUnified(
     throw new InlineMediaStorageError(
       valErr instanceof Error
         ? valErr.message
-        : 'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.',
+        : 'Format gambar tidak valid. Gunakan file JPG, PNG, atau WebP.',
       400
     );
   }
@@ -1498,11 +1627,14 @@ async function persistInlineDataUrlUnified(
       reportId: options.reportId || null,
       uploadsDir: getUploadsDir(),
       uploadedBy: options.uploadedBy,
+      validation: validated.validation,
     });
 
     return {
       url: `/api/media/${stored.record.id}`,
       mediaRecord: stored.record,
+      validation: validated.validation,
+      validationSummary: toReportPhotoValidationSummary(validated.validation),
     };
   } catch (err) {
     if (err instanceof MediaValidationError) {
@@ -1536,15 +1668,19 @@ async function persistInlineReportPhotosUnified(
   photos: ReportPhoto[];
   resolvedPhotoUrl?: string;
   createdMediaRecords: PgMediaObjectRecord[];
+  photoValidationSummary?: ReportPhotoValidationSummary;
 }> {
   const createdMediaRecords: PgMediaObjectRecord[] = [];
-  const dedupCache = new Map<string, string>();
+  const dedupCache = new Map<
+    string,
+    { url: string; validationSummary: ReportPhotoValidationSummary }
+  >();
 
   const storeOnce = async (
     rawDataUrl: string,
     prefix: string,
     kind: 'bukti_pelapor' | 'hasil_penanganan'
-  ): Promise<string> => {
+  ): Promise<{ url: string; validationSummary: ReportPhotoValidationSummary }> => {
     const cached = dedupCache.get(rawDataUrl);
     if (cached) return cached;
     const stored = await persistInlineDataUrlUnified(rawDataUrl, {
@@ -1553,61 +1689,93 @@ async function persistInlineReportPhotosUnified(
       uploadedBy: options.uploadedBy,
       reportId: options.reportId || null,
     });
-    dedupCache.set(rawDataUrl, stored.url);
+    const entry = {
+      url: stored.url,
+      validationSummary: stored.validationSummary,
+    };
+    dedupCache.set(rawDataUrl, entry);
     createdMediaRecords.push(stored.mediaRecord);
-    return stored.url;
+    return entry;
   };
 
-  let primaryPhotoUrl = input.photoUrl || '';
-  if (primaryPhotoUrl.startsWith('data:image/')) {
-    primaryPhotoUrl = await storeOnce(
-      primaryPhotoUrl,
-      `rep-${options.prefixSeed}`,
-      'bukti_pelapor'
-    );
-  }
-
-  const incomingPhotos = Array.isArray(input.photos) ? input.photos : [];
-  const photos: ReportPhoto[] = [];
-  for (let idx = 0; idx < incomingPhotos.length; idx += 1) {
-    const p = incomingPhotos[idx];
-    if (p?.url && p.url.startsWith('data:image/')) {
-      const persistedUrl = await storeOnce(
-        p.url,
-        `rep-${options.prefixSeed}-${idx + 1}`,
+  try {
+    let primaryPhotoUrl = input.photoUrl || '';
+    let primaryValidation: ReportPhotoValidationSummary | undefined;
+    if (primaryPhotoUrl.startsWith('data:image/')) {
+      const persisted = await storeOnce(
+        primaryPhotoUrl,
+        `rep-${options.prefixSeed}`,
         'bukti_pelapor'
       );
-      photos.push({ ...p, url: persistedUrl });
-    } else if (p) {
-      photos.push(p);
+      primaryPhotoUrl = persisted.url;
+      primaryValidation = persisted.validationSummary;
     }
-  }
 
-  if (photos.length === 0 && primaryPhotoUrl) {
-    photos.push({
-      id: `ph-${options.prefixSeed}-1`,
-      url: primaryPhotoUrl,
-      uploadedAt: options.defaultUploadedAt || formatWibNow(),
-    });
-  } else if (photos.length > 0 && !primaryPhotoUrl) {
-    primaryPhotoUrl = photos[0].url;
-  }
+    const incomingPhotos = Array.isArray(input.photos) ? input.photos : [];
+    const photos: ReportPhoto[] = [];
+    for (let idx = 0; idx < incomingPhotos.length; idx += 1) {
+      const p = incomingPhotos[idx];
+      if (p?.url && p.url.startsWith('data:image/')) {
+        const persisted = await storeOnce(
+          p.url,
+          `rep-${options.prefixSeed}-${idx + 1}`,
+          'bukti_pelapor'
+        );
+        photos.push({
+          ...p,
+          url: persisted.url,
+          validationStatus: persisted.validationSummary.status,
+          validationSummary: persisted.validationSummary,
+        });
+      } else if (p) {
+        photos.push(p);
+      }
+    }
 
-  let resolvedPhotoUrl = input.resolvedPhotoUrl;
-  if (resolvedPhotoUrl && resolvedPhotoUrl.startsWith('data:image/')) {
-    resolvedPhotoUrl = await storeOnce(
+    if (photos.length === 0 && primaryPhotoUrl) {
+      photos.push({
+        id: `ph-${options.prefixSeed}-1`,
+        url: primaryPhotoUrl,
+        uploadedAt: options.defaultUploadedAt || formatWibNow(),
+        validationStatus: primaryValidation?.status,
+        validationSummary: primaryValidation,
+      });
+    } else if (photos.length > 0 && !primaryPhotoUrl) {
+      primaryPhotoUrl = photos[0].url;
+    }
+
+    let resolvedPhotoUrl = input.resolvedPhotoUrl;
+    if (resolvedPhotoUrl && resolvedPhotoUrl.startsWith('data:image/')) {
+      const persistedResolved = await storeOnce(
+        resolvedPhotoUrl,
+        `resolved-${options.prefixSeed}`,
+        'hasil_penanganan'
+      );
+      resolvedPhotoUrl = persistedResolved.url;
+    }
+
+    const photoValidationSummary = aggregateReportPhotoValidationSummary([
+      primaryValidation,
+      ...photos.map((p) => p.validationSummary),
+    ]);
+
+    return {
+      photoUrl: primaryPhotoUrl,
+      photos,
       resolvedPhotoUrl,
-      `resolved-${options.prefixSeed}`,
-      'hasil_penanganan'
-    );
+      createdMediaRecords,
+      photoValidationSummary,
+    };
+  } catch (err) {
+    // Zero orphan media invariant: clean up any previously stored objects if a later photo fails validation
+    for (const rec of createdMediaRecords) {
+      await deletePrivateMediaObject(rec, getUploadsDir(), {
+        maxRetries: 1,
+        retryDelayMs: 50,
+      }).catch(() => {});
+    }
+    throw err;
   }
-
-  return {
-    photoUrl: primaryPhotoUrl,
-    photos,
-    resolvedPhotoUrl,
-    createdMediaRecords,
-  };
 }
 
 function buildStatusNotificationMessage(
@@ -2523,15 +2691,31 @@ export function createCigapServerApp(): express.Express {
     res.json({ ok: true });
   });
 
-  // Helper to persist media object metadata in PG or JSON
-  const persistMediaMetadata = async (record: PgMediaObjectRecord): Promise<void> => {
+  // Helper to persist uploaded media metadata + audit log atomically in PG or JSON
+  const persistUploadedMediaAndAudit = async (
+    record: PgMediaObjectRecord,
+    auditEntry: Omit<AuditLogEntry, 'id' | 'timestamp' | 'createdAtIso'>
+  ): Promise<void> => {
     if (isPostgresDriverEnabled()) {
-      await upsertMediaObjectInPg(record);
+      await withPgLockedMutationTransaction(async (client) => {
+        const snap = await loadSnapshotFromPostgres();
+        const existingList = Array.isArray(snap.mediaObjects) ? [...snap.mediaObjects] : [];
+        const idx = existingList.findIndex((m) => m.id === record.id);
+        if (idx >= 0) {
+          existingList[idx] = record;
+        } else {
+          existingList.push(record);
+        }
+        snap.mediaObjects = existingList;
+        appendAuditLog(snap, auditEntry);
+        await syncSnapshotToPostgresTx(client, snap);
+        db = snap;
+      });
       return;
     }
     await withDatabaseWriteLock(async () => {
       const currentDb = await loadDatabaseUnified();
-      const existingList = Array.isArray(currentDb.mediaObjects) ? currentDb.mediaObjects : [];
+      const existingList = Array.isArray(currentDb.mediaObjects) ? [...currentDb.mediaObjects] : [];
       const idx = existingList.findIndex((m) => m.id === record.id);
       if (idx >= 0) {
         existingList[idx] = record;
@@ -2539,9 +2723,34 @@ export function createCigapServerApp(): express.Express {
         existingList.push(record);
       }
       currentDb.mediaObjects = existingList;
+      appendAuditLog(currentDb, auditEntry);
       await saveDatabaseUnified(currentDb);
       db = currentDb;
     });
+  };
+
+  const recordRejectedUploadAuditSafely = async (
+    auditEntry: Omit<AuditLogEntry, 'id' | 'timestamp' | 'createdAtIso'>
+  ): Promise<void> => {
+    try {
+      if (isPostgresDriverEnabled()) {
+        await withPgLockedMutationTransaction(async (client) => {
+          const snap = await loadSnapshotFromPostgres();
+          appendAuditLog(snap, auditEntry);
+          await syncSnapshotToPostgresTx(client, snap);
+          db = snap;
+        });
+        return;
+      }
+      await withDatabaseWriteLock(async () => {
+        const currentDb = await loadDatabaseUnified();
+        appendAuditLog(currentDb, auditEntry);
+        await saveDatabaseUnified(currentDb);
+        db = currentDb;
+      });
+    } catch {
+      // Never mask deterministic 400/413 validation error if audit recording warns
+    }
   };
 
   const checkGuestUploadRateLimit = async (
@@ -2603,27 +2812,81 @@ export function createCigapServerApp(): express.Express {
         return;
       }
 
-      const { dataUrl, caption } = req.body as { dataUrl?: unknown; caption?: unknown };
+      const {
+        dataUrl,
+        caption,
+        originalFilename,
+        fileName,
+        declaredMimeType,
+        mimeType,
+      } = req.body as {
+        dataUrl?: unknown;
+        caption?: unknown;
+        originalFilename?: unknown;
+        fileName?: unknown;
+        declaredMimeType?: unknown;
+        mimeType?: unknown;
+      };
       if (!dataUrl || typeof dataUrl !== 'string') {
-        res.status(400).json({ error: 'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.' });
+        res.status(400).json({ error: 'Format gambar tidak valid. Gunakan file JPG, PNG, atau WebP.' });
         return;
       }
       if (caption !== undefined && typeof caption !== 'string') {
         res.status(400).json({ error: 'Keterangan foto (caption) harus berupa teks.' });
         return;
       }
+      const rawFilename = originalFilename !== undefined ? originalFilename : fileName;
+      if (rawFilename !== undefined && rawFilename !== null && typeof rawFilename !== 'string') {
+        res.status(400).json({ error: 'Nama berkas foto harus berupa teks.' });
+        return;
+      }
+      const rawDeclaredMime = declaredMimeType !== undefined ? declaredMimeType : mimeType;
+      if (rawDeclaredMime !== undefined && rawDeclaredMime !== null && typeof rawDeclaredMime !== 'string') {
+        res.status(400).json({ error: 'Tipe MIME berkas foto harus berupa teks.' });
+        return;
+      }
       const safeCaption = typeof caption === 'string' ? caption.trim().slice(0, 300) || undefined : undefined;
+      const safeFilename = typeof rawFilename === 'string' ? rawFilename.trim().slice(0, 180) || null : null;
+      const safeDeclaredMime =
+        typeof rawDeclaredMime === 'string' ? rawDeclaredMime.trim().slice(0, 80) || null : null;
 
       let validated: ReturnType<typeof decodeAndValidateDataUrl>;
       try {
-        validated = decodeAndValidateDataUrl(dataUrl);
+        validated = decodeAndValidateDataUrl(dataUrl, {
+          originalFilename: safeFilename,
+          declaredMimeType: safeDeclaredMime,
+        });
       } catch (valErr) {
         const statusCode = valErr instanceof MediaValidationError ? valErr.statusCode : 400;
+        const valMeta = valErr instanceof MediaValidationError ? valErr.validation : undefined;
+        const rejectMsg =
+          valErr instanceof Error
+            ? valErr.message
+            : 'Format gambar tidak valid. Gunakan file JPG, PNG, atau WebP.';
+        await recordRejectedUploadAuditSafely({
+          actorId: 'citizen-guest',
+          actorName: 'Warga (Unggahan Bukti)',
+          actorRole: 'SYSTEM',
+          action: 'PHOTO_VALIDATION_REJECTED',
+          targetType: 'media',
+          details: `Unggahan foto bukti ditolak oleh validasi teknis backend.`,
+          reason: rejectMsg,
+          metadata: {
+            kind: 'bukti_pelapor',
+            validationStatus: 'invalid',
+            detectedMime: valMeta?.detectedMime ?? null,
+            declaredMime: valMeta?.declaredMime ?? null,
+            extension: valMeta?.declaredExtension ?? valMeta?.ext ?? null,
+            sizeBytes: valMeta?.sizeBytes ?? null,
+            exifStatus: valMeta?.exifStatus ?? 'absent',
+          },
+          ip: getClientIp(req),
+        });
         res.status(statusCode).json({
-          error:
-            valErr instanceof Error
-              ? valErr.message
-              : 'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.',
+          error: rejectMsg,
+          code: 'PHOTO_VALIDATION_REJECTED',
+          validationStatus: 'invalid',
+          validation: valMeta,
         });
         return;
       }
@@ -2637,12 +2900,42 @@ export function createCigapServerApp(): express.Express {
         prefix: 'citizen-evidence',
         uploadsDir: getUploadsDir(),
         uploadedBy: 'citizen-guest',
+        validation: validated.validation,
       });
 
+      const auditAction =
+        validated.status === 'needs_review'
+          ? 'PHOTO_VALIDATION_NEEDS_REVIEW'
+          : 'PHOTO_VALIDATION_PASSED';
+
       try {
-        await persistMediaMetadata(stored.record);
+        await persistUploadedMediaAndAudit(stored.record, {
+          actorId: 'citizen-guest',
+          actorName: 'Warga (Unggahan Bukti)',
+          actorRole: 'SYSTEM',
+          action: auditAction,
+          targetType: 'media',
+          targetId: stored.record.id,
+          details:
+            validated.status === 'needs_review'
+              ? `Foto ${stored.record.id} lolos validasi teknis dasar dan ditandai perlu pemeriksaan petugas.`
+              : `Foto ${stored.record.id} lolos validasi teknis (${validated.mimeType}, ${validated.validation.width ?? '?'}x${validated.validation.height ?? '?'}).`,
+          reason: validated.validation.userMessage,
+          metadata: {
+            mediaId: stored.record.id,
+            kind: 'bukti_pelapor',
+            validationStatus: validated.status,
+            detectedMime: validated.mimeType,
+            width: validated.validation.width,
+            height: validated.validation.height,
+            sizeBytes: validated.validation.sizeBytes,
+            exifStatus: validated.validation.exifStatus,
+            exifStripped: validated.validation.exifStripped,
+          },
+          ip: getClientIp(req),
+        });
       } catch (metaErr) {
-        // Prevent half-written/orphaned object if metadata persistence fails
+        // Prevent half-written/orphaned object if metadata or audit persistence fails
         await deletePrivateMediaObject(stored.record, getUploadsDir(), {
           maxRetries: 1,
           retryDelayMs: 50,
@@ -2661,6 +2954,8 @@ export function createCigapServerApp(): express.Express {
         uploadedAt: formatWibNow(),
         storageProvider: stored.record.storageProvider,
         isPrivate: true,
+        validationStatus: validated.status,
+        validation: validated.validation,
       });
     } catch (err) {
       if (err instanceof MediaValidationError) {
@@ -2689,13 +2984,25 @@ export function createCigapServerApp(): express.Express {
           res.status(400).json({ error: 'Payload unggahan foto petugas tidak valid.' });
           return;
         }
-        const { dataUrl, caption, reportId } = req.body as {
+        const {
+          dataUrl,
+          caption,
+          reportId,
+          originalFilename,
+          fileName,
+          declaredMimeType,
+          mimeType,
+        } = req.body as {
           dataUrl?: unknown;
           caption?: unknown;
           reportId?: unknown;
+          originalFilename?: unknown;
+          fileName?: unknown;
+          declaredMimeType?: unknown;
+          mimeType?: unknown;
         };
         if (!dataUrl || typeof dataUrl !== 'string') {
-          res.status(400).json({ error: 'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.' });
+          res.status(400).json({ error: 'Format gambar tidak valid. Gunakan file JPG, PNG, atau WebP.' });
           return;
         }
         if (caption !== undefined && typeof caption !== 'string') {
@@ -2706,10 +3013,23 @@ export function createCigapServerApp(): express.Express {
           res.status(400).json({ error: 'ID laporan tidak valid.' });
           return;
         }
+        const rawFilename = originalFilename !== undefined ? originalFilename : fileName;
+        if (rawFilename !== undefined && rawFilename !== null && typeof rawFilename !== 'string') {
+          res.status(400).json({ error: 'Nama berkas foto harus berupa teks.' });
+          return;
+        }
+        const rawDeclaredMime = declaredMimeType !== undefined ? declaredMimeType : mimeType;
+        if (rawDeclaredMime !== undefined && rawDeclaredMime !== null && typeof rawDeclaredMime !== 'string') {
+          res.status(400).json({ error: 'Tipe MIME berkas foto harus berupa teks.' });
+          return;
+        }
         const safeCaption =
           typeof caption === 'string' ? caption.trim().slice(0, 300) || undefined : undefined;
         const normalizedReportId =
           typeof reportId === 'string' && reportId.trim() ? reportId.trim() : null;
+        const safeFilename = typeof rawFilename === 'string' ? rawFilename.trim().slice(0, 180) || null : null;
+        const safeDeclaredMime =
+          typeof rawDeclaredMime === 'string' ? rawDeclaredMime.trim().slice(0, 80) || null : null;
 
         // PETUGAS_LAPANGAN (onlyAssignedReports) MUST target a report explicitly assigned to them
         if (hasStaffPermission(session.role, 'onlyAssignedReports') && !normalizedReportId) {
@@ -2740,14 +3060,43 @@ export function createCigapServerApp(): express.Express {
 
         let validated: ReturnType<typeof decodeAndValidateDataUrl>;
         try {
-          validated = decodeAndValidateDataUrl(dataUrl);
+          validated = decodeAndValidateDataUrl(dataUrl, {
+            originalFilename: safeFilename,
+            declaredMimeType: safeDeclaredMime,
+          });
         } catch (valErr) {
           const statusCode = valErr instanceof MediaValidationError ? valErr.statusCode : 400;
+          const valMeta = valErr instanceof MediaValidationError ? valErr.validation : undefined;
+          const rejectMsg =
+            valErr instanceof Error
+              ? valErr.message
+              : 'Format gambar tidak valid. Gunakan file JPG, PNG, atau WebP.';
+          await recordRejectedUploadAuditSafely({
+            actorId: session.staffId,
+            actorName: session.fullName,
+            actorRole: session.role,
+            action: 'PHOTO_VALIDATION_REJECTED',
+            targetType: 'media',
+            targetId: normalizedReportId || undefined,
+            details: `Unggahan foto petugas ditolak oleh validasi teknis backend.`,
+            reason: rejectMsg,
+            metadata: {
+              kind: 'hasil_penanganan',
+              reportId: normalizedReportId,
+              validationStatus: 'invalid',
+              detectedMime: valMeta?.detectedMime ?? null,
+              declaredMime: valMeta?.declaredMime ?? null,
+              extension: valMeta?.declaredExtension ?? valMeta?.ext ?? null,
+              sizeBytes: valMeta?.sizeBytes ?? null,
+              exifStatus: valMeta?.exifStatus ?? 'absent',
+            },
+            ip: getClientIp(req),
+          });
           res.status(statusCode).json({
-            error:
-              valErr instanceof Error
-                ? valErr.message
-                : 'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.',
+            error: rejectMsg,
+            code: 'PHOTO_VALIDATION_REJECTED',
+            validationStatus: 'invalid',
+            validation: valMeta,
           });
           return;
         }
@@ -2762,6 +3111,7 @@ export function createCigapServerApp(): express.Express {
           uploadsDir: getUploadsDir(),
           reportId: normalizedReportId,
           uploadedBy: session.staffId || 'staff',
+          validation: validated.validation,
         });
 
         // Once bound to a specific report, revoke preview token immediately and return clean internal path
@@ -2769,8 +3119,35 @@ export function createCigapServerApp(): express.Express {
           stored.record.accessTokenHash = null;
         }
 
+        const auditAction =
+          validated.status === 'needs_review'
+            ? 'PHOTO_VALIDATION_NEEDS_REVIEW'
+            : 'PHOTO_VALIDATION_PASSED';
+
         try {
-          await persistMediaMetadata(stored.record);
+          await persistUploadedMediaAndAudit(stored.record, {
+            actorId: session.staffId,
+            actorName: session.fullName,
+            actorRole: session.role,
+            action: auditAction,
+            targetType: 'media',
+            targetId: stored.record.id,
+            details: `Foto penanganan petugas ${stored.record.id} lolos validasi teknis (${validated.status}).`,
+            reason: validated.validation.userMessage,
+            metadata: {
+              mediaId: stored.record.id,
+              reportId: normalizedReportId,
+              kind: 'hasil_penanganan',
+              validationStatus: validated.status,
+              detectedMime: validated.mimeType,
+              width: validated.validation.width,
+              height: validated.validation.height,
+              sizeBytes: validated.validation.sizeBytes,
+              exifStatus: validated.validation.exifStatus,
+              exifStripped: validated.validation.exifStripped,
+            },
+            ip: getClientIp(req),
+          });
         } catch (metaErr) {
           await deletePrivateMediaObject(stored.record, getUploadsDir(), {
             maxRetries: 1,
@@ -2790,20 +3167,23 @@ export function createCigapServerApp(): express.Express {
           uploadedAt: formatWibNow(),
           storageProvider: stored.record.storageProvider,
           isPrivate: true,
+          validationStatus: validated.status,
+          validation: validated.validation,
         });
-    } catch (err) {
-      if (err instanceof MediaValidationError) {
-        res.status(err.statusCode).json({ error: err.message });
-        return;
+      } catch (err) {
+        if (err instanceof MediaValidationError) {
+          res.status(err.statusCode).json({ error: err.message });
+          return;
+        }
+        if (err instanceof MediaStorageUnavailableError) {
+          res.status(503).json({ error: err.message });
+          return;
+        }
+        console.error('Admin upload error:', err);
+        res.status(503).json({ error: 'Layanan penyimpanan foto hasil petugas sedang tidak tersedia.' });
       }
-      if (err instanceof MediaStorageUnavailableError) {
-        res.status(503).json({ error: err.message });
-        return;
-      }
-      console.error('Admin upload error:', err);
-      res.status(503).json({ error: 'Layanan penyimpanan foto hasil petugas sedang tidak tersedia.' });
     }
-  });
+  );
 
   // Authorized backend media proxy for private Vercel Blob / S3 / local disk photos
   // Enforces fail-closed relational authorization:
@@ -3074,7 +3454,11 @@ export function createCigapServerApp(): express.Express {
       const publicReports = db.reports
         .filter((r) => !isReportQuarantinedOrRejected(r))
         .map((r) =>
-          sanitizePublicReport(r, { hasSupported: supportedIds.has(r.id), allowedOrigins })
+          sanitizePublicReport(r, {
+            hasSupported: supportedIds.has(r.id),
+            allowedOrigins,
+            allReports: db.reports,
+          })
         );
       res.json({
         reports: publicReports,
@@ -3103,6 +3487,7 @@ export function createCigapServerApp(): express.Express {
         report: sanitizePublicReport(report, {
           hasSupported: supportedIds.has(report.id),
           allowedOrigins: getAllowedOrigins(req),
+          allReports: db.reports,
         }),
         notifications: reportNotifications,
       });
@@ -3172,7 +3557,10 @@ export function createCigapServerApp(): express.Express {
 
     res.json({
       verifiedByToken: true,
-      report: sanitizeTrackingReport(report, { allowedOrigins: getAllowedOrigins(req) }),
+      report: sanitizeTrackingReport(report, {
+        allowedOrigins: getAllowedOrigins(req),
+        allReports: currentDb.reports,
+      }),
       notifications: safeNotifications,
     });
   });
@@ -3320,7 +3708,7 @@ export function createCigapServerApp(): express.Express {
     const recentActivities = hasStaffPermission(session.role, 'canViewAudit')
       ? (currentDb.auditLogs || []).slice(0, 10)
       : (currentDb.auditLogs || [])
-          .filter((a) => a.actorId === session.staffId || a.targetType === 'report')
+          .filter((a) => a.actorId === session.staffId)
           .slice(0, 8);
 
     const summary: StaffDashboardSummary = {
@@ -3858,16 +4246,77 @@ export function createCigapServerApp(): express.Express {
     res.json({ staff: toPublicStaffUser(outcome.updated) });
   });
 
-  // Audit logs (SUPER_ADMIN only)
+  // Audit logs (SUPER_ADMIN only, structured anti-fraud filters)
   app.get('/api/admin/audit-logs', requireStaffAuth('canViewAudit'), async (req: Request, res: Response) => {
     const currentDb = await loadDatabaseUnified();
     const actionFilter = typeof req.query.action === 'string' ? req.query.action.trim().toUpperCase() : '';
+    const ticketIdFilter = typeof req.query.ticketId === 'string' ? req.query.ticketId.trim().toLowerCase() : '';
+    const actorFilter = typeof req.query.actor === 'string' ? req.query.actor.trim().toLowerCase() : '';
+    const targetStatusFilter =
+      typeof req.query.targetStatus === 'string' ? req.query.targetStatus.trim().toLowerCase() : '';
+    const dateFromRaw = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : '';
+    const dateToRaw = typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : '';
     const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
     const limit = Math.min(200, Math.max(10, Number(req.query.limit) || 100));
+
+    const dateFromMs = dateFromRaw ? Date.parse(`${dateFromRaw}T00:00:00+07:00`) : NaN;
+    const dateToMs = dateToRaw ? Date.parse(`${dateToRaw}T23:59:59.999+07:00`) : NaN;
 
     let logs = Array.isArray(currentDb.auditLogs) ? currentDb.auditLogs : [];
     if (actionFilter && actionFilter !== 'ALL') {
       logs = logs.filter((l) => l.action.toUpperCase() === actionFilter);
+    }
+    if (ticketIdFilter) {
+      logs = logs.filter((l) => {
+        const metaReportId =
+          typeof l.metadata?.reportId === 'string' ? l.metadata.reportId.toLowerCase() : '';
+        const metaRelatedId =
+          typeof l.metadata?.relatedReportId === 'string' ? l.metadata.relatedReportId.toLowerCase() : '';
+        return (
+          (l.targetId || '').toLowerCase().includes(ticketIdFilter) ||
+          metaReportId.includes(ticketIdFilter) ||
+          metaRelatedId.includes(ticketIdFilter) ||
+          l.details.toLowerCase().includes(ticketIdFilter)
+        );
+      });
+    }
+    if (actorFilter) {
+      logs = logs.filter(
+        (l) =>
+          l.actorName.toLowerCase().includes(actorFilter) ||
+          l.actorId.toLowerCase().includes(actorFilter) ||
+          l.actorRole.toLowerCase().includes(actorFilter)
+      );
+    }
+    if (targetStatusFilter && targetStatusFilter !== 'all') {
+      logs = logs.filter((l) => {
+        const statusVal =
+          typeof l.metadata?.toStatus === 'string'
+            ? l.metadata.toStatus
+            : typeof l.metadata?.status === 'string'
+            ? l.metadata.status
+            : typeof l.metadata?.validationStatus === 'string'
+            ? l.metadata.validationStatus
+            : typeof l.metadata?.overallRisk === 'string'
+            ? l.metadata.overallRisk
+            : '';
+        return (
+          statusVal.toLowerCase() === targetStatusFilter ||
+          l.details.toLowerCase().includes(targetStatusFilter)
+        );
+      });
+    }
+    if (Number.isFinite(dateFromMs)) {
+      logs = logs.filter((l) => {
+        const ms = Date.parse(l.createdAtIso);
+        return Number.isFinite(ms) && ms >= dateFromMs;
+      });
+    }
+    if (Number.isFinite(dateToMs)) {
+      logs = logs.filter((l) => {
+        const ms = Date.parse(l.createdAtIso);
+        return Number.isFinite(ms) && ms <= dateToMs;
+      });
     }
     if (search) {
       logs = logs.filter(
@@ -3875,6 +4324,7 @@ export function createCigapServerApp(): express.Express {
           l.actorName.toLowerCase().includes(search) ||
           l.action.toLowerCase().includes(search) ||
           l.details.toLowerCase().includes(search) ||
+          (l.reason || '').toLowerCase().includes(search) ||
           (l.targetId || '').toLowerCase().includes(search)
       );
     }
@@ -4207,8 +4657,6 @@ export function createCigapServerApp(): express.Express {
         : [];
       const incomingPrimaryPhotoUrl = sanitizePhotoUrl(incoming.photoUrl) || incomingPhotos[0]?.url || '';
 
-      // Persist any inline data:image/* payloads via private media storage BEFORE acquiring DB lock
-      // so external Blob/S3 uploads never hold the PostgreSQL advisory lock and serverless /tmp writes are prevented.
       const prePersistedInline = await persistInlineReportPhotosUnified(
         {
           photoUrl: incomingPrimaryPhotoUrl,
@@ -4221,318 +4669,539 @@ export function createCigapServerApp(): express.Express {
         }
       );
 
-      const result = await withDatabaseWriteLock(async () => {
-        const currentDb = await loadDatabaseUnified();
-        const now = new Date();
-        const nowMs = now.getTime();
-        const nowWib = formatWibNow(now);
-        const nowIso = now.toISOString();
+      const cleanupPrePersistedInline = async () => {
+        for (const rec of prePersistedInline.createdMediaRecords) {
+          await deletePrivateMediaObject(rec, getUploadsDir(), {
+            maxRetries: 1,
+            retryDelayMs: 50,
+          }).catch(() => {});
+        }
+      };
 
-        // Idempotency guard against double-click / duplicate submission
-        if (idempotencyKey) {
-          const existingIdem = (currentDb.idempotencyRecords || []).find(
-            (rec) => rec.key === idempotencyKey && nowMs - rec.createdAtMs <= IDEMPOTENCY_TTL_MS
+      let result:
+        | { mode: 'idempotent'; prepared: StoredReportItem; newNotification: ReportNotification | null }
+        | { mode: 'conflict'; officialId: string }
+        | { mode: 'invalid_grant'; error: string }
+        | { mode: 'invalid_media'; error: string }
+        | {
+            mode: 'created';
+            prepared: StoredReportItem;
+            newNotification: ReportNotification;
+            rawTrackingToken: string;
+          };
+
+      try {
+        result = await withDatabaseWriteLock(async () => {
+          const currentDb = await loadDatabaseUnified();
+          const now = new Date();
+          const nowMs = now.getTime();
+          const nowWib = formatWibNow(now);
+          const nowIso = now.toISOString();
+
+          // Idempotency guard against double-click / duplicate submission
+          if (idempotencyKey) {
+            const existingIdem = (currentDb.idempotencyRecords || []).find(
+              (rec) => rec.key === idempotencyKey && nowMs - rec.createdAtMs <= IDEMPOTENCY_TTL_MS
+            );
+            if (existingIdem) {
+              const existingReport = currentDb.reports.find((r) => r.id === existingIdem.reportId);
+              if (existingReport) {
+                const existingNotif = currentDb.notifications.find(
+                  (n) => n.reportId === existingReport.id
+                );
+                return {
+                  mode: 'idempotent' as const,
+                  prepared: existingReport,
+                  newNotification: existingNotif || null,
+                };
+              }
+            }
+          }
+
+          // Always ignore client-supplied ID and generate official CPT-YYYY-NNN ID atomically on server
+          const officialId = await generateUniqueReportIdUnified(currentDb, now);
+          if (currentDb.reports.some((r) => r.id === officialId)) {
+            return { mode: 'conflict' as const, officialId };
+          }
+
+          // Verify any pre-uploaded /api/media/med-... URLs BEFORE linking or saving
+          const inlineCreatedById = new Map(
+            prePersistedInline.createdMediaRecords.map((rec) => [rec.id, rec])
           );
-          if (existingIdem) {
-            const existingReport = currentDb.reports.find((r) => r.id === existingIdem.reportId);
-            if (existingReport) {
-              const existingNotif = currentDb.notifications.find(
-                (n) => n.reportId === existingReport.id
-              );
+          const resolvedMediaById = new Map<string, PgMediaObjectRecord>();
+          const candidateMediaIds = new Set<string>();
+          const prePrimaryMid = extractMediaIdFromUrl(prePersistedInline.photoUrl);
+          if (prePrimaryMid) candidateMediaIds.add(prePrimaryMid);
+          for (const p of prePersistedInline.photos) {
+            const mid = extractMediaIdFromUrl(p.url);
+            if (mid) candidateMediaIds.add(mid);
+          }
+
+          for (const mid of candidateMediaIds) {
+            let mediaRec = inlineCreatedById.get(mid) || null;
+            if (!mediaRec) {
+              mediaRec = (currentDb.mediaObjects || []).find((m) => m.id === mid) || null;
+              if (!mediaRec && isPostgresDriverEnabled()) {
+                const pgCtx = await getMediaAccessContextFromPg(mid);
+                mediaRec = pgCtx.record;
+              }
+            }
+            if (!mediaRec) {
               return {
-                mode: 'idempotent' as const,
-                prepared: existingReport,
-                newNotification: existingNotif || null,
+                mode: 'invalid_media' as const,
+                error: 'Foto bukti yang direferensikan tidak ditemukan pada penyimpanan internal server.',
               };
             }
-          }
-        }
-
-        // Always ignore client-supplied ID and generate official CPT-YYYY-NNN ID atomically on server
-        const officialId = await generateUniqueReportIdUnified(currentDb, now);
-        if (currentDb.reports.some((r) => r.id === officialId)) {
-          return { mode: 'conflict' as const, officialId };
-        }
-
-        // Phone contact is optional & unverified (Email OTP is the sole OTP verification method).
-        const contactVerificationStatus: ContactVerificationStatus = normalizedReporterPhone
-          ? 'unverified'
-          : 'none';
-        const contactVerifiedAt: string | undefined = undefined;
-
-        let reporterEmailVerifiedAt: string | undefined;
-        if (emailGrantCheck) {
-          // The signature was checked before media persistence. Bind it again to
-          // the challenge row and use compare-and-set consumption to prevent replay.
-          const emailChallenge = await getEmailOtpChallenge(
-            emailGrantCheck.challengeId!,
-            emailGrantCheck.recipientHash!
-          );
-          if (
-            !emailChallenge ||
-            emailChallenge.purpose !== 'report_submission' ||
-            !emailChallenge.verifiedAt ||
-            emailChallenge.consumedAt ||
-            !emailChallenge.grantTokenHash ||
-            typeof emailChallenge.grantExpiresAtMs !== 'number' ||
-            emailChallenge.grantExpiresAtMs <= nowMs ||
-            emailChallenge.grantExpiresAtMs !== emailGrantCheck.expiresAtMs ||
-            emailChallenge.verifiedAt !== emailGrantCheck.verifiedAt ||
-            !timingSafeEmailOtpHashEquals(
-              emailChallenge.grantTokenHash,
-              emailGrantCheck.grantTokenHash!
-            )
-          ) {
-            return {
-              mode: 'invalid_grant' as const,
-              error:
-                'Bukti verifikasi Email sudah digunakan, tidak ditemukan, atau kedaluwarsa. Silakan minta kode verifikasi baru.',
-            };
-          }
-
-          const expectedEmailState = {
-            attempts: emailChallenge.attempts,
-            verifiedAt: emailChallenge.verifiedAt,
-            consumedAt: emailChallenge.consumedAt,
-            grantTokenHash: emailChallenge.grantTokenHash,
-          };
-          const consumedEmailChallenge = {
-            ...emailChallenge,
-            consumedAt: nowIso,
-          };
-          const emailGrantConsumed = await updateEmailOtpChallenge(
-            consumedEmailChallenge,
-            expectedEmailState
-          );
-          if (!emailGrantConsumed) {
-            return {
-              mode: 'invalid_grant' as const,
-              error:
-                'Bukti verifikasi Email sedang digunakan atau sudah tidak berlaku. Silakan verifikasi ulang.',
-            };
-          }
-          reporterEmailVerifiedAt = emailChallenge.verifiedAt;
-        }
-
-        // Link to warga_pelapor strictly per anonymity & OTP-verified deduplication policy
-        const linkedReporterId = await resolveOrCreateCitizenReporterUnified(currentDb, {
-          rawName: effectiveRawName,
-          rawPhone: normalizedReporterPhone,
-          isAnonymous: normalizedIsAnonymous,
-          identityMode: normalizedIdentityMode,
-          contactVerificationStatus,
-          phoneVerifiedAt: contactVerifiedAt,
-          nowIso,
-          nowDate: now,
-        });
-
-        const rawTrackingToken = generateSecretTrackingToken();
-        const trackingTokenHash = hashSecretToken(rawTrackingToken);
-
-        const createdAtValue = nowWib;
-        const encryptedReportPhone = normalizedReporterPhone
-          ? encryptContactPhone(normalizedReporterPhone)
-          : undefined;
-        const encryptedReporterEmail = normalizedReporterEmail
-          ? encryptContactEmail(normalizedReporterEmail)
-          : undefined;
-
-        const finalPhotos: ReportPhoto[] =
-          prePersistedInline.photos.length > 0
-            ? prePersistedInline.photos.map((p, idx) => ({
-                ...p,
-                id: p.id || `ph-${officialId}-${idx + 1}`,
-                uploadedAt: p.uploadedAt || createdAtValue,
-              }))
-            : prePersistedInline.photoUrl
-            ? [
-                {
-                  id: `ph-${officialId}-1`,
-                  url: prePersistedInline.photoUrl,
-                  uploadedAt: createdAtValue,
-                },
-              ]
-            : [];
-
-        const withPersistedPhotos: ReportItem = {
-          id: officialId,
-          title: normalizedTitle,
-          description: normalizedDescription,
-          category: normalizedCategory,
-          subtype: normalizedSubtype,
-          status: 'diterima',
-          kelurahan: resolvedKelurahan,
-          locationName: normalizedLocation,
-          coordinates: normalizedCoords,
-          reporterName: normalizedReporterName,
-          reporterPhone: encryptedReportPhone,
-          reporterId: linkedReporterId,
-          isAnonymous: normalizedIsAnonymous,
-          identityMode: normalizedIdentityMode,
-          contactVerificationStatus,
-          contactVerifiedAt,
-          whatsappUpdatesConsent,
-          whatsappUpdatesConsentAt: whatsappUpdatesConsent ? nowIso : undefined,
-          submissionSource: 'portal_warga_web',
-          hasTrackingToken: true,
-          photoUrl: prePersistedInline.photoUrl || finalPhotos[0]?.url || '',
-          photos: finalPhotos,
-          createdAt: createdAtValue,
-          createdAtIso: nowIso,
-          updatedAt: nowWib,
-          upvotes: 1,
-          timeline: [],
-        };
-
-        // Authoritative server-side Trust Index computation (never trust client-supplied verification/status)
-        const serverVerification = verifyReportAuthenticity({
-          title: normalizedTitle,
-          description: normalizedDescription,
-          category: normalizedCategory,
-          kelurahan: resolvedKelurahan,
-          coordinates: normalizedCoords,
-          photoUrl: withPersistedPhotos.photoUrl,
-          reporterPhone: normalizedReporterPhone,
-          reporterEmailVerified: Boolean(reporterEmailVerifiedAt),
-          isAnonymous: normalizedIsAnonymous,
-          existingReports: currentDb.reports,
-        });
-
-        const isFlagged = serverVerification.isSuspectedFake;
-        const initialStatus: ReportStatus = isFlagged ? 'ditolak' : 'diterima';
-
-        const baseTimeline: ReportTimelineStep[] = [
-          {
-            id: `t-init-${Date.now()}`,
-            status: initialStatus,
-            title: isFlagged ? 'Laporan Ditolak (Karantina Audit)' : 'Laporan Diterima',
-            description: isFlagged
-              ? 'Laporan dikarantina untuk pemeriksaan petugas karena indikasi ketidaksesuaian data.'
-              : `Laporan Anda telah berhasil masuk ke basis data CIGAP dengan tiket resmi #${officialId}.`,
-            timestamp: createdAtValue,
-            createdAtIso: nowIso,
-            actor: 'Sistem Portal CIGAP',
-          },
-        ];
-
-        const internalAuditNote = isFlagged
-          ? `PERINGATAN SISTEM: Terdeteksi skor validitas rendah (${serverVerification.trustScore}%). Laporan dikarantina untuk audit posko. Alasan: ${serverVerification.reasons.join('; ')}`
-          : `Laporan baru diterima dari kanal warga. Terverifikasi sistem validitas internal (Skor Keaslian: ${serverVerification.trustScore}%, Verdict: ${serverVerification.verdict}).`;
-
-        const cleanPublicAdminNote = isFlagged
-          ? 'Laporan tidak memenuhi ketentuan verifikasi dan sedang dalam pemeriksaan petugas.'
-          : 'Laporan baru telah diterima dari kanal warga dan sedang menunggu verifikasi petugas.';
-
-        const prepared: StoredReportItem = {
-          ...withPersistedPhotos,
-          trackingTokenHash,
-          reporterEmail: encryptedReporterEmail,
-          reporterEmailVerifiedAt,
-          status: initialStatus,
-          urgency: undefined,
-          priorityUpdatedAt: undefined,
-          priorityAssignedBy: undefined,
-          priorityHistory: undefined,
-          assignedDepartment: isFlagged
-            ? 'Tim Audit Anti-Fraud Posko CIGAP'
-            : 'Posko Pelayanan Cepat Tanggap Ciputat',
-          officerName: undefined,
-          resolvedPhotoUrl: undefined,
-          estimatedCompletion: isFlagged ? 'Dibatalkan (Karantina Audit)' : undefined,
-          rejectionReason: isFlagged ? serverVerification.reasons.join('; ') : undefined,
-          publicStatusNote: cleanPublicAdminNote,
-          adminNotes: cleanPublicAdminNote,
-          internalNotes: internalAuditNote,
-          verification: serverVerification,
-          timeline: baseTimeline,
-        };
-
-        if (currentDb.reports.some((r) => r.id === prepared.id)) {
-          return { mode: 'conflict' as const, officialId: prepared.id };
-        }
-
-        const notifMeta = buildStatusNotificationMessage(
-          prepared.status,
-          prepared.assignedDepartment,
-          isFlagged ? buildSafePublicRejectionSummary(prepared) : undefined,
-          false
-        );
-
-        const newNotification: ReportNotification = {
-          id: `notif-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
-          reportId: prepared.id,
-          reportTitle: prepared.title,
-          status: prepared.status,
-          title: notifMeta.title,
-          message: notifMeta.message,
-          timestamp: nowWib,
-          createdAtIso: nowIso,
-          isRead: false,
-          type: notifMeta.type,
-        };
-
-        currentDb.reports = [prepared, ...currentDb.reports];
-        currentDb.notifications = [newNotification, ...currentDb.notifications];
-
-        // Merge newly created inline media records, link all /api/media/med-... IDs to this official report,
-        // and immediately revoke pre-submit preview tokens (accessTokenHash = null).
-        if (prePersistedInline.createdMediaRecords.length > 0) {
-          const existingMedia = Array.isArray(currentDb.mediaObjects)
-            ? [...currentDb.mediaObjects]
-            : [];
-          const existingIds = new Set(existingMedia.map((m) => m.id));
-          for (const rec of prePersistedInline.createdMediaRecords) {
-            const linkedRec: PgMediaObjectRecord = {
-              ...rec,
-              reportId: prepared.id,
-              accessTokenHash: null,
-            };
-            if (!existingIds.has(linkedRec.id)) {
-              existingMedia.push(linkedRec);
-              existingIds.add(linkedRec.id);
+            if (mediaRec.kind !== 'bukti_pelapor') {
+              return {
+                mode: 'invalid_media' as const,
+                error: 'Media foto yang dilampirkan tidak sesuai untuk bukti laporan warga.',
+              };
             }
+            if (mediaRec.validationStatus === 'invalid') {
+              return {
+                mode: 'invalid_media' as const,
+                error: 'Foto bukti tidak lolos pemeriksaan teknis dan tidak dapat digunakan.',
+              };
+            }
+            if (mediaRec.reportId && mediaRec.reportId !== officialId) {
+              return {
+                mode: 'invalid_media' as const,
+                error: 'Foto bukti ini sudah terhubung ke laporan lain dan tidak dapat digunakan ulang.',
+              };
+            }
+            resolvedMediaById.set(mid, mediaRec);
           }
-          currentDb.mediaObjects = existingMedia;
-        }
 
-        const linkedMediaIds = new Set<string>();
-        const primaryMid = extractMediaIdFromUrl(prepared.photoUrl);
-        if (primaryMid) linkedMediaIds.add(primaryMid);
-        for (const p of prepared.photos || []) {
-          const mid = extractMediaIdFromUrl(p.url);
-          if (mid) linkedMediaIds.add(mid);
-        }
-        if (linkedMediaIds.size > 0) {
-          currentDb.mediaObjects = (currentDb.mediaObjects || []).map((m) =>
-            linkedMediaIds.has(m.id)
-              ? { ...m, reportId: prepared.id, accessTokenHash: null }
-              : m
-          );
-        }
+          // Phone contact is optional & unverified (Email OTP is the sole OTP verification method).
+          const contactVerificationStatus: ContactVerificationStatus = normalizedReporterPhone
+            ? 'unverified'
+            : 'none';
+          const contactVerifiedAt: string | undefined = undefined;
 
-        if (idempotencyKey) {
-          currentDb.idempotencyRecords = [
-            ...(currentDb.idempotencyRecords || []),
-            { key: idempotencyKey, reportId: prepared.id, createdAtMs: nowMs },
+          let reporterEmailVerifiedAt: string | undefined;
+          if (emailGrantCheck) {
+            // The signature was checked before media persistence. Bind it again to
+            // the challenge row and use compare-and-set consumption to prevent replay.
+            const emailChallenge = await getEmailOtpChallenge(
+              emailGrantCheck.challengeId!,
+              emailGrantCheck.recipientHash!
+            );
+            if (
+              !emailChallenge ||
+              emailChallenge.purpose !== 'report_submission' ||
+              !emailChallenge.verifiedAt ||
+              emailChallenge.consumedAt ||
+              !emailChallenge.grantTokenHash ||
+              typeof emailChallenge.grantExpiresAtMs !== 'number' ||
+              emailChallenge.grantExpiresAtMs <= nowMs ||
+              emailChallenge.grantExpiresAtMs !== emailGrantCheck.expiresAtMs ||
+              emailChallenge.verifiedAt !== emailGrantCheck.verifiedAt ||
+              !timingSafeEmailOtpHashEquals(
+                emailChallenge.grantTokenHash,
+                emailGrantCheck.grantTokenHash!
+              )
+            ) {
+              return {
+                mode: 'invalid_grant' as const,
+                error:
+                  'Bukti verifikasi Email sudah digunakan, tidak ditemukan, atau kedaluwarsa. Silakan minta kode verifikasi baru.',
+              };
+            }
+
+            const expectedEmailState = {
+              attempts: emailChallenge.attempts,
+              verifiedAt: emailChallenge.verifiedAt,
+              consumedAt: emailChallenge.consumedAt,
+              grantTokenHash: emailChallenge.grantTokenHash,
+            };
+            const consumedEmailChallenge = {
+              ...emailChallenge,
+              consumedAt: nowIso,
+            };
+            const emailGrantConsumed = await updateEmailOtpChallenge(
+              consumedEmailChallenge,
+              expectedEmailState
+            );
+            if (!emailGrantConsumed) {
+              return {
+                mode: 'invalid_grant' as const,
+                error:
+                  'Bukti verifikasi Email sedang digunakan atau sudah tidak berlaku. Silakan verifikasi ulang.',
+              };
+            }
+            reporterEmailVerifiedAt = emailChallenge.verifiedAt;
+          }
+
+          // Link to warga_pelapor strictly per anonymity & OTP-verified deduplication policy
+          const linkedReporterId = await resolveOrCreateCitizenReporterUnified(currentDb, {
+            rawName: effectiveRawName,
+            rawPhone: normalizedReporterPhone,
+            isAnonymous: normalizedIsAnonymous,
+            identityMode: normalizedIdentityMode,
+            contactVerificationStatus,
+            phoneVerifiedAt: contactVerifiedAt,
+            nowIso,
+            nowDate: now,
+          });
+
+          const rawTrackingToken = generateSecretTrackingToken();
+          const trackingTokenHash = hashSecretToken(rawTrackingToken);
+
+          const createdAtValue = nowWib;
+          const encryptedReportPhone = normalizedReporterPhone
+            ? encryptContactPhone(normalizedReporterPhone)
+            : undefined;
+          const encryptedReporterEmail = normalizedReporterEmail
+            ? encryptContactEmail(normalizedReporterEmail)
+            : undefined;
+
+          const enrichPhotoValidation = (photo: ReportPhoto): ReportPhoto => {
+            const mid = extractMediaIdFromUrl(photo.url);
+            const mediaRec = mid ? resolvedMediaById.get(mid) : undefined;
+            const validationSummary = photo.validationSummary ?? mediaRec?.validationSummary;
+            const validationStatus =
+              photo.validationStatus ??
+              validationSummary?.status ??
+              mediaRec?.validationStatus;
+            return {
+              ...photo,
+              validationStatus,
+              validationSummary,
+            };
+          };
+
+          const finalPhotos: ReportPhoto[] =
+            prePersistedInline.photos.length > 0
+              ? prePersistedInline.photos.map((p, idx) =>
+                  enrichPhotoValidation({
+                    ...p,
+                    id: p.id || `ph-${officialId}-${idx + 1}`,
+                    uploadedAt: p.uploadedAt || createdAtValue,
+                  })
+                )
+              : prePersistedInline.photoUrl
+              ? [
+                  enrichPhotoValidation({
+                    id: `ph-${officialId}-1`,
+                    url: prePersistedInline.photoUrl,
+                    uploadedAt: createdAtValue,
+                  }),
+                ]
+              : [];
+
+          const photoValidationSummary = aggregateReportPhotoValidationSummary([
+            prePersistedInline.photoValidationSummary,
+            ...finalPhotos.map((p) => p.validationSummary),
+          ]);
+
+          const withPersistedPhotos: ReportItem = {
+            id: officialId,
+            title: normalizedTitle,
+            description: normalizedDescription,
+            category: normalizedCategory,
+            subtype: normalizedSubtype,
+            status: 'diterima',
+            kelurahan: resolvedKelurahan,
+            locationName: normalizedLocation,
+            coordinates: normalizedCoords,
+            reporterName: normalizedReporterName,
+            reporterPhone: encryptedReportPhone,
+            reporterId: linkedReporterId,
+            isAnonymous: normalizedIsAnonymous,
+            identityMode: normalizedIdentityMode,
+            contactVerificationStatus,
+            contactVerifiedAt,
+            whatsappUpdatesConsent,
+            whatsappUpdatesConsentAt: whatsappUpdatesConsent ? nowIso : undefined,
+            submissionSource: 'portal_warga_web',
+            hasTrackingToken: true,
+            photoUrl: prePersistedInline.photoUrl || finalPhotos[0]?.url || '',
+            photos: finalPhotos,
+            photoValidationSummary,
+            createdAt: createdAtValue,
+            createdAtIso: nowIso,
+            updatedAt: nowWib,
+            upvotes: 1,
+            timeline: [],
+          };
+
+          // Modul B: Deterministic Smart Duplicate Detection (never auto-deletes, never auto-merges, never auto-upvotes)
+          const duplicateAnalysis = analyzeReportDuplicates({
+            reportId: officialId,
+            title: normalizedTitle,
+            description: normalizedDescription,
+            category: normalizedCategory,
+            subtype: normalizedSubtype,
+            locationName: normalizedLocation,
+            coordinates: normalizedCoords,
+            submittedAtIso: nowIso,
+            existingReports: currentDb.reports,
+          });
+
+          // Authoritative server-side Trust Index computation (never trust client-supplied verification/status)
+          const serverVerification = verifyReportAuthenticity({
+            title: normalizedTitle,
+            description: normalizedDescription,
+            category: normalizedCategory,
+            kelurahan: resolvedKelurahan,
+            coordinates: normalizedCoords,
+            photoUrl: withPersistedPhotos.photoUrl,
+            photoValidationStatus: photoValidationSummary?.status,
+            reporterPhone: normalizedReporterPhone,
+            reporterEmailVerified: Boolean(reporterEmailVerifiedAt),
+            isAnonymous: normalizedIsAnonymous,
+            existingReports: currentDb.reports,
+            duplicateAnalysis,
+          });
+
+          const isFlagged = serverVerification.isSuspectedFake;
+          const initialStatus: ReportStatus = isFlagged ? 'ditolak' : 'diterima';
+
+          const baseTimeline: ReportTimelineStep[] = [
+            {
+              id: `t-init-${Date.now()}`,
+              status: initialStatus,
+              title: isFlagged ? 'Laporan Ditolak (Karantina Audit)' : 'Laporan Diterima',
+              description: isFlagged
+                ? 'Laporan dikarantina untuk pemeriksaan petugas karena indikasi ketidaksesuaian data.'
+                : `Laporan Anda telah berhasil masuk ke basis data CIGAP dengan tiket resmi #${officialId}.`,
+              timestamp: createdAtValue,
+              createdAtIso: nowIso,
+              actor: 'Sistem Portal CIGAP',
+            },
           ];
-        }
-        await saveDatabaseUnified(currentDb);
-        db = currentDb;
 
-        return {
-          mode: 'created' as const,
-          prepared,
-          newNotification,
-          rawTrackingToken,
-        };
-      });
+          const internalAuditNote = isFlagged
+            ? `PERINGATAN SISTEM: Terdeteksi skor validitas rendah (${serverVerification.trustScore}%). Laporan dikarantina untuk audit posko. Alasan: ${serverVerification.reasons.join('; ')}`
+            : `Laporan baru diterima dari kanal warga. Pemeriksaan awal sistem (Skor Indikator: ${serverVerification.trustScore}%, Verdict: ${serverVerification.verdict}).`;
+
+          const cleanPublicAdminNote = isFlagged
+            ? 'Laporan tidak memenuhi ketentuan verifikasi dan sedang dalam pemeriksaan petugas.'
+            : 'Laporan baru telah diterima dari kanal warga dan sedang menunggu verifikasi petugas.';
+
+          const prepared: StoredReportItem = {
+            ...withPersistedPhotos,
+            trackingTokenHash,
+            reporterEmail: encryptedReporterEmail,
+            reporterEmailVerifiedAt,
+            status: initialStatus,
+            urgency: undefined,
+            priorityUpdatedAt: undefined,
+            priorityAssignedBy: undefined,
+            priorityHistory: undefined,
+            assignedDepartment: isFlagged
+              ? 'Tim Audit Anti-Fraud Posko CIGAP'
+              : 'Posko Pelayanan Cepat Tanggap Ciputat',
+            officerName: undefined,
+            resolvedPhotoUrl: undefined,
+            estimatedCompletion: isFlagged ? 'Dibatalkan (Karantina Audit)' : undefined,
+            rejectionReason: isFlagged ? serverVerification.reasons.join('; ') : undefined,
+            publicStatusNote: cleanPublicAdminNote,
+            adminNotes: cleanPublicAdminNote,
+            internalNotes: internalAuditNote,
+            verification: serverVerification,
+            duplicateAnalysis,
+            reportRelation: {
+              relationRole: null,
+              primaryReportId: null,
+              supportingReportIds: [],
+              relationStatus: 'none',
+            },
+            supportingReportCount: 0,
+            primaryReportId: null,
+            timeline: baseTimeline,
+          };
+
+          if (currentDb.reports.some((r) => r.id === prepared.id)) {
+            return { mode: 'conflict' as const, officialId: prepared.id };
+          }
+
+          const notifMeta = buildStatusNotificationMessage(
+            prepared.status,
+            prepared.assignedDepartment,
+            isFlagged ? buildSafePublicRejectionSummary(prepared) : undefined,
+            false
+          );
+
+          const newNotification: ReportNotification = {
+            id: `notif-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
+            reportId: prepared.id,
+            reportTitle: prepared.title,
+            status: prepared.status,
+            title: notifMeta.title,
+            message: notifMeta.message,
+            timestamp: nowWib,
+            createdAtIso: nowIso,
+            isRead: false,
+            type: notifMeta.type,
+          };
+
+          currentDb.reports = [prepared, ...currentDb.reports];
+          currentDb.notifications = [newNotification, ...currentDb.notifications];
+
+          // Merge newly created inline media records, link all /api/media/med-... IDs to this official report,
+          // and immediately revoke pre-submit preview tokens (accessTokenHash = null).
+          if (prePersistedInline.createdMediaRecords.length > 0) {
+            const existingMedia = Array.isArray(currentDb.mediaObjects)
+              ? [...currentDb.mediaObjects]
+              : [];
+            const existingIds = new Set(existingMedia.map((m) => m.id));
+            for (const rec of prePersistedInline.createdMediaRecords) {
+              const linkedRec: PgMediaObjectRecord = {
+                ...rec,
+                reportId: prepared.id,
+                accessTokenHash: null,
+              };
+              if (!existingIds.has(linkedRec.id)) {
+                existingMedia.push(linkedRec);
+                existingIds.add(linkedRec.id);
+              }
+            }
+            currentDb.mediaObjects = existingMedia;
+          }
+
+          const linkedMediaIds = new Set<string>();
+          const primaryMid = extractMediaIdFromUrl(prepared.photoUrl);
+          if (primaryMid) linkedMediaIds.add(primaryMid);
+          for (const p of prepared.photos || []) {
+            const mid = extractMediaIdFromUrl(p.url);
+            if (mid) linkedMediaIds.add(mid);
+          }
+          if (linkedMediaIds.size > 0) {
+            currentDb.mediaObjects = (currentDb.mediaObjects || []).map((m) =>
+              linkedMediaIds.has(m.id)
+                ? { ...m, reportId: prepared.id, accessTokenHash: null }
+                : m
+            );
+          }
+
+          // Modul C: Mandatory atomic audit events inside same DB transaction
+          appendAuditLog(currentDb, {
+            actorId: 'citizen-portal',
+            actorName: normalizedIsAnonymous ? 'Warga Anonim' : 'Portal Warga CiGap',
+            actorRole: 'SYSTEM',
+            action: 'REPORT_CREATED',
+            targetType: 'report',
+            targetId: prepared.id,
+            details: `Laporan #${prepared.id} berhasil dibuat (${prepared.category}, Kel. ${prepared.kelurahan}, status awal: ${prepared.status}).`,
+            reason: isFlagged ? 'Laporan masuk karantina audit awal' : 'Pengaduan warga diterima sistem',
+            metadata: {
+              reportId: prepared.id,
+              category: prepared.category,
+              kelurahan: prepared.kelurahan,
+              status: prepared.status,
+              identityMode: normalizedIdentityMode,
+              photoCount: finalPhotos.length,
+            },
+            ip: getClientIp(req),
+          });
+
+          appendAuditLog(currentDb, {
+            actorId: 'system-ticketing',
+            actorName: 'Sistem Tiket CiGap',
+            actorRole: 'SYSTEM',
+            action: 'TICKET_ISSUED',
+            targetType: 'report',
+            targetId: prepared.id,
+            details: `Nomor tiket resmi ${prepared.id} dan token pelacakan privat diterbitkan.`,
+            metadata: {
+              reportId: prepared.id,
+              hasTrackingToken: true,
+              status: prepared.status,
+            },
+            ip: getClientIp(req),
+          });
+
+          const loggedMediaAuditIds = new Set<string>();
+          for (const photo of finalPhotos) {
+            const mid = extractMediaIdFromUrl(photo.url);
+            if (mid && loggedMediaAuditIds.has(mid)) continue;
+            if (mid) loggedMediaAuditIds.add(mid);
+            if (!photo.validationSummary) continue;
+            const photoAuditAction =
+              photo.validationSummary.status === 'needs_review'
+                ? 'PHOTO_VALIDATION_NEEDS_REVIEW'
+                : 'PHOTO_VALIDATION_PASSED';
+            appendAuditLog(currentDb, {
+              actorId: 'system-media-validator',
+              actorName: 'Validator Teknis Foto CiGap',
+              actorRole: 'SYSTEM',
+              action: photoAuditAction,
+              targetType: 'media',
+              targetId: mid || prepared.id,
+              details: `Pemeriksaan foto bukti untuk laporan #${prepared.id}: ${photo.validationSummary.status}.`,
+              reason: photo.validationSummary.userMessage,
+              metadata: {
+                reportId: prepared.id,
+                mediaId: mid,
+                validationStatus: photo.validationSummary.status,
+                detectedMime: photo.validationSummary.detectedMime ?? null,
+                width: photo.validationSummary.width ?? null,
+                height: photo.validationSummary.height ?? null,
+                sizeBytes: photo.validationSummary.sizeBytes ?? null,
+                exifStatus: photo.validationSummary.exifStatus ?? 'absent',
+              },
+              ip: getClientIp(req),
+            });
+          }
+
+          if (duplicateAnalysis.candidates.length > 0) {
+            appendAuditLog(currentDb, {
+              actorId: 'system-duplicate-detector',
+              actorName: 'Detektor Laporan Serupa CiGap',
+              actorRole: 'SYSTEM',
+              action: 'DUPLICATE_CANDIDATES_DETECTED',
+              targetType: 'relation',
+              targetId: prepared.id,
+              details: `Ditemukan ${duplicateAnalysis.candidates.length} kandidat laporan serupa untuk #${prepared.id} (risiko: ${duplicateAnalysis.overallRisk}, skor tertinggi: ${duplicateAnalysis.topScore}/100).`,
+              reason: 'Pemeriksaan kemiripan spasial 250m & konten untuk tinjauan petugas',
+              metadata: {
+                reportId: prepared.id,
+                overallRisk: duplicateAnalysis.overallRisk,
+                topScore: duplicateAnalysis.topScore,
+                candidateCount: duplicateAnalysis.candidates.length,
+                candidateIds: duplicateAnalysis.candidates.map((c) => c.candidateReportId),
+              },
+              ip: getClientIp(req),
+            });
+          }
+
+          if (idempotencyKey) {
+            currentDb.idempotencyRecords = [
+              ...(currentDb.idempotencyRecords || []),
+              { key: idempotencyKey, reportId: prepared.id, createdAtMs: nowMs },
+            ];
+          }
+          await saveDatabaseUnified(currentDb);
+          db = currentDb;
+
+          return {
+            mode: 'created' as const,
+            prepared,
+            newNotification,
+            rawTrackingToken,
+          };
+        });
+      } catch (txErr) {
+        await cleanupPrePersistedInline();
+        throw txErr;
+      }
 
       if (result.mode === 'invalid_grant') {
+        await cleanupPrePersistedInline();
+        res.status(400).json({ error: result.error });
+        return;
+      }
+
+      if (result.mode === 'invalid_media') {
+        await cleanupPrePersistedInline();
         res.status(400).json({ error: result.error });
         return;
       }
 
       if (result.mode === 'conflict') {
+        await cleanupPrePersistedInline();
         res.status(409).json({
           error: `Konflik ID laporan #${result.officialId} terdeteksi. Silakan kirim ulang laporan Anda.`,
         });
@@ -4540,6 +5209,7 @@ export function createCigapServerApp(): express.Express {
       }
 
       if (result.mode === 'idempotent') {
+        await cleanupPrePersistedInline();
         res.status(200).json({
           report: sanitizeTrackingReport(result.prepared),
           notification: result.newNotification,
@@ -4699,7 +5369,18 @@ export function createCigapServerApp(): express.Express {
         });
       }
 
-      const outcome = await withDatabaseWriteLock(async () => {
+      const cleanupResolvedMedia = async () => {
+        if (prePersistedResolvedPhoto?.mediaRecord) {
+          await deletePrivateMediaObject(prePersistedResolvedPhoto.mediaRecord, getUploadsDir(), {
+            maxRetries: 1,
+            retryDelayMs: 50,
+          }).catch(() => {});
+        }
+      };
+
+      let outcome;
+      try {
+        outcome = await withDatabaseWriteLock(async () => {
         const currentDb = await loadDatabaseUnified();
         const idx = currentDb.reports.findIndex((r) => r.id === reportId);
         if (idx === -1) {
@@ -4984,6 +5665,33 @@ export function createCigapServerApp(): express.Express {
         }
 
         currentDb.notifications = [...createdNotifications, ...currentDb.notifications];
+
+        const isVerificationDecision =
+          status === 'diverifikasi' ||
+          status === 'dalam_peninjauan' ||
+          status === 'ditolak' ||
+          (existing.status === 'diterima' && status !== existing.status);
+
+        if (isVerificationDecision) {
+          appendAuditLog(currentDb, {
+            actorId: session.staffId,
+            actorName: session.fullName,
+            actorRole: session.role,
+            action: 'OFFICER_VERIFICATION_DECISION',
+            targetType: 'report',
+            targetId: updated.id,
+            details: `Keputusan verifikasi petugas pada #${updated.id}: status=${updated.status}${updated.verification?.fraudAction ? ` (${updated.verification.fraudAction})` : ''}.`,
+            reason: rejectionReason?.trim() || noteText,
+            metadata: {
+              reportId: updated.id,
+              fromStatus: existing.status,
+              toStatus: updated.status,
+              fraudAction: updated.verification?.fraudAction ?? null,
+            },
+            ip: getClientIp(req),
+          });
+        }
+
         appendAuditLog(currentDb, {
           actorId: session.staffId,
           actorName: session.fullName,
@@ -4992,35 +5700,52 @@ export function createCigapServerApp(): express.Express {
           targetType: 'report',
           targetId: updated.id,
           details: `Memperbarui laporan #${updated.id}: ${existing.status} -> ${updated.status}${updated.assignedStaffName ? ` (Petugas: ${updated.assignedStaffName})` : ''}.`,
+          reason: delayReason?.trim() || rejectionReason?.trim() || noteText,
+          metadata: {
+            reportId: updated.id,
+            fromStatus: existing.status,
+            toStatus: updated.status,
+            assignedDepartment: updated.assignedDepartment ?? null,
+            assignedStaffId: updated.assignedStaffId ?? null,
+          },
           ip: getClientIp(req),
         });
         await saveDatabaseUnified(currentDb);
         db = currentDb;
 
         return { status: 'ok' as const, updated, createdNotifications };
-      });
+        });
+      } catch (txErr) {
+        await cleanupResolvedMedia();
+        throw txErr;
+      }
 
       if (outcome.status === 'not_found') {
+        await cleanupResolvedMedia();
         res.status(404).json({ error: `Laporan #${reportId} tidak ditemukan.` });
         return;
       }
       if (outcome.status === 'forbidden_unassigned') {
+        await cleanupResolvedMedia();
         res.status(403).json({
           error: 'Akses ditolak. Anda hanya dapat memperbarui laporan yang ditugaskan kepada Anda.',
         });
         return;
       }
       if (outcome.status === 'invalid_assignee') {
+        await cleanupResolvedMedia();
         res.status(400).json({ error: 'Petugas yang ditugaskan tidak ditemukan atau tidak aktif.' });
         return;
       }
       if (outcome.status === 'invalid_media') {
+        await cleanupResolvedMedia();
         res.status(400).json({
           error: 'Media foto hasil tidak ditemukan pada penyimpanan internal.',
         });
         return;
       }
       if (outcome.status === 'forbidden_media_cross_report') {
+        await cleanupResolvedMedia();
         res.status(403).json({
           error: 'Media foto ini sudah terhubung dengan laporan lain dan tidak dapat digunakan ulang.',
         });
@@ -5052,6 +5777,465 @@ export function createCigapServerApp(): express.Express {
       res.status(500).json({ error: 'Gagal memperbarui status laporan.' });
     }
   });
+
+  // Modul B: Review duplicate candidate / confirm primary-supporting relation (VERIFIKATOR, ADMIN_POSKO, SUPER_ADMIN)
+  // NEVER auto-deletes reports, NEVER auto-merges citizen tickets, NEVER modifies tracking tokens, NEVER adds upvotes.
+  app.post(
+    '/api/admin/reports/:id/relations',
+    requireStaffAuth('canVerify'),
+    async (req: Request, res: Response) => {
+      try {
+        const session = (req as Request & { staffSession: StoredAdminSession }).staffSession;
+        const reportId = req.params.id;
+        const body = req.body as {
+          action?: unknown;
+          relatedReportId?: unknown;
+          primaryReportId?: unknown;
+          reason?: unknown;
+        };
+
+        const action = typeof body?.action === 'string' ? body.action.trim() : '';
+        const relatedReportId =
+          typeof body?.relatedReportId === 'string' ? body.relatedReportId.trim() : '';
+        const requestedPrimaryId =
+          typeof body?.primaryReportId === 'string' && body.primaryReportId.trim()
+            ? body.primaryReportId.trim()
+            : undefined;
+        const safeReason =
+          typeof body?.reason === 'string' && body.reason.trim()
+            ? body.reason.trim().slice(0, 300)
+            : undefined;
+
+        const validActions = new Set([
+          'mark_related',
+          'confirm_supporting',
+          'mark_not_duplicate',
+          'unlink_relation',
+        ]);
+        if (!validActions.has(action)) {
+          res.status(400).json({ error: 'Aksi relasi laporan tidak valid.' });
+          return;
+        }
+        if (!relatedReportId) {
+          res.status(400).json({ error: 'ID laporan terkait (relatedReportId) wajib diisi.' });
+          return;
+        }
+        if (relatedReportId === reportId) {
+          res.status(400).json({ error: 'Laporan tidak dapat dihubungkan dengan dirinya sendiri.' });
+          return;
+        }
+        if (
+          action === 'confirm_supporting' &&
+          requestedPrimaryId &&
+          requestedPrimaryId !== reportId &&
+          requestedPrimaryId !== relatedReportId
+        ) {
+          res.status(400).json({
+            error: 'Laporan utama harus merupakan salah satu dari kedua laporan yang ditinjau.',
+          });
+          return;
+        }
+
+        const outcome = await withDatabaseWriteLock(async () => {
+          const currentDb = await loadDatabaseUnified();
+          const idxA = currentDb.reports.findIndex((r) => r.id === reportId);
+          const idxB = currentDb.reports.findIndex((r) => r.id === relatedReportId);
+          if (idxA === -1 || idxB === -1) {
+            return { status: 'not_found' as const };
+          }
+
+          const reportA = currentDb.reports[idxA];
+          const reportB = currentDb.reports[idxB];
+          const nowIso = new Date().toISOString();
+
+          const upsertCandidateReview = (
+            owner: StoredReportItem,
+            other: StoredReportItem,
+            reviewStatus: 'confirmed_related' | 'not_duplicate' | 'unlinked'
+          ): DuplicateAnalysisResult | undefined => {
+            const existingAnalysis = owner.duplicateAnalysis;
+            if (!existingAnalysis) {
+              if (reviewStatus === 'unlinked') return undefined;
+              const dist = Math.round(
+                calculateDistanceMeters(
+                  owner.coordinates.lat,
+                  owner.coordinates.lng,
+                  other.coordinates.lat,
+                  other.coordinates.lng
+                )
+              );
+              return {
+                overallRisk: reviewStatus === 'confirmed_related' ? 'medium' : 'low',
+                topScore: reviewStatus === 'confirmed_related' ? 60 : 0,
+                radiusMeters: 250,
+                checkedAt: nowIso,
+                candidates: [
+                  {
+                    candidateReportId: other.id,
+                    candidateTitle: other.title,
+                    candidateCategory: other.category,
+                    candidateSubtype: other.subtype,
+                    candidateStatus: other.status,
+                    candidateCreatedAt: other.createdAt,
+                    candidateCreatedAtIso: other.createdAtIso,
+                    distanceMeters: Number.isFinite(dist) ? dist : 0,
+                    similarityScore: 60,
+                    riskLevel: 'medium',
+                    matchReasons: ['Ditinjau manual oleh petugas posko.'],
+                    indicators: {
+                      withinRadius250m: Number.isFinite(dist) ? dist <= 250 : false,
+                      distanceScore: 0,
+                      categoryMatch: owner.category === other.category,
+                      categoryFamilyMatch: owner.category === other.category,
+                      subtypeMatch: false,
+                      titleSimilarity: 0,
+                      descriptionSimilarity: 0,
+                      sharedFacilityKeywords: [],
+                      timeDeltaHours: null,
+                      candidateCompleted: other.status === 'selesai',
+                    },
+                    checkedAt: nowIso,
+                    reviewStatus,
+                    reviewedBy: session.fullName,
+                    reviewedAt: nowIso,
+                    reviewNote: safeReason,
+                  },
+                ],
+              };
+            }
+
+            let found = false;
+            const nextCandidates = existingAnalysis.candidates.map((cand) => {
+              if (cand.candidateReportId !== other.id) return cand;
+              found = true;
+              return {
+                ...cand,
+                reviewStatus,
+                reviewedBy: session.fullName,
+                reviewedAt: nowIso,
+                reviewNote: safeReason,
+              };
+            });
+
+            if (!found && reviewStatus !== 'unlinked') {
+              const dist = Math.round(
+                calculateDistanceMeters(
+                  owner.coordinates.lat,
+                  owner.coordinates.lng,
+                  other.coordinates.lat,
+                  other.coordinates.lng
+                )
+              );
+              nextCandidates.push({
+                candidateReportId: other.id,
+                candidateTitle: other.title,
+                candidateCategory: other.category,
+                candidateSubtype: other.subtype,
+                candidateStatus: other.status,
+                candidateCreatedAt: other.createdAt,
+                candidateCreatedAtIso: other.createdAtIso,
+                distanceMeters: Number.isFinite(dist) ? dist : 0,
+                similarityScore: 55,
+                riskLevel: 'medium',
+                matchReasons: ['Ditinjau manual oleh petugas posko.'],
+                indicators: {
+                  withinRadius250m: Number.isFinite(dist) ? dist <= 250 : false,
+                  distanceScore: 0,
+                  categoryMatch: owner.category === other.category,
+                  categoryFamilyMatch: owner.category === other.category,
+                  subtypeMatch: false,
+                  titleSimilarity: 0,
+                  descriptionSimilarity: 0,
+                  sharedFacilityKeywords: [],
+                  timeDeltaHours: null,
+                  candidateCompleted: other.status === 'selesai',
+                },
+                checkedAt: nowIso,
+                reviewStatus,
+                reviewedBy: session.fullName,
+                reviewedAt: nowIso,
+                reviewNote: safeReason,
+              });
+            }
+
+            return {
+              ...existingAnalysis,
+              candidates: nextCandidates,
+            };
+          };
+
+          const baseRelation = (rep: StoredReportItem): ReportRelationInfo => ({
+            relationRole: rep.reportRelation?.relationRole ?? null,
+            primaryReportId: rep.primaryReportId ?? rep.reportRelation?.primaryReportId ?? null,
+            supportingReportIds: Array.isArray(rep.reportRelation?.supportingReportIds)
+              ? [...rep.reportRelation!.supportingReportIds]
+              : [],
+            relationStatus: rep.reportRelation?.relationStatus ?? 'none',
+            relationUpdatedAt: rep.reportRelation?.relationUpdatedAt,
+            relationUpdatedBy: rep.reportRelation?.relationUpdatedBy,
+            relationReason: rep.reportRelation?.relationReason,
+          });
+
+          let nextA: StoredReportItem = { ...reportA };
+          let nextB: StoredReportItem = { ...reportB };
+          let auditAction = 'REPORT_RELATION_CREATED';
+          let primaryReportIdForMeta: string | null = null;
+          let supportingCountForMeta = 0;
+
+          if (action === 'mark_related') {
+            const relA = baseRelation(reportA);
+            const relB = baseRelation(reportB);
+            nextA.duplicateAnalysis = upsertCandidateReview(reportA, reportB, 'confirmed_related');
+            nextB.duplicateAnalysis = upsertCandidateReview(reportB, reportA, 'confirmed_related');
+            nextA.reportRelation = {
+              ...relA,
+              relationStatus:
+                relA.relationStatus === 'confirmed_supporting'
+                  ? 'confirmed_supporting'
+                  : 'related_pending',
+              relationUpdatedAt: nowIso,
+              relationUpdatedBy: session.fullName,
+              relationReason: safeReason || 'Ditandai laporan terkait oleh petugas',
+            };
+            nextB.reportRelation = {
+              ...relB,
+              relationStatus:
+                relB.relationStatus === 'confirmed_supporting'
+                  ? 'confirmed_supporting'
+                  : 'related_pending',
+              relationUpdatedAt: nowIso,
+              relationUpdatedBy: session.fullName,
+              relationReason: safeReason || 'Ditandai laporan terkait oleh petugas',
+            };
+            auditAction = 'REPORT_RELATION_CREATED';
+          } else if (action === 'confirm_supporting') {
+            const primaryId = requestedPrimaryId || relatedReportId;
+            const primaryOrig = primaryId === reportA.id ? reportA : reportB;
+            const supportingOrig = primaryId === reportA.id ? reportB : reportA;
+
+            if (primaryOrig.status === 'ditolak' || supportingOrig.status === 'ditolak') {
+              return {
+                status: 'invalid_state' as const,
+                error: 'Laporan yang berstatus ditolak tidak dapat dikonfirmasi sebagai relasi aktif.',
+              };
+            }
+
+            if (
+              primaryOrig.reportRelation?.relationStatus === 'confirmed_supporting' &&
+              primaryOrig.primaryReportId &&
+              primaryOrig.primaryReportId !== supportingOrig.id
+            ) {
+              return {
+                status: 'conflict_chain' as const,
+                error: `Laporan #${primaryOrig.id} saat ini berstatus laporan pendukung dari #${primaryOrig.primaryReportId}. Batalkan relasi tersebut terlebih dahulu.`,
+              };
+            }
+
+            const existingChildrenOnSupporting = (
+              supportingOrig.reportRelation?.supportingReportIds || []
+            ).filter((id) => id !== primaryOrig.id);
+            if (existingChildrenOnSupporting.length > 0) {
+              return {
+                status: 'conflict_chain' as const,
+                error: `Laporan #${supportingOrig.id} sudah menjadi laporan utama bagi ${existingChildrenOnSupporting.length} laporan pendukung lain.`,
+              };
+            }
+
+            const relPrimary = baseRelation(primaryOrig);
+            const nextSupportingIds = Array.from(
+              new Set([
+                ...relPrimary.supportingReportIds.filter((id) => id !== primaryOrig.id),
+                supportingOrig.id,
+              ])
+            );
+
+            const updatedPrimary: StoredReportItem = {
+              ...primaryOrig,
+              primaryReportId: null,
+              supportingReportCount: nextSupportingIds.length,
+              duplicateAnalysis: upsertCandidateReview(primaryOrig, supportingOrig, 'confirmed_related'),
+              reportRelation: {
+                relationRole: 'primary',
+                primaryReportId: null,
+                supportingReportIds: nextSupportingIds,
+                relationStatus: 'confirmed_supporting',
+                relationUpdatedAt: nowIso,
+                relationUpdatedBy: session.fullName,
+                relationReason: safeReason || 'Dikonfirmasi sebagai laporan utama',
+              },
+            };
+
+            const updatedSupporting: StoredReportItem = {
+              ...supportingOrig,
+              primaryReportId: primaryOrig.id,
+              supportingReportCount: 0,
+              duplicateAnalysis: upsertCandidateReview(supportingOrig, primaryOrig, 'confirmed_related'),
+              reportRelation: {
+                relationRole: 'supporting',
+                primaryReportId: primaryOrig.id,
+                supportingReportIds: [],
+                relationStatus: 'confirmed_supporting',
+                relationUpdatedAt: nowIso,
+                relationUpdatedBy: session.fullName,
+                relationReason: safeReason || `Dikonfirmasi sebagai laporan pendukung #${primaryOrig.id}`,
+              },
+            };
+
+            nextA = updatedPrimary.id === reportA.id ? updatedPrimary : updatedSupporting;
+            nextB = updatedPrimary.id === reportB.id ? updatedPrimary : updatedSupporting;
+            auditAction = 'REPORT_RELATION_CONFIRMED';
+            primaryReportIdForMeta = updatedPrimary.id;
+            supportingCountForMeta = nextSupportingIds.length;
+          } else {
+            // mark_not_duplicate or unlink_relation: cleanly detach any relation between A and B
+            const candidateStatus = action === 'mark_not_duplicate' ? 'not_duplicate' : 'unlinked';
+            const relA = baseRelation(reportA);
+            const relB = baseRelation(reportB);
+
+            const nextSupportingA = relA.supportingReportIds.filter((id) => id !== reportB.id);
+            const nextSupportingB = relB.supportingReportIds.filter((id) => id !== reportA.id);
+            const nextPrimaryA = relA.primaryReportId === reportB.id ? null : relA.primaryReportId;
+            const nextPrimaryB = relB.primaryReportId === reportA.id ? null : relB.primaryReportId;
+
+            const buildDetachedState = (
+              prev: ReportRelationInfo,
+              remainingSupporting: string[],
+              remainingPrimary: string | null | undefined
+            ): ReportRelationInfo => {
+              if (remainingSupporting.length > 0) {
+                return {
+                  relationRole: 'primary',
+                  primaryReportId: null,
+                  supportingReportIds: remainingSupporting,
+                  relationStatus: 'confirmed_supporting',
+                  relationUpdatedAt: nowIso,
+                  relationUpdatedBy: session.fullName,
+                  relationReason: safeReason || prev.relationReason,
+                };
+              }
+              if (remainingPrimary) {
+                return {
+                  relationRole: 'supporting',
+                  primaryReportId: remainingPrimary,
+                  supportingReportIds: [],
+                  relationStatus: 'confirmed_supporting',
+                  relationUpdatedAt: nowIso,
+                  relationUpdatedBy: session.fullName,
+                  relationReason: safeReason || prev.relationReason,
+                };
+              }
+              return {
+                relationRole: null,
+                primaryReportId: null,
+                supportingReportIds: [],
+                relationStatus: action === 'mark_not_duplicate' ? 'not_duplicate' : 'none',
+                relationUpdatedAt: nowIso,
+                relationUpdatedBy: session.fullName,
+                relationReason:
+                  safeReason ||
+                  (action === 'mark_not_duplicate'
+                    ? 'Ditandai bukan duplikat oleh petugas'
+                    : 'Relasi laporan dibatalkan oleh petugas'),
+              };
+            };
+
+            nextA = {
+              ...reportA,
+              primaryReportId: nextPrimaryA ?? null,
+              supportingReportCount: nextSupportingA.length,
+              duplicateAnalysis: upsertCandidateReview(reportA, reportB, candidateStatus),
+              reportRelation: buildDetachedState(relA, nextSupportingA, nextPrimaryA),
+            };
+            nextB = {
+              ...reportB,
+              primaryReportId: nextPrimaryB ?? null,
+              supportingReportCount: nextSupportingB.length,
+              duplicateAnalysis: upsertCandidateReview(reportB, reportA, candidateStatus),
+              reportRelation: buildDetachedState(relB, nextSupportingB, nextPrimaryB),
+            };
+            auditAction =
+              action === 'mark_not_duplicate'
+                ? 'REPORT_RELATION_NOT_DUPLICATE'
+                : 'REPORT_RELATION_CANCELLED';
+            supportingCountForMeta = Math.max(nextSupportingA.length, nextSupportingB.length);
+          }
+
+          currentDb.reports[idxA] = nextA;
+          currentDb.reports[idxB] = nextB;
+
+          appendAuditLog(currentDb, {
+            actorId: session.staffId,
+            actorName: session.fullName,
+            actorRole: session.role,
+            action: auditAction,
+            targetType: 'relation',
+            targetId: reportA.id,
+            details: `Aksi relasi laporan (${action}) antara #${reportA.id} dan #${reportB.id}${primaryReportIdForMeta ? ` (Utama: #${primaryReportIdForMeta})` : ''}.`,
+            reason: safeReason || `Tindakan petugas posko: ${action}`,
+            metadata: {
+              reportId: reportA.id,
+              relatedReportId: reportB.id,
+              relationAction: action,
+              primaryReportId: primaryReportIdForMeta,
+              supportingReportCount: supportingCountForMeta,
+            },
+            ip: getClientIp(req),
+          });
+
+          await saveDatabaseUnified(currentDb);
+          db = currentDb;
+
+          return {
+            status: 'ok' as const,
+            report: nextA,
+            relatedReport: nextB,
+            allReports: currentDb.reports,
+          };
+        });
+
+        if (outcome.status === 'not_found') {
+          res.status(404).json({ error: 'Salah satu atau kedua laporan tidak ditemukan.' });
+          return;
+        }
+        if (outcome.status === 'invalid_state') {
+          res.status(400).json({ error: outcome.error });
+          return;
+        }
+        if (outcome.status === 'conflict_chain') {
+          res.status(409).json({ error: outcome.error });
+          return;
+        }
+
+        const reqOrigins = getAllowedOrigins(req);
+        if (!isReportQuarantinedOrRejected(outcome.report)) {
+          broadcastEvent('report_updated', {
+            report: sanitizePublicReport(outcome.report, {
+              allowedOrigins: reqOrigins,
+              allReports: outcome.allReports,
+            }),
+            notifications: [],
+          });
+        }
+        if (!isReportQuarantinedOrRejected(outcome.relatedReport)) {
+          broadcastEvent('report_updated', {
+            report: sanitizePublicReport(outcome.relatedReport, {
+              allowedOrigins: reqOrigins,
+              allReports: outcome.allReports,
+            }),
+            notifications: [],
+          });
+        }
+
+        res.json({
+          report: sanitizeStaffReport(outcome.report),
+          relatedReport: sanitizeStaffReport(outcome.relatedReport),
+        });
+      } catch (err) {
+        console.error('Review report relation error:', err);
+        res.status(500).json({ error: 'Gagal memperbarui relasi laporan.' });
+      }
+    }
+  );
 
   // Update report fields (EditReportModal - SUPER_ADMIN & ADMIN_POSKO only)
   // Strictly validates an allowlist of editable fields (zero `{ ...existing, ...body }` mass assignment).
@@ -5236,7 +6420,20 @@ export function createCigapServerApp(): express.Express {
           )
         : null;
 
-      const outcome = await withDatabaseWriteLock(async () => {
+      const cleanupEditMedia = async () => {
+        if (prePersistedEditPhotos?.createdMediaRecords?.length) {
+          for (const rec of prePersistedEditPhotos.createdMediaRecords) {
+            await deletePrivateMediaObject(rec, getUploadsDir(), {
+              maxRetries: 1,
+              retryDelayMs: 50,
+            }).catch(() => {});
+          }
+        }
+      };
+
+      let outcome;
+      try {
+        outcome = await withDatabaseWriteLock(async () => {
         const currentDb = await loadDatabaseUnified();
         const idx = currentDb.reports.findIndex((r) => r.id === reportId);
         if (idx === -1) {
@@ -5411,6 +6608,12 @@ export function createCigapServerApp(): express.Express {
           feedback: existing.feedback,
           upvotes: existing.upvotes,
           verification: existing.verification,
+          photoValidationSummary:
+            prePersistedEditPhotos?.photoValidationSummary ?? existing.photoValidationSummary,
+          duplicateAnalysis: existing.duplicateAnalysis,
+          reportRelation: existing.reportRelation,
+          supportingReportCount: existing.supportingReportCount,
+          primaryReportId: existing.primaryReportId,
         };
 
         if (prePersistedEditPhotos && prePersistedEditPhotos.createdMediaRecords.length > 0) {
@@ -5484,19 +6687,26 @@ export function createCigapServerApp(): express.Express {
         await saveDatabaseUnified(currentDb);
         db = currentDb;
         return { status: 'ok' as const, prepared };
-      });
+        });
+      } catch (txErr) {
+        await cleanupEditMedia();
+        throw txErr;
+      }
 
       if (outcome.status === 'not_found') {
+        await cleanupEditMedia();
         res.status(404).json({ error: `Laporan #${reportId} tidak ditemukan.` });
         return;
       }
       if (outcome.status === 'invalid_media') {
+        await cleanupEditMedia();
         res.status(400).json({
           error: 'Media foto hasil tidak ditemukan pada penyimpanan internal.',
         });
         return;
       }
       if (outcome.status === 'forbidden_media_cross_report') {
+        await cleanupEditMedia();
         res.status(403).json({
           error: 'Media foto ini sudah terhubung dengan laporan lain dan tidak dapat digunakan ulang.',
         });

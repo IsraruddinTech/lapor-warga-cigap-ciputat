@@ -54,7 +54,7 @@ export const INITIAL_REPORTS: ReportItem[] = [
       trustScore: 94,
       isSuspectedFake: false,
       verdict: 'valid',
-      reasons: ['Koordinat GPS valid di Jl. Dewi Sartika Ciputat', 'Foto bukti otentik', 'Narasi detail & bebas spam'],
+      reasons: ['Koordinat GPS valid di Jl. Dewi Sartika Ciputat', 'Foto bukti lolos pemeriksaan teknis', 'Narasi detail & bebas spam'],
       checks: {
         gpsRadiusValid: true,
         photoAuthenticity: true,

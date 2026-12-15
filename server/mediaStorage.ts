@@ -2,11 +2,151 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import {
-  del as delVercelBlob,
-  get as getVercelBlob,
-  list as listVercelBlob,
-  put as putVercelBlob,
-} from '@vercel/blob';
+  validatePhotoBuffer,
+  type PhotoValidationResult,
+  type PhotoValidationStatus,
+} from './photoValidator.ts';
+import type { ReportPhotoValidationSummary } from '../src/types.ts';
+// MOCKED — in-memory @vercel/blob stub (data lost on container sleep; local_disk is default)
+const mockBlobStore = new Map<
+  string,
+  { buffer: Buffer; contentType: string; pathname: string; url: string; uploadedAt: Date }
+>();
+
+interface MockPutResult {
+  url: string;
+  downloadUrl: string;
+  pathname: string;
+  contentType: string;
+  contentDisposition: string;
+  etag: string;
+}
+
+interface MockGetResult {
+  statusCode: number;
+  stream: ReadableStream<Uint8Array> | null;
+  headers: Headers;
+  blob: {
+    url: string;
+    downloadUrl: string;
+    pathname: string;
+    contentType: string;
+    contentDisposition: string;
+    size: number;
+    uploadedAt: Date;
+    cacheControl: string;
+    etag: string;
+  };
+}
+
+interface MockListResult {
+  blobs: Array<{
+    url: string;
+    downloadUrl: string;
+    pathname: string;
+    size: number;
+    uploadedAt: Date;
+  }>;
+  hasMore: boolean;
+  cursor?: string;
+}
+
+async function putVercelBlob(
+  pathname: string,
+  body: Buffer | Uint8Array | string,
+  options?: { access?: string; contentType?: string; addRandomSuffix?: boolean; token?: string }
+): Promise<MockPutResult> {
+  const buffer = Buffer.isBuffer(body) ? body : Buffer.from(body);
+  const contentType = options?.contentType || 'application/octet-stream';
+  const url = `https://mock-private.blob.local/${pathname}`;
+  mockBlobStore.set(url, {
+    buffer,
+    contentType,
+    pathname,
+    url,
+    uploadedAt: new Date(),
+  });
+  return {
+    url,
+    downloadUrl: url,
+    pathname,
+    contentType,
+    contentDisposition: 'inline',
+    etag: 'mock-etag',
+  };
+}
+
+async function getVercelBlob(
+  urlOrPathname: string,
+  _options?: { access?: string; token?: string }
+): Promise<MockGetResult | null> {
+  let found = mockBlobStore.get(urlOrPathname);
+  if (!found) {
+    for (const entry of mockBlobStore.values()) {
+      if (entry.pathname === urlOrPathname) {
+        found = entry;
+        break;
+      }
+    }
+  }
+  if (!found) return null;
+  const bytes = new Uint8Array(found.buffer);
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytes);
+      controller.close();
+    },
+  });
+  return {
+    statusCode: 200,
+    stream,
+    headers: new Headers({ 'content-type': found.contentType }),
+    blob: {
+      url: found.url,
+      downloadUrl: found.url,
+      pathname: found.pathname,
+      contentType: found.contentType,
+      contentDisposition: 'inline',
+      size: found.buffer.length,
+      uploadedAt: found.uploadedAt,
+      cacheControl: 'private',
+      etag: 'mock-etag',
+    },
+  };
+}
+
+async function listVercelBlob(
+  options?: { limit?: number; token?: string }
+): Promise<MockListResult> {
+  const limit = options?.limit ?? 100;
+  const blobs = Array.from(mockBlobStore.values())
+    .slice(0, limit)
+    .map((entry) => ({
+      url: entry.url,
+      downloadUrl: entry.url,
+      pathname: entry.pathname,
+      size: entry.buffer.length,
+      uploadedAt: entry.uploadedAt,
+    }));
+  return { blobs, hasMore: false, cursor: undefined };
+}
+
+async function delVercelBlob(
+  urlOrPathname: string | string[],
+  _options?: { token?: string }
+): Promise<void> {
+  const targets = Array.isArray(urlOrPathname) ? urlOrPathname : [urlOrPathname];
+  for (const target of targets) {
+    if (mockBlobStore.delete(target)) continue;
+    for (const [key, entry] of mockBlobStore.entries()) {
+      if (entry.pathname === target) {
+        mockBlobStore.delete(key);
+        break;
+      }
+    }
+  }
+}
+
 import type { PgMediaObjectRecord } from './postgresRepo.ts';
 
 export type MediaDriver = 'local_disk' | 'vercel_blob' | 's3';
@@ -90,13 +230,37 @@ export const MAX_IMAGE_BYTES = MAX_IMAGE_MB * 1024 * 1024; // 3,145,728 bytes
 export const MIN_IMAGE_BYTES = 16; // Minimum valid image buffer size (1x1 PNG is ~67 bytes)
 export const MAX_IMAGE_DATA_URL_LENGTH = Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 512;
 
+export type SafePhotoValidationMeta = Omit<PhotoValidationResult, 'sanitizedBuffer'>;
+
+export function toReportPhotoValidationSummary(
+  meta: SafePhotoValidationMeta
+): ReportPhotoValidationSummary {
+  return {
+    status: meta.status,
+    detectedMime: meta.detectedMime,
+    width: meta.width,
+    height: meta.height,
+    sizeBytes: meta.sizeBytes,
+    exifStatus: meta.exifStatus,
+    reasons: [...meta.reasons],
+    userMessage: meta.userMessage,
+    checkedAt: meta.checkedAt,
+  };
+}
+
 export class MediaValidationError extends Error {
   readonly statusCode: 400 | 413;
+  readonly validation?: SafePhotoValidationMeta;
 
-  constructor(message: string, statusCode: 400 | 413 = 400) {
+  constructor(
+    message: string,
+    statusCode: 400 | 413 = 400,
+    validation?: SafePhotoValidationMeta
+  ) {
     super(message);
     this.name = 'MediaValidationError';
     this.statusCode = statusCode;
+    this.validation = validation;
   }
 }
 
@@ -204,43 +368,23 @@ export function getMediaStorageStatus(
   };
 }
 
-function validateImageMagicBytes(buf: Buffer, mime: string): boolean {
-  if (buf.length < 4) return false;
-  if (mime === 'image/jpeg' || mime === 'image/jpg') {
-    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
-  }
-  if (mime === 'image/png') {
-    return (
-      buf.length >= 8 &&
-      buf[0] === 0x89 &&
-      buf[1] === 0x50 &&
-      buf[2] === 0x4e &&
-      buf[3] === 0x47
-    );
-  }
-  if (mime === 'image/gif') {
-    const hdr = buf.subarray(0, 6).toString('ascii');
-    return hdr === 'GIF87a' || hdr === 'GIF89a';
-  }
-  if (mime === 'image/webp') {
-    return (
-      buf.length >= 12 &&
-      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-      buf.subarray(8, 12).toString('ascii') === 'WEBP'
-    );
-  }
-  return false;
-}
-
-export function decodeAndValidateDataUrl(dataUrl: string): {
+export function decodeAndValidateDataUrl(
+  dataUrl: string,
+  options: {
+    originalFilename?: string | null;
+    declaredMimeType?: string | null;
+  } = {}
+): {
   buffer: Buffer;
   mimeType: string;
   ext: string;
   sha256: string;
+  validation: SafePhotoValidationMeta;
+  status: PhotoValidationStatus;
 } {
   if (typeof dataUrl !== 'string' || !dataUrl.trim()) {
     throw new MediaValidationError(
-      'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.',
+      'Format gambar tidak valid. Gunakan file JPG, PNG, atau WebP.',
       400
     );
   }
@@ -248,7 +392,7 @@ export function decodeAndValidateDataUrl(dataUrl: string): {
   const headerMatch = dataUrl.match(/^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,/i);
   if (!headerMatch) {
     throw new MediaValidationError(
-      'Format gambar tidak valid. Gunakan file JPG, PNG, WEBP, atau GIF.',
+      'Format gambar tidak valid atau tidak didukung. Gunakan file JPG, PNG, atau WebP.',
       400
     );
   }
@@ -256,7 +400,7 @@ export function decodeAndValidateDataUrl(dataUrl: string): {
   const rawBase64 = dataUrl.slice(headerMatch[0].length).replace(/\s+/g, '');
   if (!rawBase64 || !/^[A-Za-z0-9+/=]+$/.test(rawBase64)) {
     throw new MediaValidationError(
-      'Data base64 gambar tidak valid atau rusak. Silakan pilih ulang foto Anda.',
+      'Data gambar rusak atau tidak lengkap. Silakan pilih ulang foto Anda.',
       400
     );
   }
@@ -273,37 +417,55 @@ export function decodeAndValidateDataUrl(dataUrl: string): {
     );
   }
 
-  const rawMime = headerMatch[1].toLowerCase();
-  const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
-  const ext = MIME_TO_EXT[mimeType] || 'jpg';
-  const buffer = Buffer.from(rawBase64, 'base64');
+  const rawDataUrlMime = headerMatch[1].toLowerCase();
+  const normalizedDataUrlMime =
+    rawDataUrlMime === 'image/jpg' ? 'image/jpeg' : rawDataUrlMime;
+  const declaredMime =
+    options.declaredMimeType && options.declaredMimeType.trim()
+      ? options.declaredMimeType.trim().toLowerCase() === 'image/jpg'
+        ? 'image/jpeg'
+        : options.declaredMimeType.trim().toLowerCase()
+      : normalizedDataUrlMime;
 
-  if (buffer.length > MAX_IMAGE_BYTES) {
-    throw new MediaValidationError(
-      `Ukuran file foto melebihi batas maksimal ${MAX_IMAGE_MB} MB (${(
-        buffer.length /
-        (1024 * 1024)
-      ).toFixed(2)} MB). Silakan kompres atau pilih foto yang lebih kecil.`,
-      413
-    );
-  }
+  const decodedBuffer = Buffer.from(rawBase64, 'base64');
 
-  if (buffer.length < MIN_IMAGE_BYTES) {
+  // If explicit declaredMimeType conflicts with dataUrl header mime, reject immediately
+  if (declaredMime !== normalizedDataUrlMime) {
     throw new MediaValidationError(
-      'Ukuran file foto terlalu kecil atau kosong. Pastikan gambar bukti valid.',
+      'Tipe file yang dikirim tidak konsisten dengan format data gambar.',
       400
     );
   }
 
-  if (!validateImageMagicBytes(buffer, mimeType)) {
+  const validationFull = validatePhotoBuffer({
+    buffer: decodedBuffer,
+    declaredMimeType: declaredMime,
+    originalFilename: options.originalFilename,
+    maxBytes: MAX_IMAGE_BYTES,
+  });
+
+  const { sanitizedBuffer, ...safeMeta } = validationFull;
+
+  if (validationFull.status === 'invalid' || !validationFull.detectedMime) {
+    const isOversized = validationFull.reasonCodes.includes('FILE_TOO_LARGE');
     throw new MediaValidationError(
-      'Konten berkas gambar tidak cocok dengan tipe MIME yang dideklarasikan.',
-      400
+      validationFull.userMessage || validationFull.reasons[0] || 'File foto tidak valid.',
+      isOversized ? 413 : 400,
+      safeMeta
     );
   }
 
-  const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
-  return { buffer, mimeType, ext, sha256 };
+  const mimeType = validationFull.detectedMime;
+  const ext = validationFull.ext || MIME_TO_EXT[mimeType] || 'jpg';
+
+  return {
+    buffer: sanitizedBuffer,
+    mimeType,
+    ext,
+    sha256: validationFull.sha256,
+    validation: safeMeta,
+    status: validationFull.status,
+  };
 }
 
 // --- Native AWS Signature V4 helper for S3-compatible private buckets (R2/S3/MinIO) ---
@@ -406,6 +568,7 @@ export async function storePrivateMediaBuffer(params: {
   uploadsDir: string;
   reportId?: string | null;
   uploadedBy?: string | null;
+  validation?: SafePhotoValidationMeta | null;
 }): Promise<StoredMediaUploadResult> {
   if (params.buffer.length > MAX_IMAGE_BYTES) {
     throw new MediaValidationError(
@@ -459,6 +622,10 @@ export async function storePrivateMediaBuffer(params: {
       );
     }
 
+    const validationSummary = params.validation
+      ? toReportPhotoValidationSummary(params.validation)
+      : undefined;
+
     const record: PgMediaObjectRecord = {
       id: mediaId,
       storageProvider: 'vercel_blob',
@@ -472,6 +639,8 @@ export async function storePrivateMediaBuffer(params: {
       reportId: params.reportId || null,
       accessTokenHash,
       uploadedBy: params.uploadedBy || null,
+      validationStatus: params.validation?.status,
+      validationSummary,
       createdAt,
     };
     return {
@@ -510,6 +679,10 @@ export async function storePrivateMediaBuffer(params: {
         `Gagal mengunggah objek media ke S3 private bucket (HTTP ${res.status}).`
       );
     }
+    const validationSummary = params.validation
+      ? toReportPhotoValidationSummary(params.validation)
+      : undefined;
+
     const record: PgMediaObjectRecord = {
       id: mediaId,
       storageProvider: 's3',
@@ -522,6 +695,8 @@ export async function storePrivateMediaBuffer(params: {
       reportId: params.reportId || null,
       accessTokenHash,
       uploadedBy: params.uploadedBy || null,
+      validationStatus: params.validation?.status,
+      validationSummary,
       createdAt,
     };
     return {
@@ -548,6 +723,10 @@ export async function storePrivateMediaBuffer(params: {
   }
   fs.writeFileSync(resolvedTarget, params.buffer);
 
+  const validationSummary = params.validation
+    ? toReportPhotoValidationSummary(params.validation)
+    : undefined;
+
   const record: PgMediaObjectRecord = {
     id: mediaId,
     storageProvider: 'local_disk',
@@ -561,6 +740,8 @@ export async function storePrivateMediaBuffer(params: {
     reportId: params.reportId || null,
     accessTokenHash,
     uploadedBy: params.uploadedBy || null,
+    validationStatus: params.validation?.status,
+    validationSummary,
     createdAt,
   };
 

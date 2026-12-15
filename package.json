@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "start": "node server.ts",
+    "start": "tsx server.ts",
     "generate:static-manifest": "tsx scripts/generate-static-assets-manifest.ts",
     "build": "vite build && tsx scripts/generate-static-assets-manifest.ts && esbuild api/_entry.ts --bundle --platform=node --format=esm --target=node22 --packages=external --outfile=api/index.js",
     "build:api": "esbuild api/_entry.ts --bundle --platform=node --format=esm --target=node22 --packages=external --outfile=api/index.js",
@@ -30,7 +30,10 @@
     "test:public-serializer": "tsx scripts/test-public-report-serializer.ts",
     "test:whatsapp-share": "tsx scripts/test-whatsapp-share.ts",
     "test:email-otp-refactor": "tsx scripts/test-email-otp-and-wa-removal.ts",
-    "test:contact-phone-bundle": "tsx scripts/test-contact-phone-and-bundle.ts"
+    "test:contact-phone-bundle": "tsx scripts/test-contact-phone-and-bundle.ts",
+    "test:antifraud-photo": "tsx scripts/test-antifraud-photo-validation.ts",
+    "test:antifraud-duplicates": "tsx scripts/test-antifraud-duplicates.ts",
+    "test:antifraud-audit": "tsx scripts/test-antifraud-audit-and-migration.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
@@ -39,7 +42,6 @@
     "@types/leaflet": "^1.9.22",
     "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.23.1",
-    "@vercel/blob": "^2.9.0",
     "@vitejs/plugin-react": "^5.0.4",
     "canvas-confetti": "^1.9.4",
     "dotenv": "^17.2.3",

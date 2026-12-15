@@ -27,6 +27,10 @@ import {
   Flag,
   History,
   Loader2,
+  Link2,
+  Unlink,
+  Camera,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   ReportItem,
@@ -36,12 +40,14 @@ import {
   ThemeAccent,
   UrgencyLevel,
 } from '../types';
-import { STATUS_LABELS } from '../data/cigapConstants';
+import { CATEGORY_LABELS, STATUS_LABELS } from '../data/cigapConstants';
 import { handleImageFallback } from '../utils/imageFallback';
 import {
   uploadAdminPhoto,
   isAdminAuthError,
   revealReportContactOnServer,
+  reviewReportRelation,
+  ReportRelationAction,
 } from '../utils/cigapApi';
 import { hasStaffPermission, STAFF_ROLE_DEFINITIONS } from '../utils/rbac';
 import { AntiFraudInfoModal } from './AntiFraudInfoModal';
@@ -85,6 +91,7 @@ interface AdminDashboardProps {
   onUpdateReport?: (report: ReportItem) => void;
   onDeleteReport?: (reportId: string, reason?: string) => void;
   onResetReports?: () => void;
+  onRefreshReports?: () => void;
   onLockAdmin?: () => void;
   onAuthError?: (message?: string) => void;
   elderlyMode?: boolean;
@@ -125,6 +132,7 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
   onUpdateReport,
   onDeleteReport,
   onResetReports,
+  onRefreshReports,
   onLockAdmin,
   onAuthError,
   elderlyMode,
@@ -190,6 +198,9 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
   const [revealedPhoneMap, setRevealedPhoneMap] = useState<Record<string, string | null>>({});
   const [revealingPhone, setRevealingPhone] = useState(false);
   const [revealError, setRevealError] = useState('');
+  const [relationBusyKey, setRelationBusyKey] = useState<string | null>(null);
+  const [relationError, setRelationError] = useState('');
+  const [relationReason, setRelationReason] = useState('');
 
   const syncFormWithReport = (r: ReportItem) => {
     const nextStatusMap: Record<ReportStatus, ReportStatus> = {
@@ -313,6 +324,41 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
       }
     } finally {
       setRevealingPhone(false);
+    }
+  };
+
+  const handleReviewRelation = async (
+    action: ReportRelationAction,
+    relatedReportId: string,
+    primaryReportId?: string
+  ) => {
+    if (!activeReport || !canVerify) return;
+    const key = `${action}:${relatedReportId}:${primaryReportId || ''}`;
+    setRelationBusyKey(key);
+    setRelationError('');
+    try {
+      const result = await reviewReportRelation(activeReport.id, {
+        action,
+        relatedReportId,
+        primaryReportId,
+        reason: relationReason.trim() || undefined,
+      });
+      setRelationReason('');
+      setSuccessToast(
+        result.message ||
+          `Relasi laporan #${activeReport.id} ↔ #${relatedReportId} berhasil diperbarui & dicatat di log audit.`
+      );
+      setTimeout(() => setSuccessToast(''), 4000);
+      onRefreshReports?.();
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Gagal memperbarui relasi laporan terkait.';
+      setRelationError(msg);
+      if (isAdminAuthError(err)) {
+        onAuthError?.(msg);
+      }
+    } finally {
+      setRelationBusyKey(null);
     }
   };
 
@@ -810,9 +856,9 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
 
                     <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-0.5">
-                      <span className="text-[10px] text-slate-400 font-bold uppercase block">2. Integritas Foto</span>
+                      <span className="text-[10px] text-slate-400 font-bold uppercase block">2. Validasi Teknis Foto</span>
                       <span className={`font-bold flex items-center gap-1 ${activeVerification.checks.photoAuthenticity ? themeColors.textAccent : 'text-amber-600'}`}>
-                        {activeVerification.checks.photoAuthenticity ? '✓ Foto Otentik' : '⚠ Perlu Verifikasi Visual'}
+                        {activeVerification.checks.photoAuthenticity ? '✓ Valid Secara Teknis' : '⚠ Perlu Pemeriksaan Petugas'}
                       </span>
                     </div>
 
@@ -935,6 +981,357 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                           Klarifikasi via WhatsApp
                         </a>
                       )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Modul A: Ringkasan Validasi Teknis Foto Bukti */}
+              {(activeReport.photoValidationSummary ||
+                (activeReport.photos && activeReport.photos.some((p) => p.validationSummary || p.validationStatus))) && (
+                <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Camera size={16} className={themeColors.textAccent} />
+                      <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                        Pemeriksaan Teknis Foto Bukti (Backend)
+                      </h3>
+                    </div>
+                    {activeReport.photoValidationSummary && (
+                      <span
+                        className={`px-2.5 py-0.5 rounded-lg text-[11px] font-bold border ${
+                          activeReport.photoValidationSummary.status === 'valid'
+                            ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                            : activeReport.photoValidationSummary.status === 'needs_review'
+                            ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                            : 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                        }`}
+                      >
+                        {activeReport.photoValidationSummary.status === 'valid'
+                          ? 'Lolos Pemeriksaan Teknis'
+                          : activeReport.photoValidationSummary.status === 'needs_review'
+                          ? 'Perlu Pemeriksaan Petugas'
+                          : 'Ditolak Validasi Teknis'}
+                      </span>
+                    )}
+                  </div>
+
+                  {activeReport.photoValidationSummary && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                      <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                        <span className="text-[10px] text-slate-400 uppercase block font-bold">Format MIME</span>
+                        <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                          {activeReport.photoValidationSummary.detectedMime || '—'}
+                        </span>
+                      </div>
+                      <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                        <span className="text-[10px] text-slate-400 uppercase block font-bold">Dimensi</span>
+                        <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                          {activeReport.photoValidationSummary.width && activeReport.photoValidationSummary.height
+                            ? `${activeReport.photoValidationSummary.width}×${activeReport.photoValidationSummary.height} px`
+                            : '—'}
+                        </span>
+                      </div>
+                      <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                        <span className="text-[10px] text-slate-400 uppercase block font-bold">Ukuran</span>
+                        <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                          {typeof activeReport.photoValidationSummary.sizeBytes === 'number'
+                            ? `${Math.max(1, Math.round(activeReport.photoValidationSummary.sizeBytes / 1024))} KB`
+                            : '—'}
+                        </span>
+                      </div>
+                      <div className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                        <span className="text-[10px] text-slate-400 uppercase block font-bold">Status Metadata</span>
+                        <span className="font-semibold text-slate-800 dark:text-slate-200">
+                          {activeReport.photoValidationSummary.exifStatus === 'present'
+                            ? 'EXIF/GPS dibersihkan'
+                            : activeReport.photoValidationSummary.exifStatus === 'incomplete'
+                            ? 'EXIF parsial (aman)'
+                            : 'Tanpa EXIF (valid)'}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {activeReport.photoValidationSummary?.userMessage && (
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                      {activeReport.photoValidationSummary.userMessage} — Catatan: pemeriksaan teknis memastikan struktur berkas gambar valid, bukan bukti keaslian kejadian di lapangan.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Modul B: Smart Duplicate Detection & Manajemen Relasi Laporan */}
+              {(activeReport.duplicateAnalysis ||
+                activeReport.reportRelation ||
+                (activeReport.supportingReportCount ?? 0) > 0 ||
+                activeReport.primaryReportId) && (
+                <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Link2 size={16} className={themeColors.textAccent} />
+                      <div>
+                        <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                          Deteksi Laporan Serupa &amp; Relasi Tiket (Radius {activeReport.duplicateAnalysis?.radiusMeters || 250} m)
+                        </h3>
+                        <p className="text-[11px] text-slate-500">
+                          Tiket warga tetap terpisah secara permanen; petugas dapat menetapkan laporan utama &amp; pendukung.
+                        </p>
+                      </div>
+                    </div>
+                    {activeReport.duplicateAnalysis && (
+                      <span
+                        className={`px-2.5 py-0.5 rounded-lg text-[11px] font-black border uppercase ${
+                          activeReport.duplicateAnalysis.overallRisk === 'high'
+                            ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-800'
+                            : activeReport.duplicateAnalysis.overallRisk === 'medium'
+                            ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-800'
+                            : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                        }`}
+                      >
+                        Risiko Duplikasi: {activeReport.duplicateAnalysis.overallRisk} ({activeReport.duplicateAnalysis.topScore}%)
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Active Relation Status Banner */}
+                  {(activeReport.reportRelation ||
+                    (activeReport.supportingReportCount ?? 0) > 0 ||
+                    activeReport.primaryReportId) && (
+                    <div className="p-3 rounded-xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 text-xs space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-slate-900 dark:text-white">
+                        <span>
+                          {activeReport.primaryReportId
+                            ? `Terhubung sebagai Laporan Pendukung dari #${activeReport.primaryReportId}`
+                            : (activeReport.supportingReportCount ?? 0) > 0
+                            ? `Laporan Utama dengan ${activeReport.supportingReportCount} Laporan Pendukung Terkonfirmasi`
+                            : activeReport.reportRelation?.relationStatus === 'related_pending'
+                            ? 'Ditandai Terkait (Menunggu Konfirmasi Utama/Pendukung)'
+                            : activeReport.reportRelation?.relationStatus === 'not_duplicate'
+                            ? 'Ditandai Bukan Duplikat oleh Petugas'
+                            : 'Status Relasi Aktif'}
+                        </span>
+                        {activeReport.reportRelation?.relationUpdatedBy && (
+                          <span className="text-[10px] font-normal text-slate-500">
+                            Oleh: {activeReport.reportRelation.relationUpdatedBy}
+                          </span>
+                        )}
+                      </div>
+                      {activeReport.reportRelation?.supportingReportIds &&
+                        activeReport.reportRelation.supportingReportIds.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px] text-slate-600 dark:text-slate-300">
+                            <span>Tiket pendukung:</span>
+                            {activeReport.reportRelation.supportingReportIds.map((sid) => (
+                              <button
+                                key={sid}
+                                type="button"
+                                onClick={() => {
+                                  const match = reports.find((item) => item.id === sid);
+                                  if (match) {
+                                    setSelectedReportId(match.id);
+                                    syncFormWithReport(match);
+                                  }
+                                }}
+                                className="px-2 py-0.5 rounded-md font-mono font-bold bg-white dark:bg-slate-900 border border-sky-200 dark:border-sky-800 text-sky-700 dark:text-sky-300 hover:underline"
+                              >
+                                #{sid}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      {activeReport.reportRelation?.relationReason && (
+                        <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                          Catatan relasi: {activeReport.reportRelation.relationReason}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {relationError && (
+                    <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-semibold flex items-center gap-2">
+                      <AlertTriangle size={14} />
+                      <span>{relationError}</span>
+                    </div>
+                  )}
+
+                  {activeReport.duplicateAnalysis && activeReport.duplicateAnalysis.candidates.length > 0 ? (
+                    <div className="space-y-2.5">
+                      {canVerify && (
+                        <input
+                          type="text"
+                          value={relationReason}
+                          onChange={(e) => setRelationReason(e.target.value)}
+                          placeholder="Catatan alasan petugas untuk relasi / bukan duplikat (opsional)..."
+                          className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+                        />
+                      )}
+
+                      {activeReport.duplicateAnalysis.candidates.map((cand) => {
+                        const isLinkedPair =
+                          cand.reviewStatus === 'confirmed_related' ||
+                          activeReport.primaryReportId === cand.candidateReportId ||
+                          Boolean(
+                            activeReport.reportRelation?.supportingReportIds?.includes(
+                              cand.candidateReportId
+                            )
+                          );
+
+                        return (
+                          <div
+                            key={cand.candidateReportId}
+                            className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-2"
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div className="space-y-0.5 min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const match = reports.find(
+                                        (item) => item.id === cand.candidateReportId
+                                      );
+                                      if (match) {
+                                        setSelectedReportId(match.id);
+                                        syncFormWithReport(match);
+                                      }
+                                    }}
+                                    className={`font-mono text-xs font-bold ${themeColors.textAccent} hover:underline`}
+                                  >
+                                    #{cand.candidateReportId}
+                                  </button>
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200">
+                                    {cand.distanceMeters} m
+                                  </span>
+                                  <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                                    {CATEGORY_LABELS[cand.candidateCategory]?.label || cand.candidateCategory}
+                                  </span>
+                                  <span
+                                    className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${
+                                      cand.riskLevel === 'high'
+                                        ? 'bg-rose-100 text-rose-800 border-rose-300 dark:bg-rose-950/60 dark:text-rose-300'
+                                        : cand.riskLevel === 'medium'
+                                        ? 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950/60 dark:text-amber-300'
+                                        : 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300'
+                                    }`}
+                                  >
+                                    {cand.riskLevel.toUpperCase()} ({cand.similarityScore}%)
+                                  </span>
+                                  <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                                    {cand.reviewStatus === 'confirmed_related'
+                                      ? 'Terkait'
+                                      : cand.reviewStatus === 'not_duplicate'
+                                      ? 'Bukan Duplikat'
+                                      : cand.reviewStatus === 'unlinked'
+                                      ? 'Relasi Dibatalkan'
+                                      : 'Menunggu Tinjauan'}
+                                  </span>
+                                </div>
+                                <div className="text-xs font-bold text-slate-900 dark:text-white line-clamp-1">
+                                  {cand.candidateTitle}
+                                </div>
+                              </div>
+                              <span className="text-[10px] text-slate-400">
+                                {cand.candidateCreatedAt}
+                              </span>
+                            </div>
+
+                            {cand.matchReasons.length > 0 && (
+                              <ul className="list-disc list-inside text-[11px] text-slate-600 dark:text-slate-300 space-y-0.5">
+                                {cand.matchReasons.map((reason, idx) => (
+                                  <li key={idx}>{reason}</li>
+                                ))}
+                              </ul>
+                            )}
+
+                            <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500">
+                              <span>
+                                Judul: {cand.indicators.titleSimilarity}% • Deskripsi: {cand.indicators.descriptionSimilarity}%
+                              </span>
+                              {cand.indicators.sharedFacilityKeywords.length > 0 && (
+                                <span>
+                                  • Kata kunci: {cand.indicators.sharedFacilityKeywords.join(', ')}
+                                </span>
+                              )}
+                            </div>
+
+                            {canVerify && (
+                              <div className="pt-1 flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={relationBusyKey !== null}
+                                  onClick={() =>
+                                    handleReviewRelation('mark_related', cand.candidateReportId)
+                                  }
+                                  className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-sky-50 hover:bg-sky-100 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800 disabled:opacity-50"
+                                >
+                                  Tandai Terkait
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={relationBusyKey !== null}
+                                  onClick={() =>
+                                    handleReviewRelation(
+                                      'confirm_supporting',
+                                      cand.candidateReportId,
+                                      activeReport.id
+                                    )
+                                  }
+                                  className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 disabled:opacity-50"
+                                >
+                                  Jadikan Utama (#{activeReport.id})
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={relationBusyKey !== null}
+                                  onClick={() =>
+                                    handleReviewRelation(
+                                      'confirm_supporting',
+                                      cand.candidateReportId,
+                                      cand.candidateReportId
+                                    )
+                                  }
+                                  className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 disabled:opacity-50"
+                                >
+                                  Jadikan Pendukung (#{cand.candidateReportId} Utama)
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={relationBusyKey !== null}
+                                  onClick={() =>
+                                    handleReviewRelation(
+                                      'mark_not_duplicate',
+                                      cand.candidateReportId
+                                    )
+                                  }
+                                  className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 disabled:opacity-50"
+                                >
+                                  Bukan Duplikat
+                                </button>
+                                {isLinkedPair && (
+                                  <button
+                                    type="button"
+                                    disabled={relationBusyKey !== null}
+                                    onClick={() =>
+                                      handleReviewRelation(
+                                        'unlink_relation',
+                                        cand.candidateReportId
+                                      )
+                                    }
+                                    className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 inline-flex items-center gap-1 disabled:opacity-50"
+                                  >
+                                    <Unlink size={11} />
+                                    Batalkan Relasi
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="text-xs text-slate-500 dark:text-slate-400">
+                      Tidak ditemukan kandidat laporan serupa dalam radius {activeReport.duplicateAnalysis?.radiusMeters || 250} m.
                     </div>
                   )}
                 </div>
@@ -1280,7 +1677,11 @@ export const AdminVerificationDashboard: React.FC<AdminDashboardProps> = ({
                                     const uploaded = await uploadAdminPhoto(
                                       reader.result,
                                       'Bukti penyelesaian petugas',
-                                      activeReport.id
+                                      activeReport.id,
+                                      {
+                                        originalFilename: file.name,
+                                        declaredMimeType: file.type || undefined,
+                                      }
                                     );
                                     setResolvedPhotoUrl(uploaded.url);
                                   } catch (err) {

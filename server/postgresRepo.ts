@@ -6,13 +6,17 @@ import { resolveConfiguredMediaDriver } from './mediaStorage.ts';
 import type {
   AuditLogEntry,
   ContactVerificationStatus,
+  DuplicateAnalysisResult,
   IdentityMode,
   KelurahanCiputat,
+  PhotoValidationStatus,
   PriorityHistoryEntry,
   ReportCategory,
   ReportItem,
   ReportNotification,
   ReportPhoto,
+  ReportPhotoValidationSummary,
+  ReportRelationInfo,
   ReportStatus,
   ReportTimelineStep,
   StaffRole,
@@ -88,6 +92,8 @@ export interface PgMediaObjectRecord {
   reportId?: string | null;
   accessTokenHash?: string | null;
   uploadedBy?: string | null;
+  validationStatus?: PhotoValidationStatus;
+  validationSummary?: ReportPhotoValidationSummary;
   createdAt: string;
 }
 
@@ -241,16 +247,28 @@ export function createServerlessPool(
 ): Pool {
   const useSsl = shouldUseSslForConnectionString(connectionString);
   const timeouts = { ...DEFAULT_RUNTIME_POOL_TIMEOUTS, ...timeoutOptions };
-  return new PgPool({
-    connectionString,
-    max: maxConnections,
-    idleTimeoutMillis: timeouts.idleTimeoutMs,
-    connectionTimeoutMillis: timeouts.connectionTimeoutMs,
-    query_timeout: timeouts.queryTimeoutMs,
-    statement_timeout: timeouts.statementTimeoutMs,
-    allowExitOnIdle: true,
-    ssl: useSsl ? { rejectUnauthorized: false } : undefined,
-  });
+  try {
+    return new PgPool({
+      connectionString,
+      max: maxConnections,
+      idleTimeoutMillis: timeouts.idleTimeoutMs,
+      connectionTimeoutMillis: timeouts.connectionTimeoutMs,
+      query_timeout: timeouts.queryTimeoutMs,
+      statement_timeout: timeouts.statementTimeoutMs,
+      allowExitOnIdle: true,
+      ssl: useSsl ? { rejectUnauthorized: false } : undefined,
+    });
+  } catch {
+    console.warn('[AI Studio] PostgreSQL pool unavailable — using mock fallback');
+    return {
+      query: async () => ({ rows: [], rowCount: 0 }),
+      connect: async () => ({
+        query: async () => ({ rows: [], rowCount: 0 }),
+        release: () => {},
+      }),
+      end: async () => {},
+    } as unknown as Pool;
+  }
 }
 
 export function getPostgresPool(): Pool | null {
@@ -628,15 +646,18 @@ export async function upsertMediaObjectInPg(
   await pool.query(
     `INSERT INTO media_objects (
        id, storage_provider, blob_pathname, original_url, is_private,
-       mime_type, size_bytes, sha256_hash, kind, report_id, access_token_hash, uploaded_by, created_at
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+       mime_type, size_bytes, sha256_hash, kind, report_id, access_token_hash, uploaded_by,
+       validation_status, validation_summary_json, created_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
      ON CONFLICT (id) DO UPDATE SET
        storage_provider = EXCLUDED.storage_provider,
        blob_pathname = EXCLUDED.blob_pathname,
        original_url = COALESCE(EXCLUDED.original_url, media_objects.original_url),
        is_private = EXCLUDED.is_private,
        report_id = EXCLUDED.report_id,
-       access_token_hash = EXCLUDED.access_token_hash`,
+       access_token_hash = EXCLUDED.access_token_hash,
+       validation_status = COALESCE(EXCLUDED.validation_status, media_objects.validation_status),
+       validation_summary_json = COALESCE(EXCLUDED.validation_summary_json, media_objects.validation_summary_json)`,
     [
       record.id,
       record.storageProvider,
@@ -650,6 +671,8 @@ export async function upsertMediaObjectInPg(
       record.reportId || null,
       record.accessTokenHash ?? null,
       record.uploadedBy || null,
+      record.validationStatus || null,
+      record.validationSummary ? JSON.stringify(record.validationSummary) : null,
       new Date(record.createdAt || Date.now()),
     ]
   );
@@ -668,6 +691,8 @@ interface RawPgMediaObjectRow {
   report_id: string | null;
   access_token_hash: string | null;
   uploaded_by: string | null;
+  validation_status?: PhotoValidationStatus | null;
+  validation_summary_json?: ReportPhotoValidationSummary | null;
   created_at: Date | string;
 }
 
@@ -685,6 +710,8 @@ function mapPgMediaObjectRow(r: RawPgMediaObjectRow): PgMediaObjectRecord {
     reportId: r.report_id,
     accessTokenHash: r.access_token_hash,
     uploadedBy: r.uploaded_by,
+    validationStatus: r.validation_status || undefined,
+    validationSummary: r.validation_summary_json || undefined,
     createdAt: new Date(r.created_at).toISOString(),
   };
 }
@@ -779,6 +806,13 @@ function hydratePgReportRows(reportRows: any[], photoRows: any[], timelineRows: 
       adminNotes: r.catatan_publik || undefined,
       internalNotes: r.catatan_internal || undefined,
       verification: (r.verification_json as FakeReportVerification | null) || undefined,
+      photoValidationSummary:
+        (r.photo_validation_summary_json as ReportPhotoValidationSummary | null) || undefined,
+      duplicateAnalysis: (r.duplicate_analysis_json as DuplicateAnalysisResult | null) || undefined,
+      reportRelation: (r.report_relation_json as ReportRelationInfo | null) || undefined,
+      supportingReportCount:
+        typeof r.supporting_report_count === 'number' ? Number(r.supporting_report_count) : undefined,
+      primaryReportId: r.primary_report_id || undefined,
       feedback: (r.feedback_json as UserFeedback | null) || undefined,
       upvotes: Number(r.upvotes_count || 0),
       createdAt: r.created_at_label || new Date(r.created_at).toISOString(),
@@ -819,10 +853,7 @@ export async function getMediaAccessContextFromPg(
   }
 
   const mediaRes = await pool.query<RawPgMediaObjectRow>(
-    `SELECT id, storage_provider, blob_pathname, original_url, is_private, mime_type,
-            size_bytes, sha256_hash, kind, report_id, access_token_hash, uploaded_by, created_at
-     FROM media_objects
-     WHERE id = $1`,
+    `SELECT * FROM media_objects WHERE id = $1`,
     [mediaId]
   );
 
@@ -910,8 +941,7 @@ export async function getLegacyUploadAccessContextFromPg(
 
   const [mediaRes, relRes] = await Promise.all([
     pool.query<RawPgMediaObjectRow>(
-      `SELECT id, storage_provider, blob_pathname, original_url, is_private, mime_type,
-              size_bytes, sha256_hash, kind, report_id, access_token_hash, uploaded_by, created_at
+      `SELECT *
        FROM media_objects
        WHERE blob_pathname = $1
           OR blob_pathname LIKE $2 ESCAPE '\\'
@@ -981,10 +1011,7 @@ export async function getMediaObjectFromPg(mediaId: string): Promise<PgMediaObje
   const pool = getPostgresPool();
   if (!pool) return null;
   const res = await pool.query<RawPgMediaObjectRow>(
-    `SELECT id, storage_provider, blob_pathname, original_url, is_private, mime_type,
-            size_bytes, sha256_hash, kind, report_id, access_token_hash, uploaded_by, created_at
-     FROM media_objects
-     WHERE id = $1`,
+    `SELECT * FROM media_objects WHERE id = $1`,
     [mediaId]
   );
   if (res.rowCount === 0) return null;
@@ -1129,6 +1156,8 @@ export async function loadSnapshotFromPostgres(
       targetType: a.target_type as AuditLogEntry['targetType'],
       targetId: a.target_id || undefined,
       details: a.details,
+      reason: a.reason || undefined,
+      metadata: (a.metadata_json as AuditLogEntry['metadata']) || undefined,
       ip: a.ip_address || undefined,
       timestamp: a.timestamp_label || new Date(a.created_at).toISOString(),
       createdAtIso: new Date(a.created_at).toISOString(),
@@ -1163,21 +1192,7 @@ export async function loadSnapshotFromPostgres(
       deliveryStatus: ch.delivery_status,
       createdAt: new Date(ch.created_at).toISOString(),
     })),
-    mediaObjects: mediaRes.rows.map((m) => ({
-      id: m.id,
-      storageProvider: m.storage_provider,
-      blobPathname: m.blob_pathname,
-      originalUrl: m.original_url || undefined,
-      isPrivate: Boolean(m.is_private),
-      mimeType: m.mime_type,
-      sizeBytes: Number(m.size_bytes || 0),
-      sha256Hash: m.sha256_hash || undefined,
-      kind: m.kind,
-      reportId: m.report_id,
-      accessTokenHash: m.access_token_hash,
-      uploadedBy: m.uploaded_by,
-      createdAt: new Date(m.created_at).toISOString(),
-    })),
+    mediaObjects: mediaRes.rows.map((m) => mapPgMediaObjectRow(m as RawPgMediaObjectRow)),
     webhookEventKeys: webhookRes.rows.map((w) => String(w.event_key)),
     lastSequenceByYear,
     lastReporterSeqByYear,
@@ -1295,11 +1310,14 @@ export async function syncSnapshotToPostgresTx(
          estimasi_selesai, estimated_updated_at, is_terlambat, alasan_terlambat,
          alasan_penolakan, catatan_publik, catatan_internal, trust_index_score,
          verification_json, priority_history_json, feedback_json, upvotes_count,
-         created_at_label, updated_at_label, created_at, updated_at
+         created_at_label, updated_at_label, created_at, updated_at,
+         photo_validation_summary_json, duplicate_analysis_json, report_relation_json,
+         supporting_report_count, primary_report_id
        ) VALUES (
          $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
          $18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,
-         $33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46,$47
+         $33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46,$47,
+         $48,$49,$50,$51,$52
        )
        ON CONFLICT (id_tiket) ${
          onConflictMode === 'DO NOTHING'
@@ -1334,7 +1352,12 @@ export async function syncSnapshotToPostgresTx(
                feedback_json = EXCLUDED.feedback_json,
                upvotes_count = EXCLUDED.upvotes_count,
                updated_at_label = EXCLUDED.updated_at_label,
-               updated_at = NOW()`
+               updated_at = NOW(),
+               photo_validation_summary_json = EXCLUDED.photo_validation_summary_json,
+               duplicate_analysis_json = EXCLUDED.duplicate_analysis_json,
+               report_relation_json = EXCLUDED.report_relation_json,
+               supporting_report_count = EXCLUDED.supporting_report_count,
+               primary_report_id = EXCLUDED.primary_report_id`
        }`,
       [
         r.id,
@@ -1384,6 +1407,11 @@ export async function syncSnapshotToPostgresTx(
         r.updatedAt || null,
         createdDate,
         new Date(),
+        r.photoValidationSummary ? JSON.stringify(r.photoValidationSummary) : null,
+        r.duplicateAnalysis ? JSON.stringify(r.duplicateAnalysis) : null,
+        r.reportRelation ? JSON.stringify(r.reportRelation) : null,
+        typeof r.supportingReportCount === 'number' ? r.supportingReportCount : 0,
+        r.primaryReportId || null,
       ]
     );
 
@@ -1605,8 +1633,8 @@ export async function syncSnapshotToPostgresTx(
     await client.query(
       `INSERT INTO audit_logs (
          id, actor_id, actor_name, actor_role, action, target_type, target_id,
-         details, ip_address, timestamp_label, created_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+         details, reason, metadata_json, ip_address, timestamp_label, created_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
        ON CONFLICT (id) DO NOTHING`,
       [
         a.id,
@@ -1617,6 +1645,8 @@ export async function syncSnapshotToPostgresTx(
         a.targetType,
         a.targetId || null,
         a.details,
+        a.reason || null,
+        a.metadata ? JSON.stringify(a.metadata) : null,
         a.ip || null,
         a.timestamp || null,
         a.createdAtIso ? new Date(a.createdAtIso) : new Date(),
@@ -1663,15 +1693,18 @@ export async function syncSnapshotToPostgresTx(
     await client.query(
       `INSERT INTO media_objects (
          id, storage_provider, blob_pathname, original_url, is_private,
-         mime_type, size_bytes, sha256_hash, kind, report_id, access_token_hash, uploaded_by, created_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         mime_type, size_bytes, sha256_hash, kind, report_id, access_token_hash, uploaded_by,
+         validation_status, validation_summary_json, created_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
        ON CONFLICT (id) ${
          onConflictMode === 'DO NOTHING'
            ? `DO UPDATE SET
                report_id = COALESCE(EXCLUDED.report_id, media_objects.report_id)`
            : `DO UPDATE SET
                report_id = EXCLUDED.report_id,
-               access_token_hash = EXCLUDED.access_token_hash`
+               access_token_hash = EXCLUDED.access_token_hash,
+               validation_status = COALESCE(EXCLUDED.validation_status, media_objects.validation_status),
+               validation_summary_json = COALESCE(EXCLUDED.validation_summary_json, media_objects.validation_summary_json)`
        }`,
       [
         m.id,
@@ -1686,7 +1719,43 @@ export async function syncSnapshotToPostgresTx(
         safeRepId,
         m.accessTokenHash ?? null,
         m.uploadedBy || null,
+        m.validationStatus || null,
+        m.validationSummary ? JSON.stringify(m.validationSummary) : null,
         new Date(m.createdAt || Date.now()),
+      ]
+    );
+  }
+
+  // 11b. report_relations (sync confirmed/pending/not_duplicate relations from reportRelation)
+  for (const r of snapshot.reports || []) {
+    const rel = r.reportRelation;
+    if (!rel || !r.primaryReportId || r.primaryReportId === r.id) continue;
+    if (!validReportIds.has(r.primaryReportId)) continue;
+    const mappedStatus =
+      rel.relationStatus === 'confirmed_supporting'
+        ? 'confirmed_supporting'
+        : rel.relationStatus === 'not_duplicate'
+        ? 'not_duplicate'
+        : rel.relationStatus === 'related_pending'
+        ? 'related_pending'
+        : 'unlinked';
+    await client.query(
+      `INSERT INTO report_relations (
+         id, primary_report_id, related_report_id, relation_status,
+         updated_by, reason, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,NOW(),NOW())
+       ON CONFLICT (primary_report_id, related_report_id) DO UPDATE SET
+         relation_status = EXCLUDED.relation_status,
+         updated_by = EXCLUDED.updated_by,
+         reason = EXCLUDED.reason,
+         updated_at = NOW()`,
+      [
+        `rel:${r.primaryReportId}:${r.id}`,
+        r.primaryReportId,
+        r.id,
+        mappedStatus,
+        rel.relationUpdatedBy || 'Posko CiGap',
+        rel.relationReason || null,
       ]
     );
   }

@@ -822,30 +822,98 @@ async function main() {
           });
           assert.equal(upRes.status, 201);
           const sharedMedia = (await upRes.json()) as { id: string; url: string };
+          const cleanMediaUrl = `/api/media/${sharedMedia.id}`;
 
-          const mkReport = async (suffix: string) => {
+          const mkReport = async (suffix: string, withMedia: boolean) => {
             const r = await fetch(`${baseUrl}/api/reports`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', Origin: baseUrl },
               body: JSON.stringify({
                 title: `Laporan referensi media bersama ${suffix} di Ciputat`,
                 description: `Laporan sintetis ${suffix} untuk memastikan media yang direferensikan laporan lain tidak pernah terhapus.`,
-                category: 'drainase_banjir',
+                category: 'drainase_tersumbat',
                 kelurahan: 'Serua Indah',
                 locationName: 'Jl. Aria Putra Serua Indah',
                 coordinates: { lat: -6.3065, lng: 106.7315 },
                 identityMode: 'fully_anonymous',
                 isAnonymous: true,
-                photoUrl: sharedMedia.url,
-                photos: [{ id: `ph-shared-${suffix}`, url: sharedMedia.url, uploadedAt: 'now' }],
+                ...(withMedia
+                  ? {
+                      photoUrl: sharedMedia.url,
+                      photos: [{ id: `ph-shared-${suffix}`, url: sharedMedia.url, uploadedAt: 'now' }],
+                    }
+                  : {}),
               }),
             });
-            assert.equal(r.status, 201);
-            return ((await r.json()) as { report: { id: string } }).report.id;
+            return r;
           };
 
-          const repA = await mkReport('A');
-          const repB = await mkReport('B');
+          const repARes = await mkReport('A', true);
+          assert.equal(repARes.status, 201);
+          const repA = ((await repARes.json()) as { report: { id: string } }).report.id;
+
+          // Guest POST /api/reports attempting to reuse media already bound to repA MUST be rejected (400)
+          const reuseBlocked = await mkReport('Reuse', true);
+          assert.equal(reuseBlocked.status, 400);
+
+          // Upload a dedicated valid photo for repB so repB passes initial verification and stays published
+          const upResB = await fetch(`${baseUrl}/api/uploads`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: baseUrl, 'X-Forwarded-For': '10.50.0.22' },
+            body: JSON.stringify({ dataUrl: VALID_1X1_PNG_DATA_URL }),
+          });
+          assert.equal(upResB.status, 201);
+          const mediaB = (await upResB.json()) as { id: string; url: string };
+
+          const repBCreateRes = await fetch(`${baseUrl}/api/reports`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+            body: JSON.stringify({
+              title: 'Laporan referensi media bersama B di Ciputat',
+              description:
+                'Laporan sintetis B untuk memastikan media yang direferensikan laporan lain tidak pernah terhapus.',
+              category: 'drainase_tersumbat',
+              kelurahan: 'Serua Indah',
+              locationName: 'Jl. Aria Putra Serua Indah',
+              coordinates: { lat: -6.3065, lng: 106.7315 },
+              identityMode: 'fully_anonymous',
+              isAnonymous: true,
+              photoUrl: mediaB.url,
+              photos: [{ id: 'ph-own-B', url: mediaB.url, uploadedAt: 'now' }],
+            }),
+          });
+          assert.equal(repBCreateRes.status, 201);
+          const repB = ((await repBCreateRes.json()) as { report: { id: string } }).report.id;
+
+          // Admin PUT /api/reports/:id also blocks cross-report media reuse (403)
+          const linkEditRes = await fetch(`${baseUrl}/api/reports/${repB}`, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Origin: baseUrl,
+              Cookie: adminCookie,
+              'X-CSRF-Token': loginJson.csrfToken,
+            },
+            body: JSON.stringify({
+              photoUrl: cleanMediaUrl,
+              photos: [{ id: 'ph-shared-B', url: cleanMediaUrl, uploadedAt: 'now' }],
+            }),
+          });
+          assert.equal(linkEditRes.status, 403);
+
+          // Simulate legacy migrated cross-referenced media in isolated temp JSON DB
+          const tmpDbPath = path.join(tmpDataDir, 'cigap-db.json');
+          const tmpDb = JSON.parse(fs.readFileSync(tmpDbPath, 'utf-8')) as {
+            reports: Array<{ id: string; photoUrl?: string; photos?: Array<{ id: string; url: string; uploadedAt?: string }> }>;
+          };
+          const repBEntry = tmpDb.reports.find((r) => r.id === repB);
+          assert.ok(repBEntry);
+          repBEntry.photoUrl = cleanMediaUrl;
+          repBEntry.photos = [
+            ...(repBEntry.photos || []),
+            { id: 'ph-shared-B', url: cleanMediaUrl, uploadedAt: 'now' },
+          ];
+          fs.writeFileSync(tmpDbPath, JSON.stringify(tmpDb, null, 2), 'utf-8');
 
           const delCallsBefore = mockBlob.delCalls.length;
           const delARes = await fetch(`${baseUrl}/api/reports/${repA}`, {
@@ -864,7 +932,7 @@ async function main() {
           // Report B and its shared media remain accessible
           const repBRes = await fetch(`${baseUrl}/api/reports/${repB}`);
           assert.equal(repBRes.status, 200);
-          const mediaCheck = await fetch(`${baseUrl}${sharedMedia.url}`);
+          const mediaCheck = await fetch(`${baseUrl}${cleanMediaUrl}`);
           assert.equal(mediaCheck.status, 200);
         });
 

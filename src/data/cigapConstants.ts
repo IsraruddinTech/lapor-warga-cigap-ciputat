@@ -330,7 +330,7 @@ export const INITIAL_REPORTS: ReportItem[] = [
       verdict: 'valid',
       reasons: [
         'Koordinat GPS valid di Jl. Dewi Sartika Ciputat',
-        'Foto bukti otentik',
+        'Foto bukti lolos pemeriksaan teknis',
         'Narasi detail & bebas spam',
       ],
       checks: {

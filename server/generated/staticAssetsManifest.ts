@@ -21,9 +21,15 @@ export interface StaticAssetsManifest {
 export const STATIC_ASSETS_MANIFEST: StaticAssetsManifest = {
   version: 1,
   generated: true,
-  generatedAt: "2026-12-14T15:29:00.753Z",
+  generatedAt: "2026-12-15T02:59:48.346Z",
   sourceDir: "dist/assets/images",
   entries: [
+  {
+    "fileName": "cigap-mascot-email.png",
+    "publicPath": "/assets/images/cigap-mascot-email.png",
+    "sizeBytes": 763127,
+    "sha256": "97cfaa90de7aa74229c3eda091d2ab15ccf1e07a0c5eeefae379b177f08d8ad4"
+  },
   {
     "fileName": "cigap_logo.jpg",
     "publicPath": "/assets/images/cigap_logo.jpg",

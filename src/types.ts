@@ -30,11 +30,28 @@ export type KelurahanCiputat =
   | 'Sawah'
   | 'Jombang';
 
+export type PhotoValidationStatus = 'valid' | 'needs_review' | 'invalid';
+
+export interface ReportPhotoValidationSummary {
+  status: PhotoValidationStatus;
+  detectedMime?: string | null;
+  width?: number | null;
+  height?: number | null;
+  sizeBytes?: number;
+  exifStatus?: 'absent' | 'incomplete' | 'present';
+  reasons?: string[];
+  userMessage?: string;
+  checkedAt?: string;
+}
+
 export interface ReportPhoto {
   id: string;
   url: string;
   caption?: string;
   uploadedAt?: string;
+  validationStatus?: PhotoValidationStatus;
+  validationSummary?: ReportPhotoValidationSummary;
+  validation?: ReportPhotoValidationSummary;
 }
 
 export interface PriorityHistoryEntry {
@@ -79,6 +96,62 @@ export interface UserFeedback {
   upvotes: number;
 }
 
+export type DuplicateRiskLevel = 'low' | 'medium' | 'high';
+export type DuplicateCandidateReviewStatus =
+  | 'pending'
+  | 'confirmed_related'
+  | 'not_duplicate'
+  | 'unlinked';
+
+export interface DuplicateCandidateInfo {
+  candidateReportId: string;
+  candidateTitle: string;
+  candidateCategory: ReportCategory;
+  candidateSubtype?: string;
+  candidateStatus: ReportStatus;
+  candidateCreatedAt: string;
+  candidateCreatedAtIso?: string;
+  distanceMeters: number;
+  similarityScore: number; // 0 to 100
+  riskLevel: DuplicateRiskLevel;
+  matchReasons: string[];
+  indicators: {
+    withinRadius250m: boolean;
+    distanceScore: number;
+    categoryMatch: boolean;
+    categoryFamilyMatch: boolean;
+    subtypeMatch: boolean;
+    titleSimilarity: number;
+    descriptionSimilarity: number;
+    sharedFacilityKeywords: string[];
+    timeDeltaHours: number | null;
+    candidateCompleted: boolean;
+  };
+  checkedAt: string;
+  reviewStatus: DuplicateCandidateReviewStatus;
+  reviewedBy?: string;
+  reviewedAt?: string;
+  reviewNote?: string;
+}
+
+export interface DuplicateAnalysisResult {
+  overallRisk: DuplicateRiskLevel;
+  topScore: number;
+  radiusMeters: number;
+  checkedAt: string;
+  candidates: DuplicateCandidateInfo[];
+}
+
+export interface ReportRelationInfo {
+  relationRole: 'primary' | 'supporting' | null;
+  primaryReportId?: string | null;
+  supportingReportIds: string[];
+  relationStatus: 'none' | 'related_pending' | 'confirmed_supporting' | 'not_duplicate';
+  relationUpdatedAt?: string;
+  relationUpdatedBy?: string;
+  relationReason?: string;
+}
+
 export interface FakeReportVerification {
   trustScore: number; // 0 to 100
   isSuspectedFake: boolean;
@@ -86,7 +159,7 @@ export interface FakeReportVerification {
   reasons: string[];
   checks: {
     gpsRadiusValid: boolean; // Device / report coords within Ciputat boundary
-    photoAuthenticity: boolean; // Real photo, valid format & resolution
+    photoAuthenticity: boolean; // Technical & structural check (never claims real-world authenticity)
     antiSpamScore: number; // 0-100 (content quality, no gibberish/spam)
     contactVerified: boolean; // Valid phone number format or verified anonymous
     duplicateClusterRisk: 'rendah' | 'sedang' | 'tinggi'; // Cluster proximity check
@@ -149,6 +222,8 @@ export interface PublicReportItem {
   feedback?: UserFeedback;
   upvotes: number;
   hasSupported?: boolean;
+  supportingReportCount?: number;
+  primaryReportId?: string;
   createdAt: string;
   createdAtIso?: string;
   updatedAt?: string;
@@ -218,6 +293,11 @@ export interface ReportItem {
   upvotes: number;
   hasSupported?: boolean;
   verification?: FakeReportVerification;
+  photoValidationSummary?: ReportPhotoValidationSummary;
+  duplicateAnalysis?: DuplicateAnalysisResult;
+  reportRelation?: ReportRelationInfo;
+  supportingReportCount?: number;
+  primaryReportId?: string;
 }
 
 export type StaffReportItem = ReportItem;
@@ -316,11 +396,21 @@ export interface AuditLogEntry {
   createdAtIso: string;
   actorId: string;
   actorName: string;
-  actorRole: StaffRole | 'SYSTEM_OTP';
+  actorRole: StaffRole | 'SYSTEM_OTP' | 'SYSTEM';
   action: string;
-  targetType: 'report' | 'reporter' | 'staff' | 'system' | 'session' | 'otp';
+  targetType:
+    | 'report'
+    | 'reporter'
+    | 'staff'
+    | 'system'
+    | 'session'
+    | 'otp'
+    | 'media'
+    | 'relation';
   targetId?: string;
   details: string;
+  reason?: string;
+  metadata?: Record<string, string | number | boolean | null | string[]>;
   ip?: string;
 }
 
