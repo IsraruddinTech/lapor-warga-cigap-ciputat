@@ -2,151 +2,29 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import {
+  BlobError,
+  BlobFileTooLargeError,
+  BlobNotFoundError,
+  BlobStoreNotFoundError,
+  BlobStoreSuspendedError,
+  del as sdkDel,
+  get as sdkGet,
+  list as sdkList,
+  put as sdkPut,
+  type DeleteCommandOptions,
+  type GetBlobResult,
+  type GetCommandOptions,
+  type ListBlobResult,
+  type ListCommandOptions,
+  type PutBlobResult,
+  type PutCommandOptions,
+} from '@vercel/blob';
+import {
   validatePhotoBuffer,
   type PhotoValidationResult,
   type PhotoValidationStatus,
 } from './photoValidator.ts';
 import type { ReportPhotoValidationSummary } from '../src/types.ts';
-// MOCKED — in-memory @vercel/blob stub (data lost on container sleep; local_disk is default)
-const mockBlobStore = new Map<
-  string,
-  { buffer: Buffer; contentType: string; pathname: string; url: string; uploadedAt: Date }
->();
-
-interface MockPutResult {
-  url: string;
-  downloadUrl: string;
-  pathname: string;
-  contentType: string;
-  contentDisposition: string;
-  etag: string;
-}
-
-interface MockGetResult {
-  statusCode: number;
-  stream: ReadableStream<Uint8Array> | null;
-  headers: Headers;
-  blob: {
-    url: string;
-    downloadUrl: string;
-    pathname: string;
-    contentType: string;
-    contentDisposition: string;
-    size: number;
-    uploadedAt: Date;
-    cacheControl: string;
-    etag: string;
-  };
-}
-
-interface MockListResult {
-  blobs: Array<{
-    url: string;
-    downloadUrl: string;
-    pathname: string;
-    size: number;
-    uploadedAt: Date;
-  }>;
-  hasMore: boolean;
-  cursor?: string;
-}
-
-async function putVercelBlob(
-  pathname: string,
-  body: Buffer | Uint8Array | string,
-  options?: { access?: string; contentType?: string; addRandomSuffix?: boolean; token?: string }
-): Promise<MockPutResult> {
-  const buffer = Buffer.isBuffer(body) ? body : Buffer.from(body);
-  const contentType = options?.contentType || 'application/octet-stream';
-  const url = `https://mock-private.blob.local/${pathname}`;
-  mockBlobStore.set(url, {
-    buffer,
-    contentType,
-    pathname,
-    url,
-    uploadedAt: new Date(),
-  });
-  return {
-    url,
-    downloadUrl: url,
-    pathname,
-    contentType,
-    contentDisposition: 'inline',
-    etag: 'mock-etag',
-  };
-}
-
-async function getVercelBlob(
-  urlOrPathname: string,
-  _options?: { access?: string; token?: string }
-): Promise<MockGetResult | null> {
-  let found = mockBlobStore.get(urlOrPathname);
-  if (!found) {
-    for (const entry of mockBlobStore.values()) {
-      if (entry.pathname === urlOrPathname) {
-        found = entry;
-        break;
-      }
-    }
-  }
-  if (!found) return null;
-  const bytes = new Uint8Array(found.buffer);
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(bytes);
-      controller.close();
-    },
-  });
-  return {
-    statusCode: 200,
-    stream,
-    headers: new Headers({ 'content-type': found.contentType }),
-    blob: {
-      url: found.url,
-      downloadUrl: found.url,
-      pathname: found.pathname,
-      contentType: found.contentType,
-      contentDisposition: 'inline',
-      size: found.buffer.length,
-      uploadedAt: found.uploadedAt,
-      cacheControl: 'private',
-      etag: 'mock-etag',
-    },
-  };
-}
-
-async function listVercelBlob(
-  options?: { limit?: number; token?: string }
-): Promise<MockListResult> {
-  const limit = options?.limit ?? 100;
-  const blobs = Array.from(mockBlobStore.values())
-    .slice(0, limit)
-    .map((entry) => ({
-      url: entry.url,
-      downloadUrl: entry.url,
-      pathname: entry.pathname,
-      size: entry.buffer.length,
-      uploadedAt: entry.uploadedAt,
-    }));
-  return { blobs, hasMore: false, cursor: undefined };
-}
-
-async function delVercelBlob(
-  urlOrPathname: string | string[],
-  _options?: { token?: string }
-): Promise<void> {
-  const targets = Array.isArray(urlOrPathname) ? urlOrPathname : [urlOrPathname];
-  for (const target of targets) {
-    if (mockBlobStore.delete(target)) continue;
-    for (const [key, entry] of mockBlobStore.entries()) {
-      if (entry.pathname === target) {
-        mockBlobStore.delete(key);
-        break;
-      }
-    }
-  }
-}
-
 import type { PgMediaObjectRecord } from './postgresRepo.ts';
 
 export type MediaDriver = 'local_disk' | 'vercel_blob' | 's3';
@@ -188,24 +66,99 @@ export interface MediaCleanupResult {
 }
 
 export interface VercelBlobClientAdapter {
-  put: typeof putVercelBlob;
-  get: typeof getVercelBlob;
-  list: typeof listVercelBlob;
-  del: typeof delVercelBlob;
+  put: (
+    pathname: string,
+    body: Buffer | Uint8Array | string | ReadableStream<Uint8Array>,
+    options: PutCommandOptions
+  ) => Promise<PutBlobResult>;
+  get: (
+    urlOrPathname: string,
+    options: GetCommandOptions
+  ) => Promise<GetBlobResult | null>;
+  list: (options?: ListCommandOptions) => Promise<ListBlobResult>;
+  del: (
+    urlOrPathname: string | string[],
+    options?: DeleteCommandOptions
+  ) => Promise<void>;
 }
 
-const defaultVercelBlobClient: VercelBlobClientAdapter = {
-  put: putVercelBlob,
-  get: getVercelBlob,
-  list: listVercelBlob,
-  del: delVercelBlob,
-};
+function resolveRequiredVercelBlobToken(explicitToken?: string): string {
+  const token = (explicitToken ?? process.env.BLOB_READ_WRITE_TOKEN ?? '').trim();
+  if (!token) {
+    throw new MediaStorageUnavailableError(
+      'Konfigurasi Vercel Blob belum lengkap: BLOB_READ_WRITE_TOKEN belum tersedia.'
+    );
+  }
+  return token;
+}
+
+function isVercelBlobError(
+  err: unknown,
+  ErrorClass: new (...args: never[]) => BlobError,
+  expectedName: string
+): boolean {
+  if (err instanceof ErrorClass) {
+    return true;
+  }
+  if (err instanceof Error) {
+    return err.name === expectedName || err.constructor?.name === expectedName;
+  }
+  return false;
+}
+
+function createProductionVercelBlobClient(): VercelBlobClientAdapter {
+  return {
+    async put(pathname, body, options) {
+      const token = resolveRequiredVercelBlobToken(options?.token);
+      const normalizedBody =
+        body instanceof Uint8Array && !Buffer.isBuffer(body)
+          ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+          : body;
+      return sdkPut(pathname, normalizedBody, {
+        ...options,
+        access: 'private',
+        addRandomSuffix: options?.addRandomSuffix ?? false,
+        allowOverwrite: options?.allowOverwrite ?? false,
+        token,
+        abortSignal: options?.abortSignal ?? AbortSignal.timeout(15_000),
+      });
+    },
+    async get(urlOrPathname, options) {
+      const token = resolveRequiredVercelBlobToken(options?.token);
+      return sdkGet(urlOrPathname, {
+        ...options,
+        access: 'private',
+        token,
+        abortSignal: options?.abortSignal ?? AbortSignal.timeout(15_000),
+      });
+    },
+    async list(options) {
+      const token = resolveRequiredVercelBlobToken(options?.token);
+      return sdkList({
+        ...options,
+        token,
+        abortSignal: options?.abortSignal ?? AbortSignal.timeout(10_000),
+      });
+    },
+    async del(urlOrPathname, options) {
+      const token = resolveRequiredVercelBlobToken(options?.token);
+      return sdkDel(urlOrPathname, {
+        ...options,
+        token,
+        abortSignal: options?.abortSignal ?? AbortSignal.timeout(10_000),
+      });
+    },
+  };
+}
+
+const defaultVercelBlobClient: VercelBlobClientAdapter = createProductionVercelBlobClient();
 
 let activeVercelBlobClient: VercelBlobClientAdapter = defaultVercelBlobClient;
 
 /**
  * Allows isolated unit tests to stub/mock Vercel Blob SDK calls without ever
- * opening a real network connection to Vercel Blob. Pass `null` to restore.
+ * opening a real network connection to Vercel Blob. Pass `null` to restore
+ * the production `@vercel/blob` SDK adapter.
  */
 export function setVercelBlobClientForTesting(
   adapter: Partial<VercelBlobClientAdapter> | null
@@ -602,19 +555,28 @@ export async function storePrivateMediaBuffer(params: {
         'Konfigurasi Vercel Blob belum lengkap: BLOB_READ_WRITE_TOKEN belum tersedia untuk CIGAP_MEDIA_DRIVER=vercel_blob.'
       );
     }
-    let putResult: Awaited<ReturnType<typeof putVercelBlob>>;
+    let putResult: PutBlobResult;
     try {
       putResult = await activeVercelBlobClient.put(pathname, params.buffer, {
         access: 'private',
         contentType: params.mimeType,
         addRandomSuffix: false,
+        allowOverwrite: false,
         token,
       });
     } catch (err) {
-      const name = err instanceof Error ? err.name : '';
-      if (name === 'BlobStoreSuspendedError') {
+      if (err instanceof MediaStorageUnavailableError) {
+        throw err;
+      }
+      if (isVercelBlobError(err, BlobStoreSuspendedError, 'BlobStoreSuspendedError')) {
         throw new MediaStorageUnavailableError(
           'Layanan penyimpanan foto privat sedang ditangguhkan sementara.'
+        );
+      }
+      if (isVercelBlobError(err, BlobFileTooLargeError, 'BlobFileTooLargeError')) {
+        throw new MediaValidationError(
+          `Ukuran file foto melebihi batas maksimal ${MAX_IMAGE_MB} MB.`,
+          413
         );
       }
       throw new MediaStorageUnavailableError(
@@ -768,16 +730,18 @@ export async function readPrivateMediaObject(
       );
     }
     const target = record.originalUrl || record.blobPathname;
-    let blobResult: Awaited<ReturnType<typeof getVercelBlob>>;
+    let blobResult: GetBlobResult | null;
     try {
       blobResult = await activeVercelBlobClient.get(target, {
         access: 'private',
         token,
       });
     } catch (err) {
-      const name = err instanceof Error ? err.name : '';
-      if (name === 'BlobNotFoundError') {
+      if (isVercelBlobError(err, BlobNotFoundError, 'BlobNotFoundError')) {
         return null;
+      }
+      if (err instanceof MediaStorageUnavailableError) {
+        throw err;
       }
       throw new MediaStorageUnavailableError(
         'Gagal menjangkau layanan Vercel Blob Private saat memuat foto.'
@@ -793,10 +757,18 @@ export async function readPrivateMediaObject(
     }
     const chunks: Uint8Array[] = [];
     const reader = blobResult.stream.getReader();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) chunks.push(value);
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) chunks.push(value);
+      }
+    } catch {
+      throw new MediaStorageUnavailableError(
+        'Aliran data foto dari Vercel Blob Private terputus saat dibaca.'
+      );
+    } finally {
+      reader.releaseLock();
     }
     return {
       buffer: Buffer.concat(chunks),
@@ -858,8 +830,10 @@ function sleepMs(ms: number): Promise<void> {
 
 function sanitizeCleanupError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err || 'Unknown cleanup error');
+  const activeToken = process.env.BLOB_READ_WRITE_TOKEN?.trim();
+  const withoutExactToken = activeToken ? raw.split(activeToken).join('[REDACTED_BLOB_TOKEN]') : raw;
   // Never leak tokens or query credentials in error logs/retry records
-  return raw
+  return withoutExactToken
     .replace(/vercel_blob_rw_[A-Za-z0-9_-]+/gi, '[REDACTED_BLOB_TOKEN]')
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
     .slice(0, 200);
@@ -910,8 +884,7 @@ export async function deletePrivateMediaObject(
         await activeVercelBlobClient.del(target, { token });
         return { deleted: true, attempts: attempt };
       } catch (err) {
-        const name = err instanceof Error ? err.name : '';
-        if (name === 'BlobNotFoundError') {
+        if (isVercelBlobError(err, BlobNotFoundError, 'BlobNotFoundError')) {
           return { deleted: true, attempts: attempt };
         }
         lastError = sanitizeCleanupError(err);
@@ -1110,11 +1083,10 @@ export async function probeMediaStorageConnectivity(): Promise<{
       await activeVercelBlobClient.list({ limit: 1, token });
       return { ok: true, detail: 'Vercel Blob Private Storage terhubung dan kredensial terverifikasi.' };
     } catch (err) {
-      const name = err instanceof Error ? err.name : '';
-      if (name === 'BlobStoreSuspendedError') {
+      if (isVercelBlobError(err, BlobStoreSuspendedError, 'BlobStoreSuspendedError')) {
         return { ok: false, detail: 'Vercel Blob Store sedang ditangguhkan (suspended).' };
       }
-      if (name === 'BlobStoreNotFoundError') {
+      if (isVercelBlobError(err, BlobStoreNotFoundError, 'BlobStoreNotFoundError')) {
         return { ok: false, detail: 'Vercel Blob Store tidak ditemukan untuk token ini.' };
       }
       return {

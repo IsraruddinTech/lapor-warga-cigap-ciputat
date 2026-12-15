@@ -13,13 +13,20 @@ import http from 'http';
 import os from 'os';
 import path from 'path';
 import {
+  BlobNotFoundError,
+  BlobStoreNotFoundError,
+  BlobStoreSuspendedError,
+} from '@vercel/blob';
+import {
   decodeAndValidateDataUrl,
   deletePrivateMediaObject,
   getMediaStorageStatus,
   MAX_IMAGE_BYTES,
   MediaStorageUnavailableError,
   MediaValidationError,
+  probeMediaStorageConnectivity,
   processPendingMediaCleanups,
+  readPrivateMediaObject,
   resolveConfiguredMediaDriver,
   setVercelBlobClientForTesting,
   storePrivateMediaBuffer,
@@ -1053,6 +1060,189 @@ async function main() {
       }
     }
   );
+
+  // =========================================================================
+  // GROUP 5: PRODUCTION SDK ADAPTER CONTRACT & FAIL-CLOSED VERIFICATION
+  // =========================================================================
+
+  await runTest('18. Adapter default memakai SDK @vercel/blob tanpa in-memory Map & fail-closed saat token kosong', async () => {
+    const mediaStorageSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'server', 'mediaStorage.ts'),
+      'utf8'
+    );
+    assert.ok(mediaStorageSrc.includes("from '@vercel/blob'"), 'server/mediaStorage.ts must import @vercel/blob');
+    assert.equal(mediaStorageSrc.includes('mockBlobStore'), false, 'Production mediaStorage must not contain mockBlobStore');
+    assert.equal(mediaStorageSrc.includes('new Map<'), false, 'Production mediaStorage must not contain an in-memory Blob Map');
+
+    // Ensure production adapter is active
+    setVercelBlobClientForTesting(null);
+
+    await withIsolatedEnv(
+      {
+        CIGAP_MEDIA_DRIVER: 'vercel_blob',
+        BLOB_READ_WRITE_TOKEN: undefined,
+        VERCEL: '1',
+        VERCEL_ENV: 'production',
+      },
+      async () => {
+        const decoded = decodeAndValidateDataUrl(VALID_1X1_PNG_DATA_URL);
+        await assert.rejects(
+          () =>
+            storePrivateMediaBuffer({
+              buffer: decoded.buffer,
+              mimeType: decoded.mimeType,
+              ext: decoded.ext,
+              sha256: decoded.sha256,
+              kind: 'bukti_pelapor',
+              prefix: 'prod-sdk-no-token',
+              uploadsDir: '/tmp/must-never-write',
+            }),
+          (err: unknown) => err instanceof MediaStorageUnavailableError && err.statusCode === 503
+        );
+
+        await assert.rejects(
+          () =>
+            readPrivateMediaObject(
+              {
+                id: 'med-prod-check-1',
+                storageProvider: 'vercel_blob',
+                blobPathname: 'cigap/evidence/2026/med-prod-check-1.png',
+                originalUrl: 'https://store.private.blob.vercel-storage.com/cigap/evidence/2026/med-prod-check-1.png',
+                isPrivate: true,
+                mimeType: 'image/png',
+                sizeBytes: 67,
+                sha256Hash: 'abc',
+                kind: 'bukti_pelapor',
+                createdAt: new Date().toISOString(),
+              },
+              '/tmp/must-never-read'
+            ),
+          (err: unknown) => err instanceof MediaStorageUnavailableError && err.statusCode === 503
+        );
+
+        const delNoToken = await deletePrivateMediaObject(
+          {
+            id: 'med-prod-check-1',
+            storageProvider: 'vercel_blob',
+            blobPathname: 'cigap/evidence/2026/med-prod-check-1.png',
+            originalUrl: 'https://store.private.blob.vercel-storage.com/cigap/evidence/2026/med-prod-check-1.png',
+          },
+          '/tmp/must-never-delete'
+        );
+        assert.equal(delNoToken.deleted, false);
+        assert.equal(delNoToken.retryable, true);
+
+        const probeNoToken = await probeMediaStorageConnectivity();
+        assert.equal(probeNoToken.ok, false);
+      }
+    );
+  });
+
+  await runTest('19. Penanganan instance error resmi @vercel/blob (BlobNotFoundError, BlobStoreSuspendedError, BlobStoreNotFoundError) & list/get/put contract', async () => {
+    try {
+      await withIsolatedEnv(
+        {
+          CIGAP_MEDIA_DRIVER: 'vercel_blob',
+          BLOB_READ_WRITE_TOKEN: SYNTHETIC_BLOB_TOKEN,
+          VERCEL: '1',
+          VERCEL_ENV: 'preview',
+        },
+        async () => {
+          // 19a. Real BlobNotFoundError on get -> returns null (maps to 404), on del -> idempotent deleted: true
+          setVercelBlobClientForTesting({
+            get: async () => {
+              throw new BlobNotFoundError();
+            },
+            del: async () => {
+              throw new BlobNotFoundError();
+            },
+          });
+
+          const missingObj = await readPrivateMediaObject(
+            {
+              id: 'med-missing-sdk-1',
+              storageProvider: 'vercel_blob',
+              blobPathname: 'cigap/evidence/2026/missing.png',
+              isPrivate: true,
+              mimeType: 'image/png',
+              sizeBytes: 67,
+              sha256Hash: 'abc',
+              kind: 'bukti_pelapor',
+              createdAt: new Date().toISOString(),
+            },
+            '/tmp/unused'
+          );
+          assert.equal(missingObj, null, 'Real SDK BlobNotFoundError must map to null (404)');
+
+          const idempotentDel = await deletePrivateMediaObject(
+            {
+              id: 'med-missing-sdk-1',
+              storageProvider: 'vercel_blob',
+              blobPathname: 'cigap/evidence/2026/missing.png',
+            },
+            '/tmp/unused'
+          );
+          assert.equal(idempotentDel.deleted, true, 'Real SDK BlobNotFoundError on del must succeed idempotently');
+
+          // 19b. Real BlobStoreSuspendedError on put -> 503 suspended; on list -> suspended detail
+          setVercelBlobClientForTesting({
+            put: async () => {
+              throw new BlobStoreSuspendedError();
+            },
+            list: async () => {
+              throw new BlobStoreSuspendedError();
+            },
+          });
+          const decoded = decodeAndValidateDataUrl(VALID_1X1_PNG_DATA_URL);
+          await assert.rejects(
+            () =>
+              storePrivateMediaBuffer({
+                buffer: decoded.buffer,
+                mimeType: decoded.mimeType,
+                ext: decoded.ext,
+                sha256: decoded.sha256,
+                kind: 'bukti_pelapor',
+                prefix: 'suspended',
+                uploadsDir: '/tmp/unused',
+              }),
+            (err: unknown) =>
+              err instanceof MediaStorageUnavailableError &&
+              err.statusCode === 503 &&
+              err.message.includes('ditangguhkan')
+          );
+
+          const suspendedProbe = await probeMediaStorageConnectivity();
+          assert.equal(suspendedProbe.ok, false);
+          assert.ok(suspendedProbe.detail.includes('suspended'));
+
+          // 19c. Real BlobStoreNotFoundError on list -> store not found detail
+          setVercelBlobClientForTesting({
+            list: async () => {
+              throw new BlobStoreNotFoundError();
+            },
+          });
+          const notFoundProbe = await probeMediaStorageConnectivity();
+          assert.equal(notFoundProbe.ok, false);
+          assert.ok(notFoundProbe.detail.includes('tidak ditemukan'));
+
+          // 19d. Valid list probe succeeds without exposing token
+          let capturedListToken = '';
+          setVercelBlobClientForTesting({
+            list: async (opts) => {
+              capturedListToken = opts?.token || '';
+              return { blobs: [], hasMore: false, cursor: undefined };
+            },
+          });
+          const okProbe = await probeMediaStorageConnectivity();
+          assert.equal(okProbe.ok, true);
+          assert.equal(capturedListToken, SYNTHETIC_BLOB_TOKEN);
+          assert.equal(okProbe.detail.includes(SYNTHETIC_BLOB_TOKEN), false);
+        }
+      );
+    } finally {
+      setVercelBlobClientForTesting(null);
+    }
+  });
 
   const failed = results.filter((r) => !r.passed);
   console.log('==============================================================');

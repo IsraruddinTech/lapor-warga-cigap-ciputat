@@ -856,7 +856,7 @@ async function main(): Promise<void> {
         '003_gmail_smtp_email_otp_provider.sql'
       );
       assert.ok(fs.existsSync(mig003Path), 'Migration 003_gmail_smtp_email_otp_provider.sql must exist');
-      const migSql = fs.readFileSync(mig003Path, 'utf8');
+      const migSql = fs.readFileSync(mig003Path, 'utf8').replace(/\r\n?/g, '\n');
       const executableSql = migSql
         .split('\n')
         .filter((line) => !line.trim().startsWith('--'))
