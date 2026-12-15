@@ -48,7 +48,6 @@ const ISOLATED_ENV_KEYS = [
   'NODE_ENV',
   'CIGAP_STORAGE_DRIVER',
   'CIGAP_DATA_DIR',
-  'CIGAP_ADMIN_PASSCODE',
   'CIGAP_ALLOW_SAMPLE_RESET',
   'EMAIL_OTP_PROVIDER',
   'DATABASE_URL',
@@ -270,13 +269,13 @@ async function main() {
 
   // 9 & 10. HTTP Endpoint Tests in Isolated Preview Environment (OTP simulation & sample reset blocked)
   const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cigap-env-test-'));
-  const testPasscode = '908172'; // Synthetic 6-digit test PIN (isolated temp test only)
+  const superAdminUsername = 'superadmin.env';
+  const superAdminPassword = 'SuperEnvPassword!2026';
 
   await withIsolatedEnv(
     {
       CIGAP_DATA_DIR: tmpDataDir,
       CIGAP_STORAGE_DRIVER: 'json',
-      CIGAP_ADMIN_PASSCODE: testPasscode,
       CIGAP_ALLOW_SAMPLE_RESET: 'true', // Even if explicitly enabled, Preview MUST still block reset!
       VERCEL: '1',
       VERCEL_ENV: 'preview',
@@ -325,13 +324,28 @@ async function main() {
 
         // 10. Sample reset endpoint blocked on Preview + /api/admin/preflight reports 'preview'
         await runTest('10. Endpoint reset sampel diblokir (403) & GET /api/admin/preflight melaporkan preview', async () => {
+          const bootRes = await fetch(`${baseUrl}/api/admin/bootstrap-super-admin`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Origin: baseUrl,
+            },
+            body: JSON.stringify({
+              username: superAdminUsername,
+              fullName: 'Super Admin Env',
+              password: superAdminPassword,
+              department: 'Posko Kecamatan Ciputat',
+            }),
+          });
+          assert.equal(bootRes.status, 201, `Bootstrap super admin failed with HTTP ${bootRes.status}`);
+
           const loginRes = await fetch(`${baseUrl}/api/admin/login`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
               Origin: baseUrl,
             },
-            body: JSON.stringify({ passcode: testPasscode }),
+            body: JSON.stringify({ username: superAdminUsername, password: superAdminPassword }),
           });
           assert.equal(loginRes.status, 200, `Admin login failed with HTTP ${loginRes.status}`);
           const loginJson = (await loginRes.json()) as { csrfToken?: string };

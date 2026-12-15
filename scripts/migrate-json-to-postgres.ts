@@ -286,8 +286,14 @@ function createDefaultDeps(): MigrationCliDeps {
         await syncSnapshotToPostgresTx(client, snapshot, { idempotentMigrationMode: true });
 
         for (const s of sessions) {
-          const fkStaffId =
-            s.isPinSession || s.staffId === 'pin-super-admin' ? null : s.staffId;
+          if (
+            s.isPinSession ||
+            !s.staffId ||
+            s.staffId === 'pin-super-admin' ||
+            (s.username || '').trim().toLowerCase() === 'posko-pin'
+          ) {
+            continue;
+          }
           await client.query(
             `INSERT INTO staff_sessions (
                session_id_hash, csrf_token_hash, staff_id, actor_staff_key, username,
@@ -297,13 +303,13 @@ function createDefaultDeps(): MigrationCliDeps {
             [
               s.sessionIdHash,
               s.csrfTokenHash,
-              fkStaffId,
+              s.staffId,
               s.staffId,
               s.username,
               s.fullName,
               s.role,
               s.department || null,
-              Boolean(s.isPinSession),
+              false,
               new Date(s.createdAtMs),
               new Date(s.expiresAtMs),
             ]

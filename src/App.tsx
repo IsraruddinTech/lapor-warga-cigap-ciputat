@@ -939,7 +939,7 @@ export default function App() {
                       Akses Khusus Petugas Posko CIGAP
                     </h2>
                     <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
-                      Halaman verifikasi, disposisi dinas, dan pengelolaan laporan warga dilindungi oleh Sistem PIN Petugas (Passcode Gate). Warga umum diarahkan ke portal pengaduan publik.
+                      Halaman verifikasi, disposisi dinas, dan pengelolaan laporan warga dilindungi oleh autentikasi akun petugas Posko CiGap. Warga umum diarahkan ke portal pengaduan publik.
                     </p>
                   </div>
                   <div className="flex flex-col sm:flex-row gap-2 justify-center pt-2">
@@ -956,7 +956,7 @@ export default function App() {
                       className="px-5 py-2.5 rounded-xl text-xs font-bold bg-purple-600 hover:bg-purple-700 text-white flex items-center justify-center gap-1.5 shadow-md shadow-purple-600/30 transition-all min-h-[44px]"
                     >
                       <KeyRound size={15} />
-                      <span>Masukkan PIN Petugas</span>
+                      <span>Masuk Akun Petugas</span>
                     </button>
                   </div>
                 </div>

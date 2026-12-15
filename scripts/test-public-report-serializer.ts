@@ -234,8 +234,6 @@ async function main(): Promise<void> {
     CIGAP_DATA_DIR: process.env.CIGAP_DATA_DIR,
     CIGAP_STORAGE_DRIVER: process.env.CIGAP_STORAGE_DRIVER,
     CIGAP_MEDIA_DRIVER: process.env.CIGAP_MEDIA_DRIVER,
-    CIGAP_ADMIN_PASSCODE: process.env.CIGAP_ADMIN_PASSCODE,
-    CIGAP_ADMIN_BACKUP_PASSCODE: process.env.CIGAP_ADMIN_BACKUP_PASSCODE,
     VERCEL: process.env.VERCEL,
     NODE_ENV: process.env.NODE_ENV,
   };
@@ -255,8 +253,6 @@ async function main(): Promise<void> {
     process.env.CIGAP_DATA_DIR = tmpDataDir;
     process.env.CIGAP_STORAGE_DRIVER = 'json';
     process.env.CIGAP_MEDIA_DRIVER = 'local_disk';
-    delete process.env.CIGAP_ADMIN_PASSCODE;
-    delete process.env.CIGAP_ADMIN_BACKUP_PASSCODE;
     delete process.env.VERCEL;
 
     const app = createCigapServerApp();

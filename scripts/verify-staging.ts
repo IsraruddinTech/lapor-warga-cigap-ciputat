@@ -10,9 +10,9 @@
  * Usage:
  *   npm run verify:staging -- --url=https://<staging-domain>.vercel.app
  *
- * Optional authenticated preflight check (uses env CIGAP_ADMIN_PASSCODE or
- * CIGAP_STAGING_USERNAME + CIGAP_STAGING_PASSWORD from shell — never pass secrets in CLI args):
- *   CIGAP_ADMIN_PASSCODE=... npm run verify:staging -- --url=https://<staging-domain>.vercel.app
+ * Optional authenticated preflight check (uses env CIGAP_STAGING_USERNAME +
+ * CIGAP_STAGING_PASSWORD from shell — never pass secrets in CLI args):
+ *   CIGAP_STAGING_USERNAME=... CIGAP_STAGING_PASSWORD=... npm run verify:staging -- --url=https://<staging-domain>.vercel.app
  *
  * Optional live Staging Email OTP delivery test (authorized test email ONLY):
  *   npm run verify:staging -- --url=https://<staging-domain>.vercel.app \
@@ -190,22 +190,18 @@ async function main() {
     fail('Private Media Storage & Proxy Auth', err instanceof Error ? err.message : String(err));
   }
 
-  // 5. Authenticated Production Preflight Checker (requires staff credentials or CIGAP_ADMIN_PASSCODE)
-  const adminPasscode = process.env.CIGAP_ADMIN_PASSCODE?.trim();
+  // 5. Authenticated Production Preflight Checker (requires CIGAP_STAGING_USERNAME + CIGAP_STAGING_PASSWORD)
   const staffUsername = process.env.CIGAP_STAGING_USERNAME?.trim();
   const staffPassword = process.env.CIGAP_STAGING_PASSWORD?.trim();
-  if (adminPasscode || (staffUsername && staffPassword)) {
+  if (staffUsername && staffPassword) {
     try {
-      const loginPayload = staffUsername && staffPassword
-        ? { username: staffUsername, password: staffPassword }
-        : { passcode: adminPasscode };
       const loginRes = await fetch(`${baseUrl}/api/admin/login`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Origin: baseUrl,
         },
-        body: JSON.stringify(loginPayload),
+        body: JSON.stringify({ username: staffUsername, password: staffPassword }),
         signal: AbortSignal.timeout(10_000),
       });
       const setCookie = loginRes.headers.get('set-cookie') || '';
@@ -252,7 +248,7 @@ async function main() {
   } else {
     warn(
       'Production Preflight',
-      'Dilewati (set env CIGAP_ADMIN_PASSCODE atau CIGAP_STAGING_USERNAME + CIGAP_STAGING_PASSWORD untuk mengecek GET /api/admin/preflight).'
+      'Dilewati (set env CIGAP_STAGING_USERNAME + CIGAP_STAGING_PASSWORD untuk mengecek GET /api/admin/preflight).'
     );
   }
 

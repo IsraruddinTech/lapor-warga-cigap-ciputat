@@ -902,18 +902,17 @@ async function main() {
     CIGAP_DATA_DIR: process.env.CIGAP_DATA_DIR,
     DATABASE_URL: process.env.DATABASE_URL,
     DATABASE_URL_UNPOOLED: process.env.DATABASE_URL_UNPOOLED,
-    CIGAP_ADMIN_PASSCODE: process.env.CIGAP_ADMIN_PASSCODE,
     VERCEL: process.env.VERCEL,
   };
 
-  const testAdminPin = '918273';
+  const superAdminUsername = 'superadmin.pg';
+  const superAdminPassword = 'SuperPgPassword!2026';
   process.env.NODE_ENV = 'test';
   process.env.CIGAP_STORAGE_DRIVER = 'postgres';
   process.env.CIGAP_MEDIA_DRIVER = 'local_disk';
   process.env.CIGAP_DATA_DIR = tmpDataDir;
   process.env.DATABASE_URL = 'postgresql://test:test@127.0.0.1:5432/cigap_test';
   delete process.env.DATABASE_URL_UNPOOLED;
-  process.env.CIGAP_ADMIN_PASSCODE = testAdminPin;
   delete process.env.VERCEL;
 
   setPostgresPoolOverrideForTesting(sim.mockPool);
@@ -941,7 +940,22 @@ async function main() {
       return { cookie, csrfToken: json.csrfToken };
     };
 
-    const superAdmin = await loginAs({ passcode: testAdminPin });
+    const bootRes = await fetch(`${baseUrl}/api/admin/bootstrap-super-admin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({
+        username: superAdminUsername,
+        fullName: 'Super Admin PG',
+        password: superAdminPassword,
+        department: 'Posko Kecamatan Ciputat',
+      }),
+    });
+    assert.equal(bootRes.status, 201, `Bootstrap failed: ${bootRes.status}`);
+
+    const superAdmin = await loginAs({
+      username: superAdminUsername,
+      password: superAdminPassword,
+    });
     const createStaffRes = await fetch(`${baseUrl}/api/admin/staff`, {
       method: 'POST',
       headers: {
@@ -1313,7 +1327,7 @@ async function main() {
       assert.ok(!serializedAll.includes(repA.trackingToken), 'Must NEVER log raw tracking token');
       assert.ok(!serializedAll.includes(repB.trackingToken), 'Must NEVER log raw tracking token');
       assert.ok(!serializedAll.includes('PasswordUjiPg123!'), 'Must NEVER log staff credentials');
-      assert.ok(!serializedAll.includes(testAdminPin), 'Must NEVER log admin PIN');
+      assert.ok(!serializedAll.includes(superAdminPassword), 'Must NEVER log super admin password');
 
       // Ensure failed cycle sync in syncSnapshotToPostgresTx throws & rolls back via withPgLockedMutationTransaction
       const snap = await loadSnapshotFromPostgres(sim.mockPool);
