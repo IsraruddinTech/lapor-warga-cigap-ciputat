@@ -114,7 +114,7 @@ export const DashboardView: React.FC<DashboardProps> = ({
 
           <div className="space-y-2">
             <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black uppercase bg-white/20 text-white backdrop-blur-md">
-              Maskot Min Ci Siap Mengawal Laporan Warga
+              Min Ci Siap Mengawal Laporan Warga
             </div>
             <h1 className={`${elderlyMode ? 'text-3xl sm:text-4xl' : 'text-2xl sm:text-3xl'} font-black text-white leading-tight`}>
               Lihat Masalah di Lingkungan Anda? Laporkan Sekarang!
@@ -287,6 +287,21 @@ export const DashboardView: React.FC<DashboardProps> = ({
                       <MapPin size={12} className="text-rose-500 shrink-0" />
                       {item.locationName}
                     </p>
+
+                    {((item.supportingReportCount ?? 0) > 0 || item.primaryReportId) && (
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {(item.supportingReportCount ?? 0) > 0 && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+                            +{item.supportingReportCount} laporan pendukung
+                          </span>
+                        )}
+                        {item.primaryReportId && (
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                            Terkait #{item.primaryReportId}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs text-slate-400">

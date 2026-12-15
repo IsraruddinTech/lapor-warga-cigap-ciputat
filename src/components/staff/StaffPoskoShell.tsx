@@ -597,6 +597,7 @@ export const StaffPoskoShell: React.FC<StaffPoskoShellProps> = ({
                   ? onDeleteReport
                   : undefined
               }
+              onRefreshReports={onRefreshStaffData}
               onLockAdmin={onLogout}
               onAuthError={onAuthError}
               elderlyMode={elderlyMode}

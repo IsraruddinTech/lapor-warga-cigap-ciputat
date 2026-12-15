@@ -251,54 +251,54 @@ export const ReporterIdentitySection: React.FC<ReporterIdentitySectionProps> = (
       </div>
 
       {/* 3 Transparent Identity Mode Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
         <button
           type="button"
           onClick={() => handleModeSelect('identified')}
-          className={`p-3 rounded-xl border text-left transition-all cursor-pointer space-y-1 ${
+          className={`h-full p-3.5 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-start space-y-1.5 ${
             identityMode === 'identified'
               ? 'bg-sky-50 dark:bg-sky-950/50 border-sky-500 ring-2 ring-sky-500/20'
               : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 hover:border-slate-300'
           }`}
         >
-          <div className="flex items-center gap-1.5 text-xs font-extrabold text-slate-900 dark:text-white">
+          <div className="flex items-center gap-1.5 text-xs font-extrabold text-slate-900 dark:text-white leading-snug">
             <UserCheck size={14} className="text-sky-600 shrink-0" />
-            <span>Lapor dengan Identitas</span>
+            <span>Sertakan Identitas Pelapor</span>
           </div>
-          <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-snug">
-            Nama, Email, & kontak opsional. Alamat Email dapat diverifikasi melalui Email OTP; kontak tetap privat dari publik.
+          <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+            Isi nama atau kontak agar petugas mudah menghubungi Anda. Data pribadi tidak ditampilkan ke publik.
           </p>
         </button>
 
         <button
           type="button"
           onClick={() => handleModeSelect('anonymous_public')}
-          className={`p-3 rounded-xl border text-left transition-all cursor-pointer space-y-1 ${
+          className={`h-full p-3.5 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-start space-y-1.5 ${
             identityMode === 'anonymous_public'
               ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-500 ring-2 ring-amber-500/20'
               : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 hover:border-slate-300'
           }`}
         >
-          <div className="flex items-center gap-1.5 text-xs font-extrabold text-slate-900 dark:text-white">
+          <div className="flex items-center gap-1.5 text-xs font-extrabold text-slate-900 dark:text-white leading-snug">
             <EyeOff size={14} className="text-amber-600 shrink-0" />
-            <span>Rahasiakan dari Publik</span>
+            <span>Rahasiakan Identitas dari Publik</span>
           </div>
-          <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-snug">
-            Publik hanya melihat <strong>Warga Anonim</strong>. Kontak privat hanya untuk petugas berwenang (tercatat audit).
+          <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+            Identitas Anda tidak terlihat oleh publik. Petugas berwenang tetap dapat mengaksesnya untuk menindaklanjuti laporan.
           </p>
         </button>
 
         <button
           type="button"
           onClick={() => handleModeSelect('fully_anonymous')}
-          className={`p-3 rounded-xl border text-left transition-all cursor-pointer space-y-1 ${
+          className={`h-full sm:col-span-2 lg:col-span-1 p-3.5 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-start space-y-1.5 ${
             identityMode === 'fully_anonymous'
               ? 'bg-slate-900 dark:bg-slate-700 border-slate-900 dark:border-slate-500 text-white ring-2 ring-slate-500/25'
               : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 hover:border-slate-300'
           }`}
         >
           <div
-            className={`flex items-center gap-1.5 text-xs font-extrabold ${
+            className={`flex items-center gap-1.5 text-xs font-extrabold leading-snug ${
               identityMode === 'fully_anonymous'
                 ? 'text-white'
                 : 'text-slate-900 dark:text-white'
@@ -306,18 +306,18 @@ export const ReporterIdentitySection: React.FC<ReporterIdentitySectionProps> = (
           >
             <UserX
               size={14}
-              className={identityMode === 'fully_anonymous' ? 'text-sky-300' : 'text-slate-500'}
+              className={identityMode === 'fully_anonymous' ? 'text-sky-300 shrink-0' : 'text-slate-500 shrink-0'}
             />
             <span>Lapor Tanpa Identitas</span>
           </div>
           <p
-            className={`text-[11px] leading-snug ${
+            className={`text-xs leading-relaxed ${
               identityMode === 'fully_anonymous'
                 ? 'text-slate-200'
-                : 'text-slate-600 dark:text-slate-400'
+                : 'text-slate-600 dark:text-slate-300'
             }`}
           >
-            Tanpa nama, tanpa Email, tanpa kontak, tanpa OTP. Tetap dapat nomor tiket & token pelacakan rahasia.
+            Kirim laporan tanpa mengisi identitas. Anda tetap mendapat nomor tiket dan token untuk melacak laporan.
           </p>
         </button>
       </div>
@@ -367,7 +367,7 @@ export const ReporterIdentitySection: React.FC<ReporterIdentitySectionProps> = (
 
             <div>
               <label className="text-[11px] font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                Alamat Email (Opsional, Privat — satu-satunya metode verifikasi OTP)
+                Alamat Email (Opsional, pribadi dan digunakan untuk verifikasi)
               </label>
               <div className="flex flex-col sm:flex-row gap-2">
                 <input
@@ -410,11 +410,14 @@ export const ReporterIdentitySection: React.FC<ReporterIdentitySectionProps> = (
                   </button>
                 )}
               </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                Gunakan email aktif untuk menerima kode verifikasi.
+              </p>
             </div>
 
             <div>
               <label className="text-[11px] font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                Nomor Telepon / WhatsApp (Opsional, Privat — tidak pernah ditampilkan ke publik)
+                Nomor Telepon (Opsional, hanya untuk koordinasi dan tidak ditampilkan ke publik)
               </label>
               <input
                 type="tel"
@@ -424,7 +427,7 @@ export const ReporterIdentitySection: React.FC<ReporterIdentitySectionProps> = (
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs focus:ring-2 focus:ring-sky-500 focus:outline-none"
               />
               <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
-                Kontak ini hanya untuk koordinasi petugas jika diperlukan (tanpa OTP WhatsApp). Setelah laporan tersimpan, Anda dapat membagikan konfirmasi laporan secara manual melalui WhatsApp.
+                Nomor ini hanya digunakan jika petugas perlu menghubungi Anda terkait laporan.
               </p>
             </div>
           </div>

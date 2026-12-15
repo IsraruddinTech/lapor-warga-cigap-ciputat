@@ -13,13 +13,20 @@ import http from 'http';
 import os from 'os';
 import path from 'path';
 import {
+  BlobNotFoundError,
+  BlobStoreNotFoundError,
+  BlobStoreSuspendedError,
+} from '@vercel/blob';
+import {
   decodeAndValidateDataUrl,
   deletePrivateMediaObject,
   getMediaStorageStatus,
   MAX_IMAGE_BYTES,
   MediaStorageUnavailableError,
   MediaValidationError,
+  probeMediaStorageConnectivity,
   processPendingMediaCleanups,
+  readPrivateMediaObject,
   resolveConfiguredMediaDriver,
   setVercelBlobClientForTesting,
   storePrivateMediaBuffer,
@@ -822,30 +829,98 @@ async function main() {
           });
           assert.equal(upRes.status, 201);
           const sharedMedia = (await upRes.json()) as { id: string; url: string };
+          const cleanMediaUrl = `/api/media/${sharedMedia.id}`;
 
-          const mkReport = async (suffix: string) => {
+          const mkReport = async (suffix: string, withMedia: boolean) => {
             const r = await fetch(`${baseUrl}/api/reports`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', Origin: baseUrl },
               body: JSON.stringify({
                 title: `Laporan referensi media bersama ${suffix} di Ciputat`,
                 description: `Laporan sintetis ${suffix} untuk memastikan media yang direferensikan laporan lain tidak pernah terhapus.`,
-                category: 'drainase_banjir',
+                category: 'drainase_tersumbat',
                 kelurahan: 'Serua Indah',
                 locationName: 'Jl. Aria Putra Serua Indah',
                 coordinates: { lat: -6.3065, lng: 106.7315 },
                 identityMode: 'fully_anonymous',
                 isAnonymous: true,
-                photoUrl: sharedMedia.url,
-                photos: [{ id: `ph-shared-${suffix}`, url: sharedMedia.url, uploadedAt: 'now' }],
+                ...(withMedia
+                  ? {
+                      photoUrl: sharedMedia.url,
+                      photos: [{ id: `ph-shared-${suffix}`, url: sharedMedia.url, uploadedAt: 'now' }],
+                    }
+                  : {}),
               }),
             });
-            assert.equal(r.status, 201);
-            return ((await r.json()) as { report: { id: string } }).report.id;
+            return r;
           };
 
-          const repA = await mkReport('A');
-          const repB = await mkReport('B');
+          const repARes = await mkReport('A', true);
+          assert.equal(repARes.status, 201);
+          const repA = ((await repARes.json()) as { report: { id: string } }).report.id;
+
+          // Guest POST /api/reports attempting to reuse media already bound to repA MUST be rejected (400)
+          const reuseBlocked = await mkReport('Reuse', true);
+          assert.equal(reuseBlocked.status, 400);
+
+          // Upload a dedicated valid photo for repB so repB passes initial verification and stays published
+          const upResB = await fetch(`${baseUrl}/api/uploads`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: baseUrl, 'X-Forwarded-For': '10.50.0.22' },
+            body: JSON.stringify({ dataUrl: VALID_1X1_PNG_DATA_URL }),
+          });
+          assert.equal(upResB.status, 201);
+          const mediaB = (await upResB.json()) as { id: string; url: string };
+
+          const repBCreateRes = await fetch(`${baseUrl}/api/reports`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+            body: JSON.stringify({
+              title: 'Laporan referensi media bersama B di Ciputat',
+              description:
+                'Laporan sintetis B untuk memastikan media yang direferensikan laporan lain tidak pernah terhapus.',
+              category: 'drainase_tersumbat',
+              kelurahan: 'Serua Indah',
+              locationName: 'Jl. Aria Putra Serua Indah',
+              coordinates: { lat: -6.3065, lng: 106.7315 },
+              identityMode: 'fully_anonymous',
+              isAnonymous: true,
+              photoUrl: mediaB.url,
+              photos: [{ id: 'ph-own-B', url: mediaB.url, uploadedAt: 'now' }],
+            }),
+          });
+          assert.equal(repBCreateRes.status, 201);
+          const repB = ((await repBCreateRes.json()) as { report: { id: string } }).report.id;
+
+          // Admin PUT /api/reports/:id also blocks cross-report media reuse (403)
+          const linkEditRes = await fetch(`${baseUrl}/api/reports/${repB}`, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Origin: baseUrl,
+              Cookie: adminCookie,
+              'X-CSRF-Token': loginJson.csrfToken,
+            },
+            body: JSON.stringify({
+              photoUrl: cleanMediaUrl,
+              photos: [{ id: 'ph-shared-B', url: cleanMediaUrl, uploadedAt: 'now' }],
+            }),
+          });
+          assert.equal(linkEditRes.status, 403);
+
+          // Simulate legacy migrated cross-referenced media in isolated temp JSON DB
+          const tmpDbPath = path.join(tmpDataDir, 'cigap-db.json');
+          const tmpDb = JSON.parse(fs.readFileSync(tmpDbPath, 'utf-8')) as {
+            reports: Array<{ id: string; photoUrl?: string; photos?: Array<{ id: string; url: string; uploadedAt?: string }> }>;
+          };
+          const repBEntry = tmpDb.reports.find((r) => r.id === repB);
+          assert.ok(repBEntry);
+          repBEntry.photoUrl = cleanMediaUrl;
+          repBEntry.photos = [
+            ...(repBEntry.photos || []),
+            { id: 'ph-shared-B', url: cleanMediaUrl, uploadedAt: 'now' },
+          ];
+          fs.writeFileSync(tmpDbPath, JSON.stringify(tmpDb, null, 2), 'utf-8');
 
           const delCallsBefore = mockBlob.delCalls.length;
           const delARes = await fetch(`${baseUrl}/api/reports/${repA}`, {
@@ -864,7 +939,7 @@ async function main() {
           // Report B and its shared media remain accessible
           const repBRes = await fetch(`${baseUrl}/api/reports/${repB}`);
           assert.equal(repBRes.status, 200);
-          const mediaCheck = await fetch(`${baseUrl}${sharedMedia.url}`);
+          const mediaCheck = await fetch(`${baseUrl}${cleanMediaUrl}`);
           assert.equal(mediaCheck.status, 200);
         });
 
@@ -985,6 +1060,189 @@ async function main() {
       }
     }
   );
+
+  // =========================================================================
+  // GROUP 5: PRODUCTION SDK ADAPTER CONTRACT & FAIL-CLOSED VERIFICATION
+  // =========================================================================
+
+  await runTest('18. Adapter default memakai SDK @vercel/blob tanpa in-memory Map & fail-closed saat token kosong', async () => {
+    const mediaStorageSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'server', 'mediaStorage.ts'),
+      'utf8'
+    );
+    assert.ok(mediaStorageSrc.includes("from '@vercel/blob'"), 'server/mediaStorage.ts must import @vercel/blob');
+    assert.equal(mediaStorageSrc.includes('mockBlobStore'), false, 'Production mediaStorage must not contain mockBlobStore');
+    assert.equal(mediaStorageSrc.includes('new Map<'), false, 'Production mediaStorage must not contain an in-memory Blob Map');
+
+    // Ensure production adapter is active
+    setVercelBlobClientForTesting(null);
+
+    await withIsolatedEnv(
+      {
+        CIGAP_MEDIA_DRIVER: 'vercel_blob',
+        BLOB_READ_WRITE_TOKEN: undefined,
+        VERCEL: '1',
+        VERCEL_ENV: 'production',
+      },
+      async () => {
+        const decoded = decodeAndValidateDataUrl(VALID_1X1_PNG_DATA_URL);
+        await assert.rejects(
+          () =>
+            storePrivateMediaBuffer({
+              buffer: decoded.buffer,
+              mimeType: decoded.mimeType,
+              ext: decoded.ext,
+              sha256: decoded.sha256,
+              kind: 'bukti_pelapor',
+              prefix: 'prod-sdk-no-token',
+              uploadsDir: '/tmp/must-never-write',
+            }),
+          (err: unknown) => err instanceof MediaStorageUnavailableError && err.statusCode === 503
+        );
+
+        await assert.rejects(
+          () =>
+            readPrivateMediaObject(
+              {
+                id: 'med-prod-check-1',
+                storageProvider: 'vercel_blob',
+                blobPathname: 'cigap/evidence/2026/med-prod-check-1.png',
+                originalUrl: 'https://store.private.blob.vercel-storage.com/cigap/evidence/2026/med-prod-check-1.png',
+                isPrivate: true,
+                mimeType: 'image/png',
+                sizeBytes: 67,
+                sha256Hash: 'abc',
+                kind: 'bukti_pelapor',
+                createdAt: new Date().toISOString(),
+              },
+              '/tmp/must-never-read'
+            ),
+          (err: unknown) => err instanceof MediaStorageUnavailableError && err.statusCode === 503
+        );
+
+        const delNoToken = await deletePrivateMediaObject(
+          {
+            id: 'med-prod-check-1',
+            storageProvider: 'vercel_blob',
+            blobPathname: 'cigap/evidence/2026/med-prod-check-1.png',
+            originalUrl: 'https://store.private.blob.vercel-storage.com/cigap/evidence/2026/med-prod-check-1.png',
+          },
+          '/tmp/must-never-delete'
+        );
+        assert.equal(delNoToken.deleted, false);
+        assert.equal(delNoToken.retryable, true);
+
+        const probeNoToken = await probeMediaStorageConnectivity();
+        assert.equal(probeNoToken.ok, false);
+      }
+    );
+  });
+
+  await runTest('19. Penanganan instance error resmi @vercel/blob (BlobNotFoundError, BlobStoreSuspendedError, BlobStoreNotFoundError) & list/get/put contract', async () => {
+    try {
+      await withIsolatedEnv(
+        {
+          CIGAP_MEDIA_DRIVER: 'vercel_blob',
+          BLOB_READ_WRITE_TOKEN: SYNTHETIC_BLOB_TOKEN,
+          VERCEL: '1',
+          VERCEL_ENV: 'preview',
+        },
+        async () => {
+          // 19a. Real BlobNotFoundError on get -> returns null (maps to 404), on del -> idempotent deleted: true
+          setVercelBlobClientForTesting({
+            get: async () => {
+              throw new BlobNotFoundError();
+            },
+            del: async () => {
+              throw new BlobNotFoundError();
+            },
+          });
+
+          const missingObj = await readPrivateMediaObject(
+            {
+              id: 'med-missing-sdk-1',
+              storageProvider: 'vercel_blob',
+              blobPathname: 'cigap/evidence/2026/missing.png',
+              isPrivate: true,
+              mimeType: 'image/png',
+              sizeBytes: 67,
+              sha256Hash: 'abc',
+              kind: 'bukti_pelapor',
+              createdAt: new Date().toISOString(),
+            },
+            '/tmp/unused'
+          );
+          assert.equal(missingObj, null, 'Real SDK BlobNotFoundError must map to null (404)');
+
+          const idempotentDel = await deletePrivateMediaObject(
+            {
+              id: 'med-missing-sdk-1',
+              storageProvider: 'vercel_blob',
+              blobPathname: 'cigap/evidence/2026/missing.png',
+            },
+            '/tmp/unused'
+          );
+          assert.equal(idempotentDel.deleted, true, 'Real SDK BlobNotFoundError on del must succeed idempotently');
+
+          // 19b. Real BlobStoreSuspendedError on put -> 503 suspended; on list -> suspended detail
+          setVercelBlobClientForTesting({
+            put: async () => {
+              throw new BlobStoreSuspendedError();
+            },
+            list: async () => {
+              throw new BlobStoreSuspendedError();
+            },
+          });
+          const decoded = decodeAndValidateDataUrl(VALID_1X1_PNG_DATA_URL);
+          await assert.rejects(
+            () =>
+              storePrivateMediaBuffer({
+                buffer: decoded.buffer,
+                mimeType: decoded.mimeType,
+                ext: decoded.ext,
+                sha256: decoded.sha256,
+                kind: 'bukti_pelapor',
+                prefix: 'suspended',
+                uploadsDir: '/tmp/unused',
+              }),
+            (err: unknown) =>
+              err instanceof MediaStorageUnavailableError &&
+              err.statusCode === 503 &&
+              err.message.includes('ditangguhkan')
+          );
+
+          const suspendedProbe = await probeMediaStorageConnectivity();
+          assert.equal(suspendedProbe.ok, false);
+          assert.ok(suspendedProbe.detail.includes('suspended'));
+
+          // 19c. Real BlobStoreNotFoundError on list -> store not found detail
+          setVercelBlobClientForTesting({
+            list: async () => {
+              throw new BlobStoreNotFoundError();
+            },
+          });
+          const notFoundProbe = await probeMediaStorageConnectivity();
+          assert.equal(notFoundProbe.ok, false);
+          assert.ok(notFoundProbe.detail.includes('tidak ditemukan'));
+
+          // 19d. Valid list probe succeeds without exposing token
+          let capturedListToken = '';
+          setVercelBlobClientForTesting({
+            list: async (opts) => {
+              capturedListToken = opts?.token || '';
+              return { blobs: [], hasMore: false, cursor: undefined };
+            },
+          });
+          const okProbe = await probeMediaStorageConnectivity();
+          assert.equal(okProbe.ok, true);
+          assert.equal(capturedListToken, SYNTHETIC_BLOB_TOKEN);
+          assert.equal(okProbe.detail.includes(SYNTHETIC_BLOB_TOKEN), false);
+        }
+      );
+    } finally {
+      setVercelBlobClientForTesting(null);
+    }
+  });
 
   const failed = results.filter((r) => !r.passed);
   console.log('==============================================================');

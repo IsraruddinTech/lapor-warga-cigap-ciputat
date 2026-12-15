@@ -328,7 +328,14 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
       setIsUploading(true);
       setPhotoError(null);
       try {
-        const uploaded = await uploadReportPhoto(dataUrl, 'Foto langsung dari kamera pelapor');
+        const uploaded = await uploadReportPhoto(
+          dataUrl,
+          'Foto langsung dari kamera pelapor',
+          {
+            originalFilename: 'kamera-pelapor.jpg',
+            declaredMimeType: 'image/jpeg',
+          }
+        );
         setPhotos((prev) => [...prev, uploaded]);
       } catch (err) {
         setPhotoError(
@@ -386,7 +393,10 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
     reader.onloadend = async () => {
       const dataUrl = reader.result as string;
       try {
-        const uploaded = await uploadReportPhoto(dataUrl);
+        const uploaded = await uploadReportPhoto(dataUrl, undefined, {
+          originalFilename: file.name,
+          declaredMimeType: file.type || undefined,
+        });
         setPhotos((prev) => [...prev.slice(0, 4), uploaded]);
       } catch (err) {
         setPhotoError(
@@ -979,39 +989,62 @@ export const CreateReportModal: React.FC<CreateReportModalProps> = ({
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {photos.map((photo, idx) => (
-                    <div
-                      key={photo.id}
-                      className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2.5 space-y-2 relative"
-                    >
-                      <div className="relative h-36 rounded-xl overflow-hidden bg-slate-950 flex items-center justify-center">
-                        <img
-                          src={photo.url}
-                          alt={photo.caption || `Foto bukti ${idx + 1}`}
-                          className="w-full h-full object-contain"
-                        />
-                        <span className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-black/70 text-white text-[10px] font-bold">
-                          Foto #{idx + 1}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => handleRemovePhoto(photo.id)}
-                          className="absolute top-2 right-2 p-1.5 rounded-full bg-rose-600 text-white shadow hover:bg-rose-700 transition-colors cursor-pointer"
-                          title="Hapus foto ini"
-                        >
-                          <X size={12} />
-                        </button>
-                      </div>
+                  {photos.map((photo, idx) => {
+                    const vStatus = photo.validationStatus || photo.validation?.status;
+                    const vSummary = photo.validation || photo.validationSummary;
+                    const needsReview = vStatus === 'needs_review';
+                    return (
+                      <div
+                        key={photo.id}
+                        className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2.5 space-y-2 relative"
+                      >
+                        <div className="relative h-36 rounded-xl overflow-hidden bg-slate-950 flex items-center justify-center">
+                          <img
+                            src={photo.url}
+                            alt={photo.caption || `Foto bukti ${idx + 1}`}
+                            className="w-full h-full object-contain"
+                          />
+                          <span className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-black/70 text-white text-[10px] font-bold">
+                            Foto #{idx + 1}
+                          </span>
+                          {vStatus && (
+                            <span
+                              title={vSummary?.userMessage || undefined}
+                              className={`absolute bottom-2 left-2 px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                                needsReview
+                                  ? 'bg-amber-600/95 text-white'
+                                  : 'bg-emerald-600/95 text-white'
+                              }`}
+                            >
+                              {needsReview ? 'Perlu Pemeriksaan Petugas' : 'Lolos Pemeriksaan Teknis'}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleRemovePhoto(photo.id)}
+                            className="absolute top-2 right-2 p-1.5 rounded-full bg-rose-600 text-white shadow hover:bg-rose-700 transition-colors cursor-pointer"
+                            title="Hapus foto ini"
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
 
-                      <input
-                        type="text"
-                        value={photo.caption || ''}
-                        onChange={(e) => handleUpdatePhotoCaption(photo.id, e.target.value)}
-                        placeholder="Keterangan foto (opsional, misal: Tampak dekat)..."
-                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px] text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-sky-500"
-                      />
-                    </div>
-                  ))}
+                        {needsReview && vSummary?.userMessage && (
+                          <div className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg px-2.5 py-1.5">
+                            {vSummary.userMessage}
+                          </div>
+                        )}
+
+                        <input
+                          type="text"
+                          value={photo.caption || ''}
+                          onChange={(e) => handleUpdatePhotoCaption(photo.id, e.target.value)}
+                          placeholder="Keterangan foto (opsional, misal: Tampak dekat)..."
+                          className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px] text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-sky-500"
+                        />
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}

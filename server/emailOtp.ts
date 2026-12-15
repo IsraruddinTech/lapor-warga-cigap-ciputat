@@ -603,71 +603,230 @@ export function getEmailOtpRuntimeStatus(): EmailOtpRuntimeStatus {
   };
 }
 
-function buildCigapOtpEmailContent(otpCode: string, ttlMinutes: number): {
+export const EMAIL_OTP_MASCOT_PUBLIC_PATH = '/assets/images/cigap-mascot-email.png';
+
+function isPrivateOrNonPublicHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.invalid') ||
+    host.endsWith('.example') ||
+    host.endsWith('.test')
+  ) {
+    return true;
+  }
+  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  const match172 = host.match(/^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
+  if (match172) {
+    const secondOctet = Number(match172[1]);
+    if (secondOctet >= 16 && secondOctet <= 31) return true;
+  }
+  if (!host.includes('.')) return true;
+  return false;
+}
+
+function parsePublicHttpsOrigin(rawUrl?: string | null): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+
+  const candidate =
+    trimmed.startsWith('https://') || trimmed.startsWith('http://')
+      ? trimmed
+      : '';
+  if (!candidate) return null;
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (isPrivateOrNonPublicHostname(parsed.hostname)) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the public HTTPS URL of the CiGap mascot image hosted from
+ * `public/assets/images/cigap-mascot-email.png` using `APP_URL` (primary) or
+ * Vercel Production domain when `VERCEL_ENV=production`.
+ *
+ * Returns `null` if no valid public HTTPS origin is configured so the email
+ * template never emits a broken relative path, localhost URL, or fabricated URL.
+ */
+export function resolvePublicEmailMascotUrl(overrideAppUrl?: string | null): string | null {
+  const explicitOrigin = parsePublicHttpsOrigin(overrideAppUrl ?? process.env.APP_URL);
+  if (explicitOrigin) {
+    return `${explicitOrigin}${EMAIL_OTP_MASCOT_PUBLIC_PATH}`;
+  }
+
+  const vercelEnv = (process.env.VERCEL_ENV || '').trim().toLowerCase();
+  const vercelProdHost = (process.env.VERCEL_PROJECT_PRODUCTION_URL || '').trim();
+  if (vercelEnv === 'production' && vercelProdHost) {
+    const candidate = vercelProdHost.startsWith('https://')
+      ? vercelProdHost
+      : `https://${vercelProdHost}`;
+    const prodOrigin = parsePublicHttpsOrigin(candidate);
+    if (prodOrigin) {
+      return `${prodOrigin}${EMAIL_OTP_MASCOT_PUBLIC_PATH}`;
+    }
+  }
+
+  return null;
+}
+
+function escapeHtmlAttribute(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+export function buildCigapOtpEmailContent(
+  otpCode: string,
+  ttlMinutes: number,
+  options?: { mascotImageUrl?: string | null }
+): {
   subject: string;
   html: string;
   text: string;
+  mascotImageUrl: string | null;
 } {
   const safeOtpCode = otpCode.replace(/\D/g, '').slice(0, 6);
   const safeTtlMinutes = Math.max(1, Math.min(15, Math.round(ttlMinutes)));
+  const mascotImageUrl =
+    options && 'mascotImageUrl' in options
+      ? parsePublicHttpsOrigin(options.mascotImageUrl || '')
+        ? options.mascotImageUrl || null
+        : null
+      : resolvePublicEmailMascotUrl();
+
+  const medallionInnerHtml = mascotImageUrl
+    ? [
+        `<img src="${escapeHtmlAttribute(mascotImageUrl)}"`,
+        ' alt="Maskot CiGap — Lapor Warga CiGap Ciputat"',
+        ' width="108" height="108"',
+        ' style="display:block;width:108px;height:108px;max-width:108px;border-radius:50%;border:5px solid #FFFFFF;background-color:#E8F0E8;object-fit:cover;object-position:center 45%;box-shadow:0 6px 18px rgba(38,59,53,0.18);outline:none;text-decoration:none;" />',
+      ].join('')
+    : [
+        '<table role="presentation" width="108" height="108" cellspacing="0" cellpadding="0" border="0" align="center" style="width:108px;height:108px;border-radius:50%;border:5px solid #FFFFFF;background-color:#263B35;box-shadow:0 6px 18px rgba(38,59,53,0.18);">',
+        '<tr><td align="center" valign="middle" style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,Arial,sans-serif;font-size:20px;font-weight:800;letter-spacing:0.4px;color:#FFFFFF;line-height:1;">CiGap</td></tr>',
+        '</table>',
+      ].join('');
 
   const html = [
     '<!DOCTYPE html>',
-    '<html lang="id">',
-    '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>',
-    '<body style="margin:0;padding:0;background-color:#f4f7f6;font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,Arial,sans-serif;color:#1e293b;">',
-    '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:24px 12px;">',
-    '<tr><td align="center">',
-    '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:540px;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;overflow:hidden;">',
-    '<tr><td style="background:#0f172a;padding:20px 28px;color:#ffffff;">',
-    '<div style="font-size:18px;font-weight:800;letter-spacing:0.3px;">CiGap</div>',
-    '<div style="font-size:12px;color:#cbd5e1;margin-top:2px;">Lapor Warga CiGap Ciputat</div>',
-    '</td></tr>',
-    '<tr><td style="padding:28px;">',
-    '<p style="margin:0 0 14px;font-size:14px;line-height:1.6;color:#0f172a;font-weight:600;">Halo,</p>',
-    '<p style="margin:0 0 18px;font-size:14px;line-height:1.6;color:#334155;">Kami menerima permintaan verifikasi alamat email untuk pengiriman laporan melalui CiGap (Lapor Warga CiGap Ciputat).</p>',
-    '<p style="margin:0 0 10px;font-size:13px;font-weight:600;color:#475569;">Kode verifikasi email Anda:</p>',
-    `<div style="margin:0 0 20px;padding:18px 20px;background:#f1f5f9;border:1px solid #cbd5e1;border-radius:12px;text-align:center;font-family:'Courier New',Courier,monospace;font-size:32px;font-weight:800;letter-spacing:10px;color:#0f172a;">${safeOtpCode}</div>`,
-    `<p style="margin:0 0 12px;font-size:14px;line-height:1.6;color:#334155;">Kode berlaku selama <strong>${safeTtlMinutes} menit</strong>.</p>`,
-    '<p style="margin:0 0 12px;font-size:13px;line-height:1.6;color:#b91c1c;font-weight:600;">Jangan berikan kode ini kepada siapa pun.</p>',
-    '<p style="margin:0 0 18px;font-size:13px;line-height:1.6;color:#64748b;">Apabila Anda tidak merasa meminta verifikasi ini, abaikan email tersebut.</p>',
-    '<p style="margin:0;font-size:14px;line-height:1.6;color:#334155;">Terima kasih.</p>',
-    '</td></tr>',
-    '<tr><td style="padding:16px 28px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:12px;color:#64748b;line-height:1.6;">',
-    '<strong>Tim CiGap</strong><br>Lapor Warga CiGap Ciputat',
-    '</td></tr>',
+    '<html lang="id" xmlns="http://www.w3.org/1999/xhtml">',
+    '<head>',
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width,initial-scale=1.0">',
+    '<meta http-equiv="X-UA-Compatible" content="IE=edge">',
+    '<meta name="x-apple-disable-message-reformatting">',
+    '<title>Verifikasi Email Anda — CiGap</title>',
+    '</head>',
+    '<body style="margin:0;padding:0;width:100%;background-color:#F7F6F0;font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,Helvetica,Arial,sans-serif;color:#202A27;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;">',
+    `<div style="display:none;max-height:0;overflow:hidden;opacity:0;font-size:1px;line-height:1px;color:#F7F6F0;">Kode verifikasi email CiGap Anda berlaku selama ${safeTtlMinutes} menit. Jangan bagikan kode ini kepada siapa pun.</div>`,
+    '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;background-color:#F7F6F0;border-collapse:collapse;">',
+    '<tr>',
+    '<td align="center" style="padding:28px 14px;">',
+    '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;max-width:560px;background-color:#FFFFFF;border:1px solid #E2E8E2;border-radius:20px;overflow:hidden;border-collapse:separate;box-shadow:0 10px 30px rgba(38,59,53,0.08);">',
+    // Top Header — Forest Green #263B35
+    '<tr>',
+    '<td align="center" style="background-color:#263B35;background-image:linear-gradient(180deg,#263B35 0%,#2E4740 100%);padding:34px 28px 22px 28px;text-align:center;">',
+    '<div style="font-size:32px;font-weight:800;letter-spacing:-0.4px;line-height:1.15;color:#FFFFFF;margin:0;">CiGap</div>',
+    '<div style="font-size:14px;font-weight:500;letter-spacing:0.2px;line-height:1.45;color:#E8F0E8;margin:6px 0 0 0;">Lapor Warga CiGap Ciputat</div>',
+    '</td>',
+    '</tr>',
+    // Overlapping Circular Mascot Band (Split-background row: top half #263B35, bottom half #FFFFFF)
+    '<tr>',
+    '<td align="center" style="background-color:#263B35;background-image:linear-gradient(180deg,#2E4740 0%,#2E4740 50%,#FFFFFF 50%,#FFFFFF 100%);padding:0 24px 6px 24px;text-align:center;">',
+    '<table role="presentation" cellspacing="0" cellpadding="0" border="0" align="center" style="margin:0 auto;border-collapse:collapse;">',
+    '<tr>',
+    `<td align="center" style="padding:0;line-height:0;">${medallionInnerHtml}</td>`,
+    '</tr>',
     '</table>',
-    '</td></tr>',
+    '</td>',
+    '</tr>',
+    // Main White Card Content
+    '<tr>',
+    '<td align="center" style="background-color:#FFFFFF;padding:20px 32px 30px 32px;">',
+    '<h1 style="margin:0 0 12px 0;font-size:24px;font-weight:800;line-height:1.3;color:#202A27;text-align:center;letter-spacing:-0.2px;">Halo, Warga Ciputat!</h1>',
+    '<p style="margin:0 0 8px 0;font-size:15px;line-height:1.65;color:#3B4A45;text-align:center;">Kami menerima permintaan verifikasi alamat email Anda untuk melanjutkan proses pengiriman laporan melalui CiGap.</p>',
+    '<p style="margin:0 0 24px 0;font-size:15px;line-height:1.65;color:#3B4A45;text-align:center;">Gunakan kode verifikasi berikut untuk menyelesaikan proses tersebut.</p>',
+    // Highlighted OTP Card with Sage Green (#78977A) Accent
+    '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;max-width:440px;margin:0 auto 22px auto;background-color:#FFFFFF;border:1px solid #D7E2D8;border-left:5px solid #78977A;border-radius:14px;box-shadow:0 6px 18px rgba(38,59,53,0.07);border-collapse:separate;">',
+    '<tr>',
+    '<td align="center" style="padding:24px 18px 20px 18px;text-align:center;">',
+    `<div style="font-family:\'SFMono-Regular\',Consolas,\'Liberation Mono\',Menlo,Courier,monospace;font-size:38px;font-weight:800;letter-spacing:10px;padding-left:10px;line-height:1.2;color:#202A27;text-align:center;">${safeOtpCode}</div>`,
+    `<div style="margin:12px 0 0 0;font-size:13px;font-weight:600;line-height:1.4;color:#557258;text-align:center;">Berlaku selama ${safeTtlMinutes} menit.</div>`,
+    '</td>',
+    '</tr>',
+    '</table>',
+    // Security Notice Banner — Soft Green #E8F0E8
+    '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;max-width:440px;margin:0 auto;background-color:#E8F0E8;border:1px solid #D3E2D4;border-radius:12px;border-collapse:separate;">',
+    '<tr>',
+    '<td style="padding:14px 18px;text-align:center;">',
+    '<p style="margin:0 0 6px 0;font-size:13px;font-weight:600;line-height:1.6;color:#263B35;text-align:center;">Demi keamanan akun Anda, jangan membagikan kode verifikasi ini kepada siapa pun, termasuk pihak yang mengaku sebagai petugas CiGap.</p>',
+    '<p style="margin:0;font-size:12.5px;font-weight:400;line-height:1.55;color:#475B54;text-align:center;">Jika Anda tidak merasa melakukan permintaan verifikasi, abaikan email ini.</p>',
+    '</td>',
+    '</tr>',
+    '</table>',
+    '</td>',
+    '</tr>',
+    // Official CiGap Footer (No unverified contact/support addresses)
+    '<tr>',
+    '<td align="center" style="background-color:#FAFBF9;border-top:1px solid #E6ECE6;padding:20px 28px 24px 28px;text-align:center;">',
+    '<p style="margin:0 0 4px 0;font-size:13px;font-weight:700;line-height:1.5;color:#263B35;">CiGap — Lapor Warga CiGap Ciputat</p>',
+    '<p style="margin:0 0 8px 0;font-size:12px;line-height:1.55;color:#52645D;">Mewujudkan pelayanan publik yang lebih responsif, transparan, dan terintegrasi.</p>',
+    '<p style="margin:0;font-size:11.5px;line-height:1.5;color:#73847D;">Email ini dikirim secara otomatis. Mohon tidak membalas email ini.</p>',
+    '</td>',
+    '</tr>',
+    '</table>',
+    '</td>',
+    '</tr>',
     '</table>',
     '</body>',
     '</html>',
   ].join('');
 
   const text = [
-    'Halo,',
+    'CiGap — Lapor Warga CiGap Ciputat',
     '',
-    'Kami menerima permintaan verifikasi alamat email untuk pengiriman laporan melalui CiGap (Lapor Warga CiGap Ciputat).',
+    'Halo, Warga Ciputat!',
     '',
-    'Kode verifikasi email Anda:',
+    'Kami menerima permintaan verifikasi alamat email Anda untuk melanjutkan proses pengiriman laporan melalui CiGap.',
+    'Gunakan kode verifikasi berikut untuk menyelesaikan proses tersebut.',
     '',
     safeOtpCode,
     '',
-    `Kode berlaku selama ${safeTtlMinutes} menit.`,
+    `Berlaku selama ${safeTtlMinutes} menit.`,
     '',
-    'Jangan berikan kode ini kepada siapa pun.',
+    'Demi keamanan akun Anda, jangan membagikan kode verifikasi ini kepada siapa pun, termasuk pihak yang mengaku sebagai petugas CiGap.',
+    'Jika Anda tidak merasa melakukan permintaan verifikasi, abaikan email ini.',
     '',
-    'Apabila Anda tidak merasa meminta verifikasi ini, abaikan email tersebut.',
-    '',
-    'Terima kasih.',
-    '',
-    'Tim CiGap',
-    'Lapor Warga CiGap Ciputat',
+    '---',
+    'CiGap — Lapor Warga CiGap Ciputat',
+    'Mewujudkan pelayanan publik yang lebih responsif, transparan, dan terintegrasi.',
+    'Email ini dikirim secara otomatis. Mohon tidak membalas email ini.',
   ].join('\n');
 
   return {
-    subject: 'Kode Verifikasi Email — CiGap',
+    subject: 'Verifikasi Email Anda — CiGap',
     html,
     text,
+    mascotImageUrl,
   };
 }
 

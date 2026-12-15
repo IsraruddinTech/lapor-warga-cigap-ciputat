@@ -340,15 +340,26 @@ export async function lookupReportByTrackingToken(
   return res.json();
 }
 
+export interface UploadPhotoMetadata {
+  originalFilename?: string;
+  declaredMimeType?: string;
+}
+
 export async function uploadReportPhoto(
   dataUrl: string,
-  caption?: string
+  caption?: string,
+  metadata?: UploadPhotoMetadata
 ): Promise<ReportPhoto> {
   const res = await fetch('/api/uploads', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ dataUrl, caption }),
+    body: JSON.stringify({
+      dataUrl,
+      caption,
+      ...(metadata?.originalFilename ? { originalFilename: metadata.originalFilename } : {}),
+      ...(metadata?.declaredMimeType ? { declaredMimeType: metadata.declaredMimeType } : {}),
+    }),
   });
   if (!res.ok) {
     throw await parseErrorResponse(res, 'Gagal mengunggah foto ke server.');
@@ -359,7 +370,8 @@ export async function uploadReportPhoto(
 export async function uploadAdminPhoto(
   dataUrl: string,
   caption?: string,
-  reportId?: string
+  reportId?: string,
+  metadata?: UploadPhotoMetadata
 ): Promise<ReportPhoto> {
   const res = await fetch('/api/admin/uploads', {
     method: 'POST',
@@ -372,6 +384,8 @@ export async function uploadAdminPhoto(
       dataUrl,
       caption,
       ...(reportId ? { reportId } : {}),
+      ...(metadata?.originalFilename ? { originalFilename: metadata.originalFilename } : {}),
+      ...(metadata?.declaredMimeType ? { declaredMimeType: metadata.declaredMimeType } : {}),
     }),
   });
   if (!res.ok) {
@@ -503,6 +517,41 @@ export async function deleteReportOnServer(reportId: string): Promise<void> {
   if (!res.ok) {
     throw await parseErrorResponse(res, 'Gagal menghapus laporan.');
   }
+}
+
+export type ReportRelationAction =
+  | 'mark_related'
+  | 'confirm_supporting'
+  | 'mark_not_duplicate'
+  | 'unlink_relation';
+
+export async function reviewReportRelation(
+  reportId: string,
+  payload: {
+    action: ReportRelationAction;
+    relatedReportId: string;
+    primaryReportId?: string;
+    reason?: string;
+  }
+): Promise<{
+  report: ReportItem;
+  primaryReport?: ReportItem;
+  relatedReport?: ReportItem;
+  message?: string;
+}> {
+  const res = await fetch(`/api/admin/reports/${encodeURIComponent(reportId)}/relations`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      ...getCsrfHeaders(),
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw await parseErrorResponse(res, 'Gagal memperbarui relasi laporan terkait.');
+  }
+  return res.json();
 }
 
 export interface UpvoteReportResponse {
@@ -760,11 +809,21 @@ export async function updateStaffAccountOnServer(
 export async function fetchAuditLogs(params: {
   action?: string;
   search?: string;
+  ticketId?: string;
+  actor?: string;
+  targetStatus?: string;
+  dateFrom?: string;
+  dateTo?: string;
   limit?: number;
 } = {}): Promise<{ logs: AuditLogEntry[]; total: number }> {
   const qs = new URLSearchParams();
   if (params.action && params.action !== 'ALL') qs.set('action', params.action);
   if (params.search) qs.set('search', params.search);
+  if (params.ticketId) qs.set('ticketId', params.ticketId);
+  if (params.actor) qs.set('actor', params.actor);
+  if (params.targetStatus && params.targetStatus !== 'all') qs.set('targetStatus', params.targetStatus);
+  if (params.dateFrom) qs.set('dateFrom', params.dateFrom);
+  if (params.dateTo) qs.set('dateTo', params.dateTo);
   if (params.limit) qs.set('limit', String(params.limit));
 
   const res = await fetch(`/api/admin/audit-logs?${qs.toString()}`, {

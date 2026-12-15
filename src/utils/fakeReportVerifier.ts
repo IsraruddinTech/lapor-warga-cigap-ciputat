@@ -1,4 +1,11 @@
-import type { ReportCategory, KelurahanCiputat, ReportItem, FakeReportVerification } from '../types.ts';
+import type {
+  DuplicateAnalysisResult,
+  FakeReportVerification,
+  KelurahanCiputat,
+  PhotoValidationStatus,
+  ReportCategory,
+  ReportItem,
+} from '../types.ts';
 import {
   CIPUTAT_DISTRICT_BBOX,
   validateCiputatCoordinate,
@@ -60,21 +67,22 @@ export interface VerificationInput {
   kelurahan: KelurahanCiputat;
   coordinates: { lat: number; lng: number };
   photoUrl: string;
+  photoValidationStatus?: PhotoValidationStatus;
   reporterPhone?: string;
   reporterEmailVerified?: boolean;
   isAnonymous: boolean;
   existingReports?: ReportItem[];
+  duplicateAnalysis?: DuplicateAnalysisResult;
 }
 
 /**
- * Algoritma Penilaian Keaslian & Deteksi Laporan Palsu CIGAP
+ * Algoritma Penilaian Indikator Awal & Perlindungan Laporan CIGAP
  */
 export function verifyReportAuthenticity(input: VerificationInput): FakeReportVerification {
   const reasons: string[] = [];
   let trustScore = 100;
 
   // 1. Verifikasi Wilayah Layanan Berbasis Poligon Administratif Kecamatan Ciputat
-  // Catatan: Validasi luar cakupan wilayah ditangani sebagai batasan area layanan (bukan penentu laporan hoaks).
   const hasValidCoords =
     Boolean(input.coordinates) &&
     typeof input.coordinates.lat === 'number' &&
@@ -100,21 +108,26 @@ export function verifyReportAuthenticity(input: VerificationInput): FakeReportVe
     );
   }
 
-  // 2. Verifikasi Foto Bukti
-  let isPhotoAuthentic = false;
+  // 2. Validasi Teknis Foto Bukti (bukan klaim keaslian dunia nyata)
+  let isPhotoTechnicallyValid = false;
   if (!input.photoUrl || input.photoUrl.trim() === '') {
     trustScore -= 30;
     reasons.push('Tidak ada foto bukti lapangan yang dilampirkan.');
+  } else if (input.photoValidationStatus === 'invalid') {
+    trustScore -= 35;
+    reasons.push('Berkas foto tidak lolos pemeriksaan teknis format/struktur file gambar.');
+  } else if (input.photoValidationStatus === 'needs_review') {
+    isPhotoTechnicallyValid = true;
+    trustScore -= 5;
+    reasons.push('Foto valid secara teknis namun memerlukan pemeriksaan visual oleh petugas.');
   } else {
-    // Foto ada, cek apakah format valid
-    isPhotoAuthentic = true;
+    isPhotoTechnicallyValid = true;
   }
 
   // 3. Analisis Anti-Spam & Kualitas Teks
   let antiSpamScore = 100;
   const combinedText = `${input.title} ${input.description}`.toLowerCase();
 
-  // Cek panjang teks
   if (input.title.trim().length < 8) {
     antiSpamScore -= 30;
     reasons.push('Judul laporan terlalu singkat (kurang dari 8 karakter).');
@@ -125,7 +138,6 @@ export function verifyReportAuthenticity(input: VerificationInput): FakeReportVe
     reasons.push('Deskripsi kondisi lapangan kurang spesifik.');
   }
 
-  // Cek pola spam / gibberish
   let hasSpamPattern = false;
   for (const pattern of SPAM_PATTERNS) {
     if (pattern.test(combinedText)) {
@@ -140,7 +152,6 @@ export function verifyReportAuthenticity(input: VerificationInput): FakeReportVe
     reasons.push('Terdeteksi pola kata acak/spam/tidak bermakna pada narasi laporan.');
   }
 
-  // Cek keberadaan kata kunci fasilitas publik
   const matchedKeywords = CIVIC_KEYWORDS.filter((kw) => combinedText.includes(kw));
   if (matchedKeywords.length === 0) {
     antiSpamScore -= 20;
@@ -148,13 +159,28 @@ export function verifyReportAuthenticity(input: VerificationInput): FakeReportVe
     reasons.push('Tidak ditemukan istilah fasilitas publik/kondisi lingkungan yang relevan.');
   }
 
-  // 4. Deteksi Duplikasi Laporan (Cluster Proximity Check)
+  // 4. Deteksi Duplikasi Laporan (Mengutamakan hasil Smart Duplicate Detection jika tersedia)
   let duplicateRisk: 'rendah' | 'sedang' | 'tinggi' = 'rendah';
   let duplicateReportId: string | undefined;
 
-  if (hasValidCoords && input.existingReports && input.existingReports.length > 0) {
+  if (input.duplicateAnalysis && input.duplicateAnalysis.candidates.length > 0) {
+    const topCandidate = input.duplicateAnalysis.candidates[0];
+    duplicateReportId = topCandidate.candidateReportId;
+    if (input.duplicateAnalysis.overallRisk === 'high') {
+      duplicateRisk = 'tinggi';
+      trustScore -= 8;
+      reasons.push(
+        `Terdeteksi kandidat laporan serupa (#${topCandidate.candidateReportId}, ${topCandidate.distanceMeters} m, skor kemiripan ${topCandidate.similarityScore}/100) untuk ditinjau petugas tanpa penggabungan otomatis.`
+      );
+    } else if (input.duplicateAnalysis.overallRisk === 'medium') {
+      duplicateRisk = 'sedang';
+      reasons.push(
+        `Ditemukan laporan berdekatan (#${topCandidate.candidateReportId}, ${topCandidate.distanceMeters} m) sebagai referensi petugas.`
+      );
+    }
+  } else if (hasValidCoords && input.existingReports && input.existingReports.length > 0) {
     const nearbyReports = input.existingReports.filter((rep) => {
-      if (rep.category !== input.category) return false;
+      if (rep.status === 'ditolak' || rep.category !== input.category) return false;
       if (
         !rep.coordinates ||
         typeof rep.coordinates.lat !== 'number' ||
@@ -170,16 +196,15 @@ export function verifyReportAuthenticity(input: VerificationInput): FakeReportVe
         rep.coordinates.lat,
         rep.coordinates.lng
       );
-      // Dalam radius 250 meter dengan kategori masalah yang sama
       return distance <= 250;
     });
 
     if (nearbyReports.length >= 2) {
       duplicateRisk = 'tinggi';
       duplicateReportId = nearbyReports[0].id;
-      trustScore -= 10;
+      trustScore -= 8;
       reasons.push(
-        `Terdeteksi laporan serupa di radius <250m (#${nearbyReports[0].id}). Potensi duplikasi pengaduan untuk objek yang sama.`
+        `Terdeteksi beberapa laporan kategori sama di radius <=250 m (#${nearbyReports[0].id}) untuk peninjauan petugas.`
       );
     } else if (nearbyReports.length === 1) {
       duplicateRisk = 'sedang';
@@ -191,7 +216,6 @@ export function verifyReportAuthenticity(input: VerificationInput): FakeReportVe
   let contactVerified = false;
 
   if (input.isAnonymous) {
-    // Mode anonim diizinkan dan terproteksi
     contactVerified = true;
   } else {
     const emailVerified = input.reporterEmailVerified === true;
@@ -210,11 +234,9 @@ export function verifyReportAuthenticity(input: VerificationInput): FakeReportVe
         );
       }
     } else if (!emailVerified) {
-      // Tidak anonim dan tidak memiliki kontak terverifikasi
       trustScore -= 5;
     }
 
-    // Email OTP yang valid dapat menjadi alternatif verifikasi kontak.
     if (emailVerified) {
       contactVerified = true;
     }
@@ -237,10 +259,10 @@ export function verifyReportAuthenticity(input: VerificationInput): FakeReportVe
     trustScore,
     isSuspectedFake,
     verdict,
-    reasons: reasons.length > 0 ? reasons : ['Semua parameter verifikasi memenuhi standar validitas CIGAP.'],
+    reasons: reasons.length > 0 ? reasons : ['Semua parameter pemeriksaan teknis memenuhi standar CIGAP.'],
     checks: {
       gpsRadiusValid: isGpsInsideCiputat,
-      photoAuthenticity: isPhotoAuthentic,
+      photoAuthenticity: isPhotoTechnicallyValid,
       antiSpamScore: Math.max(0, antiSpamScore),
       contactVerified,
       duplicateClusterRisk: duplicateRisk,
@@ -250,37 +272,38 @@ export function verifyReportAuthenticity(input: VerificationInput): FakeReportVe
 }
 
 /**
- * Panduan Edukasi 5 Lapisan Pencegahan Laporan Palsu di CIGAP
+ * Panduan Edukasi 5 Lapisan Perlindungan Laporan & Anti-Spam di CIGAP
  */
 export const ANTI_FRAUD_LAYERS = [
   {
     step: '1',
-    title: 'Geofencing & GPS Radius Ciputat',
-    desc: 'Sistem secara otomatis mengunci koordinat perangkat pelapor agar berada dalam batas 7 Kelurahan Kecamatan Ciputat (Ciputat, Cipayung, Serua, Serua Indah, Sawah Baru, Sawah, Jombang). Laporan di luar koordinat akan otomatis ditandai.',
-    tag: 'Sistem Otomatis',
+    title: 'Geofencing & Batas Wilayah Kecamatan Ciputat',
+    desc: 'Sistem memvalidasi titik koordinat pengaduan agar berada dalam batas 7 Kelurahan Kecamatan Ciputat (Ciputat, Cipayung, Serua, Serua Indah, Sawah Baru, Sawah, Jombang). Koordinat di perbatasan ditandai untuk konfirmasi petugas.',
+    tag: 'Geofencing Poligon',
   },
   {
     step: '2',
-    title: 'Audit Metadata Foto & AI Image Validator',
-    desc: 'Foto yang diunggah divalidasi keasliannya dari kamera ponsel secara langsung (mendeteksi rasio, pencahayaan, dan pencegahan unggahan gambar unduhan internet/stok tidak relevan).',
-    tag: 'AI Verification',
+    title: 'Validasi Teknis Foto & Proteksi Privasi EXIF',
+    desc: 'Setiap foto bukti diperiksa tanda tangan file (magic bytes), struktur decode gambar, dimensi, serta kecocokan MIME/ekstensi pada server. Metadata EXIF GPS/perangkat dibersihkan sebelum penyimpanan privat dan tidak pernah menjadi klaim otentisitas foto.',
+    tag: 'Validasi Teknis',
   },
   {
     step: '3',
-    title: 'Pendeteksi Duplikasi (Cluster Anti-Spam)',
-    desc: 'Jika suatu jalan rusak atau tumpukan sampah sudah pernah dilaporkan dalam radius 250m, laporan berikutnya tidak membebani server melainkan digabung sebagai "Penguat Prioritas" (Upvote Kolektif Warga).',
-    tag: 'Smart Clustering',
+    title: 'Deteksi Laporan Serupa Berbasis Radius & Konteks',
+    desc: 'Sistem menandai kandidat laporan serupa dalam radius 250 m berdasarkan jarak Haversine, kategori, kemiripan judul/deskripsi, dan kata kunci fasilitas. Tiket warga tidak pernah dihapus atau digabung otomatis; petugas menentukan relasi pendukung secara teraudit.',
+    tag: 'Smart Duplicate Check',
   },
   {
     step: '4',
     title: 'Penyaring Teks Semantik Anti-Spam / Kata Terlarang',
-    desc: 'Algoritma mendeteksi teks main-main, spam acak (gibberish), atau kalimat provokasi tanpa objek fasilitas fisik yang jelas, serta memberikan skor kualitas narasi.',
+    desc: 'Algoritma mendeteksi teks main-main, spam acak (gibberish), atau narasi tanpa objek fasilitas fisik yang jelas, serta memberikan skor kualitas narasi.',
     tag: 'Text Analytics',
   },
   {
     step: '5',
-    title: 'Verifikasi Dua Langkah & Konsekuensi Hukum',
-    desc: 'Setiap laporan dicatat dengan jejak audit digital. Pelaporan palsu atau fitnah sengaja dapat dilacak dan dikenai sanksi administratif Pemkot Tangsel serta Pasal 27 & 35 UU ITE.',
-    tag: 'SOP & Regulasi',
+    title: 'Jejak Audit Digital & Otorisasi Petugas',
+    desc: 'Setiap pembuatan laporan, pemeriksaan foto, penandaan laporan serupa, dan keputusan verifikasi dicatat pada log audit terstruktur dengan penindakan sesuai ketentuan Pemkot Tangsel & UU ITE.',
+    tag: 'Audit Trail & SOP',
   },
 ];
+

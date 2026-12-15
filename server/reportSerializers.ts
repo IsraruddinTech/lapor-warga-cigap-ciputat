@@ -644,7 +644,12 @@ function sanitizePublicFeedback(r: StoredReportRecord): UserFeedback | undefined
 
 function buildPublicReportCore(
   r: StoredReportRecord,
-  options: { hasSupported?: boolean; hideMedia?: boolean; allowedOrigins?: Iterable<string> } = {}
+  options: {
+    hasSupported?: boolean;
+    hideMedia?: boolean;
+    allowedOrigins?: Iterable<string>;
+    allReports?: readonly StoredReportRecord[];
+  } = {}
 ): PublicReportItem {
   const effectiveMode = resolveEffectiveIdentityMode(r);
   const isAnonymousPublic =
@@ -700,6 +705,28 @@ function buildPublicReportCore(
   if (feedback) dto.feedback = feedback;
   if (typeof options.hasSupported === 'boolean') dto.hasSupported = options.hasSupported;
 
+  // Expose ONLY safe relation count/primary link when confirmed; NEVER leak duplicate scores/candidates/EXIF/validation internals
+  if (typeof r.supportingReportCount === 'number' && r.supportingReportCount > 0) {
+    dto.supportingReportCount = r.supportingReportCount;
+  }
+  const confirmedPrimaryId =
+    r.reportRelation?.relationStatus === 'confirmed_supporting' &&
+    typeof r.primaryReportId === 'string' &&
+    r.primaryReportId.trim()
+      ? r.primaryReportId.trim()
+      : undefined;
+  if (confirmedPrimaryId) {
+    const primaryExistsAndPublic = options.allReports
+      ? (() => {
+          const primaryRep = options.allReports.find((item) => item.id === confirmedPrimaryId);
+          return Boolean(primaryRep && !isReportQuarantinedOrRejected(primaryRep));
+        })()
+      : true;
+    if (primaryExistsAndPublic) {
+      dto.primaryReportId = confirmedPrimaryId;
+    }
+  }
+
   return dto;
 }
 
@@ -711,12 +738,17 @@ function buildPublicReportCore(
  */
 export function serializePublicReport(
   r: StoredReportRecord,
-  options: { hasSupported?: boolean; allowedOrigins?: Iterable<string> } = {}
+  options: {
+    hasSupported?: boolean;
+    allowedOrigins?: Iterable<string>;
+    allReports?: readonly StoredReportRecord[];
+  } = {}
 ): PublicReportItem {
   return buildPublicReportCore(r, {
     hasSupported: options.hasSupported,
     hideMedia: isReportQuarantinedOrRejected(r),
     allowedOrigins: options.allowedOrigins,
+    allReports: options.allReports,
   });
 }
 
@@ -728,11 +760,15 @@ export function serializePublicReport(
  */
 export function serializeTrackingReport(
   r: StoredReportRecord,
-  options: { allowedOrigins?: Iterable<string> } = {}
+  options: {
+    allowedOrigins?: Iterable<string>;
+    allReports?: readonly StoredReportRecord[];
+  } = {}
 ): TrackingReportItem {
   const base = buildPublicReportCore(r, {
     hideMedia: isReportQuarantinedOrRejected(r),
     allowedOrigins: options.allowedOrigins,
+    allReports: options.allReports,
   });
   const trackingDto: TrackingReportItem = { ...base };
   const safeRejection = buildSafePublicRejectionSummary(r);
@@ -754,6 +790,12 @@ function sanitizeStaffPhotos(r: StoredReportRecord): ReportPhoto[] {
     };
     if (typeof p.caption === 'string' && p.caption.trim()) {
       item.caption = p.caption.trim();
+    }
+    if (p.validationStatus) {
+      item.validationStatus = p.validationStatus;
+    }
+    if (p.validationSummary) {
+      item.validationSummary = p.validationSummary;
     }
     out.push(item);
   }
@@ -874,6 +916,21 @@ export function serializeStaffReport(
   }
   if (r.verification) {
     dto.verification = r.verification as FakeReportVerification;
+  }
+  if (r.photoValidationSummary) {
+    dto.photoValidationSummary = r.photoValidationSummary;
+  }
+  if (r.duplicateAnalysis) {
+    dto.duplicateAnalysis = r.duplicateAnalysis;
+  }
+  if (r.reportRelation) {
+    dto.reportRelation = r.reportRelation;
+  }
+  if (typeof r.supportingReportCount === 'number') {
+    dto.supportingReportCount = r.supportingReportCount;
+  }
+  if (r.primaryReportId !== undefined) {
+    dto.primaryReportId = r.primaryReportId;
   }
 
   return dto;
