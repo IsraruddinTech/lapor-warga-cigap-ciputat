@@ -859,7 +859,22 @@ async function main() {
       assert.ok(row.metadata_json && typeof row.metadata_json === 'object');
       assert.equal(row.metadata_json.reportId, R2);
       assert.equal(row.metadata_json.relatedReportId, R3);
+      assert.equal(row.metadata_json.relationAction, 'confirm_supporting');
       assert.equal(row.metadata_json.primaryReportId, R2);
+      assert.equal(row.metadata_json.supportingReportCount, 1);
+      assert.equal(row.metadata_json.otpCode, undefined);
+      assert.equal(row.metadata_json.trackingToken, undefined);
+      assert.equal(row.metadata_json.passwordHash, undefined);
+      assert.equal(row.metadata_json.reporterEmail, undefined);
+      assert.equal(row.metadata_json.reporterPhone, undefined);
+
+      const reloaded = await loadSnapshotFromPostgres(pool);
+      const reloadedAudit = reloaded.auditLogs.find((a) => a.id === AUD_1);
+      assert.ok(reloadedAudit, 'Audit log yang disimpan wajib terbaca kembali oleh loadSnapshotFromPostgres()');
+      assert.equal(reloadedAudit.targetType, 'relation');
+      assert.equal(reloadedAudit.targetId, R2);
+      assert.equal(reloadedAudit.metadata?.relatedReportId, R3);
+      assert.equal(reloadedAudit.metadata?.relationAction, 'confirm_supporting');
 
       const serialized = JSON.stringify(row);
       for (const secretSentinel of [

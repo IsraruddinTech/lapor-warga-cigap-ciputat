@@ -6939,7 +6939,7 @@ import path2 from "path";
 var STATIC_ASSETS_MANIFEST = {
   version: 1,
   generated: true,
-  generatedAt: "2026-12-15T10:41:42.260Z",
+  generatedAt: "2026-12-15T10:50:38.763Z",
   sourceDir: "dist/assets/images",
   entries: [
     {
@@ -8413,7 +8413,18 @@ function formatAuditWibNow(date = /* @__PURE__ */ new Date()) {
     return date.toISOString();
   }
 }
-var AUDIT_SENSITIVE_KEY_RE = /(otp|code|token|grant|secret|password|hash|base64|dataurl|phone|telepon|email|exif|gps|lat|lng|device|model|imei)/i;
+var AUDIT_SENSITIVE_KEY_RE = /(otp|code|token|grant|secret|password|hash|base64|data[-_]?url|phone|telepon|email|exif|gps|latitude|longitude|device|model|imei)/i;
+var AUDIT_SENSITIVE_SHORT_GEO_TOKEN_RE = /(?:^|[^a-z])(lat|lng)(?:[^a-z]|$)/i;
+function isSensitiveAuditMetadataKey(key) {
+  if (key === "hasTrackingToken") {
+    return false;
+  }
+  if (AUDIT_SENSITIVE_KEY_RE.test(key)) {
+    return true;
+  }
+  const camelSplit = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+  return AUDIT_SENSITIVE_SHORT_GEO_TOKEN_RE.test(camelSplit);
+}
 function redactAuditText(raw) {
   return raw.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, "[data-image-redacted]").replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[email-redacted]").replace(/(?:\+62|62|0)8[\d\s-]{7,14}/g, "[phone-redacted]").replace(/\b(?:tok|CIGAP)-[A-Za-z0-9-]{4,}\b/g, "[token-redacted]");
 }
@@ -8431,7 +8442,7 @@ function sanitizeAuditMetadataValue(value, depth = 0) {
   if (typeof value === "object") {
     const out = {};
     for (const [key, val] of Object.entries(value)) {
-      if (AUDIT_SENSITIVE_KEY_RE.test(key) && key !== "hasTrackingToken") {
+      if (isSensitiveAuditMetadataKey(key)) {
         continue;
       }
       const cleaned = sanitizeAuditMetadataValue(val, depth + 1);

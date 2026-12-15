@@ -230,9 +230,16 @@ async function main() {
             reason: 'Cek ulang rahasia@contoh.id',
             metadata: {
               reportId: 'CPT-2026-001',
+              relatedReportId: 'CPT-2026-002',
+              relationAction: 'confirm_supporting',
               otpCode: '123456',
               trackingToken: 'tok-Secret999',
               exifGps: '-6.31,106.74',
+              lat: -6.31,
+              lng: 106.74,
+              geoLat: -6.31,
+              latitude: -6.31,
+              photoDataUrl: 'data:image/png;base64,AAAA',
               deviceModel: 'iPhone 15',
               rawBase64: 'AAAA',
               toStatus: 'diverifikasi',
@@ -248,8 +255,15 @@ async function main() {
           assert.equal(recorded.metadata?.otpCode, undefined);
           assert.equal(recorded.metadata?.trackingToken, undefined);
           assert.equal(recorded.metadata?.exifGps, undefined);
+          assert.equal(recorded.metadata?.lat, undefined);
+          assert.equal(recorded.metadata?.lng, undefined);
+          assert.equal(recorded.metadata?.geoLat, undefined);
+          assert.equal(recorded.metadata?.latitude, undefined);
+          assert.equal(recorded.metadata?.photoDataUrl, undefined);
           assert.equal(recorded.metadata?.deviceModel, undefined);
           assert.equal(recorded.metadata?.rawBase64, undefined);
+          assert.equal(recorded.metadata?.relatedReportId, 'CPT-2026-002');
+          assert.equal(recorded.metadata?.relationAction, 'confirm_supporting');
           assert.equal(recorded.metadata?.toStatus, 'diverifikasi');
           assert.equal(recorded.metadata?.hasTrackingToken, true);
           assert.ok(redactAuditText('081299998888').includes('[phone-redacted]'));

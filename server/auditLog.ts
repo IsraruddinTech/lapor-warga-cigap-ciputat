@@ -43,7 +43,20 @@ function formatAuditWibNow(date: Date = new Date()): string {
 }
 
 const AUDIT_SENSITIVE_KEY_RE =
-  /(otp|code|token|grant|secret|password|hash|base64|dataurl|phone|telepon|email|exif|gps|lat|lng|device|model|imei)/i;
+  /(otp|code|token|grant|secret|password|hash|base64|data[-_]?url|phone|telepon|email|exif|gps|latitude|longitude|device|model|imei)/i;
+
+const AUDIT_SENSITIVE_SHORT_GEO_TOKEN_RE = /(?:^|[^a-z])(lat|lng)(?:[^a-z]|$)/i;
+
+export function isSensitiveAuditMetadataKey(key: string): boolean {
+  if (key === 'hasTrackingToken') {
+    return false;
+  }
+  if (AUDIT_SENSITIVE_KEY_RE.test(key)) {
+    return true;
+  }
+  const camelSplit = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2');
+  return AUDIT_SENSITIVE_SHORT_GEO_TOKEN_RE.test(camelSplit);
+}
 
 export function redactAuditText(raw: string): string {
   return raw
@@ -70,7 +83,7 @@ export function sanitizeAuditMetadataValue(value: unknown, depth: number = 0): u
   if (typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-      if (AUDIT_SENSITIVE_KEY_RE.test(key) && key !== 'hasTrackingToken') {
+      if (isSensitiveAuditMetadataKey(key)) {
         continue;
       }
       const cleaned = sanitizeAuditMetadataValue(val, depth + 1);
