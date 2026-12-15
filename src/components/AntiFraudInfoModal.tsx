@@ -9,7 +9,6 @@ import {
   FileCheck, 
   AlertTriangle, 
   Scale, 
-  CheckCircle2, 
   Lock,
   ChevronRight
 } from 'lucide-react';
@@ -108,39 +107,6 @@ export const AntiFraudInfoModal: React.FC<AntiFraudInfoModalProps> = ({
                   </p>
                 </div>
               ))}
-            </div>
-          </div>
-
-          {/* Indikator Skor Keaslian (Trust Index) */}
-          <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-3">
-            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
-              <CheckCircle2 size={16} className="text-emerald-500" />
-              Standar Skor Keaslian Laporan (Trust Index)
-            </h4>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
-              <div className="p-3 rounded-xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 text-center">
-                <div className="font-extrabold text-sky-700 dark:text-sky-300 text-base">80% – 100%</div>
-                <div className="font-bold text-slate-900 dark:text-white mt-0.5">Sangat Kredibel</div>
-                <p className="text-[10px] text-slate-500 mt-1">
-                  GPS cocok, foto bukti jelas, teks spesifik. Langsung diteruskan ke dinas terkait.
-                </p>
-              </div>
-
-              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-center">
-                <div className="font-extrabold text-amber-700 dark:text-amber-300 text-base">50% – 79%</div>
-                <div className="font-bold text-slate-900 dark:text-white mt-0.5">Perlu Tinjauan Lapangan</div>
-                <p className="text-[10px] text-slate-500 mt-1">
-                  Ada potensi duplikasi atau foto kurang fokus. Petugas posko melakukan cek via WA/lapangan.
-                </p>
-              </div>
-
-              <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-center">
-                <div className="font-extrabold text-rose-700 dark:text-rose-300 text-base">&lt; 50%</div>
-                <div className="font-bold text-slate-900 dark:text-white mt-0.5">Peringatan Hoaks</div>
-                <p className="text-[10px] text-slate-500 mt-1">
-                  Koordinat di luar Ciputat, terdeteksi kata spam atau foto stok. Ditahan di karantina audit.
-                </p>
-              </div>
             </div>
           </div>
 

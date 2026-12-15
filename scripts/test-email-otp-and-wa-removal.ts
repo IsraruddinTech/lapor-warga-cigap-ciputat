@@ -23,18 +23,22 @@ import {
   isPersistedTicketId,
 } from '../src/utils/whatsappNotification.ts';
 import {
+  EMAIL_OTP_MASCOT_PUBLIC_PATH,
   GmailSmtpEmailOtpProvider,
+  buildCigapOtpEmailContent,
   computeEmailOtpHmac,
   createSignedEmailVerificationGrant,
   decryptContactEmail,
   encryptContactEmail,
   generateEmailOtpCode,
+  getEmailOtpConfigValues,
   getEmailOtpRuntimeStatus,
   hashNormalizedEmail,
   maskEmailAddress,
   normalizeEmailAddress,
   normalizeGmailAppPassword,
   resolveActiveEmailOtpProvider,
+  resolvePublicEmailMascotUrl,
   timingSafeEmailOtpHashEquals,
   verifySignedEmailVerificationGrant,
   type StoredEmailOtpChallenge,
@@ -63,6 +67,8 @@ async function runTest(name: string, fn: () => Promise<void> | void): Promise<vo
 const ISOLATED_ENV_KEYS = [
   'VERCEL',
   'VERCEL_ENV',
+  'VERCEL_PROJECT_PRODUCTION_URL',
+  'APP_URL',
   'NODE_ENV',
   'CIGAP_STORAGE_DRIVER',
   'CIGAP_DATA_DIR',
@@ -644,16 +650,91 @@ async function main(): Promise<void> {
         assert.ok(capturedMail);
         assert.equal(capturedMail!.from, 'CiGap <cigap.synthetic.mailer@gmail.com>');
         assert.equal(capturedMail!.to, 'warga.asli@example.test');
-        assert.equal(capturedMail!.subject, 'Kode Verifikasi Email — CiGap');
+        assert.equal(capturedMail!.subject, 'Verifikasi Email Anda — CiGap');
+
+        // Default OTP TTL remains strictly 300s (5 minutes), never 10 minutes
+        assert.equal(getEmailOtpConfigValues().ttlSeconds, 300);
+
         for (const body of [capturedMail!.text, capturedMail!.html]) {
-          assert.ok(body.includes('Halo,'));
-          assert.ok(body.includes('CiGap (Lapor Warga CiGap Ciputat)'));
-          assert.ok(body.includes('246810'));
-          assert.ok(body.includes('5 menit'));
-          assert.ok(body.includes('Jangan berikan kode ini kepada siapa pun.'));
-          assert.ok(body.includes('Apabila Anda tidak merasa meminta verifikasi ini, abaikan email tersebut.'));
-          assert.ok(body.includes('Tim CiGap'));
+          assert.ok(body.includes('CiGap'));
           assert.ok(body.includes('Lapor Warga CiGap Ciputat'));
+          assert.ok(body.includes('Halo, Warga Ciputat!'));
+          assert.ok(
+            body.includes(
+              'Kami menerima permintaan verifikasi alamat email Anda untuk melanjutkan proses pengiriman laporan melalui CiGap.'
+            )
+          );
+          assert.ok(body.includes('Gunakan kode verifikasi berikut untuk menyelesaikan proses tersebut.'));
+          assert.ok(body.includes('246810'));
+          assert.ok(body.includes('Berlaku selama 5 menit.'));
+          assert.ok(
+            body.includes(
+              'Demi keamanan akun Anda, jangan membagikan kode verifikasi ini kepada siapa pun, termasuk pihak yang mengaku sebagai petugas CiGap.'
+            )
+          );
+          assert.ok(
+            body.includes('Jika Anda tidak merasa melakukan permintaan verifikasi, abaikan email ini.')
+          );
+          assert.ok(body.includes('CiGap — Lapor Warga CiGap Ciputat'));
+          assert.ok(
+            body.includes('Mewujudkan pelayanan publik yang lebih responsif, transparan, dan terintegrasi.')
+          );
+          assert.ok(body.includes('Email ini dikirim secara otomatis. Mohon tidak membalas email ini.'));
+          assert.equal(body.includes('support@cigap.id'), false, 'Must never include unverified support address');
+          assert.equal(body.includes('10 menit'), false, 'Must never show 10 menit TTL');
+          assert.equal(body.includes('674129'), false, 'Must never hardcode reference mockup OTP code');
+        }
+
+        // Verify CiGap visual identity palette, table-based email layout, and zero scripts
+        for (const hex of ['#263B35', '#78977A', '#F7F6F0', '#FFFFFF', '#202A27', '#E8F0E8']) {
+          assert.ok(capturedMail!.html.includes(hex), `Expected CiGap brand color ${hex} in HTML email`);
+        }
+        assert.ok(capturedMail!.html.includes('<table role="presentation"'));
+        assert.equal(/<script\b/i.test(capturedMail!.html), false, 'Email HTML must never include JavaScript');
+
+        // Verify public mascot PNG exists on disk (exact PNG signature)
+        const mascotDiskPath = path.resolve(
+          process.cwd(),
+          'public',
+          EMAIL_OTP_MASCOT_PUBLIC_PATH.replace(/^\/+/, '')
+        );
+        assert.ok(fs.existsSync(mascotDiskPath), 'Public mascot asset must exist in public/assets/images/');
+        const pngHeader = fs.readFileSync(mascotDiskPath).subarray(0, 8);
+        assert.deepEqual(
+          [...pngHeader],
+          [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+          'Mascot asset must be a valid PNG image'
+        );
+
+        // Verify mascot HTTPS URL resolution from APP_URL & safe no-broken-image fallback
+        await withTempEnv({ APP_URL: 'https://cigap.vercel.app', VERCEL_ENV: undefined, VERCEL_PROJECT_PRODUCTION_URL: undefined }, () => {
+          const resolved = resolvePublicEmailMascotUrl();
+          assert.equal(resolved, 'https://cigap.vercel.app/assets/images/cigap-mascot-email.png');
+          const withMascot = buildCigapOtpEmailContent('839201', 5);
+          assert.equal(withMascot.mascotImageUrl, resolved);
+          assert.ok(withMascot.html.includes(`src="${resolved}"`));
+          assert.ok(withMascot.html.includes('alt="Maskot CiGap — Lapor Warga CiGap Ciputat"'));
+          assert.ok(withMascot.html.includes('border-radius:50%'));
+          assert.ok(withMascot.html.includes('object-fit:cover'));
+          assert.ok(withMascot.html.includes('839201'));
+          assert.equal(withMascot.html.includes('246810'), false, 'OTP code must be strictly dynamic');
+        });
+
+        for (const unsafeUrl of [undefined, '', 'http://cigap.vercel.app', 'https://localhost:3000', 'https://127.0.0.1', 'https://192.168.1.10', '/assets/images/cigap-mascot-email.png']) {
+          await withTempEnv({ APP_URL: unsafeUrl, VERCEL_ENV: undefined, VERCEL_PROJECT_PRODUCTION_URL: undefined }, () => {
+            assert.equal(
+              resolvePublicEmailMascotUrl(),
+              null,
+              `Non-public or non-HTTPS APP_URL "${String(unsafeUrl)}" must return null`
+            );
+            const fallbackEmail = buildCigapOtpEmailContent('519402', 5);
+            assert.equal(fallbackEmail.mascotImageUrl, null);
+            assert.equal(
+              /<img\b/i.test(fallbackEmail.html),
+              false,
+              'Must not emit broken <img> when no public HTTPS APP_URL is configured'
+            );
+          });
         }
 
         assert.equal(okResult.ok, true);

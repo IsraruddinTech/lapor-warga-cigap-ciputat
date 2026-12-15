@@ -114,7 +114,7 @@ export const DashboardView: React.FC<DashboardProps> = ({
 
           <div className="space-y-2">
             <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black uppercase bg-white/20 text-white backdrop-blur-md">
-              Maskot Min Ci Siap Mengawal Laporan Warga
+              Min Ci Siap Mengawal Laporan Warga
             </div>
             <h1 className={`${elderlyMode ? 'text-3xl sm:text-4xl' : 'text-2xl sm:text-3xl'} font-black text-white leading-tight`}>
               Lihat Masalah di Lingkungan Anda? Laporkan Sekarang!
