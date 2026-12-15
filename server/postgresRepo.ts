@@ -597,15 +597,21 @@ export async function getStaffSessionFromPg(sessionIdHash: string): Promise<PgSe
   );
   if (res.rowCount === 0) return null;
   const r = res.rows[0];
+  const isLegacyPin = Boolean(
+    r.is_pin_session ||
+      !r.staff_id ||
+      r.actor_staff_key === 'pin-super-admin' ||
+      (r.username || '').trim().toLowerCase() === 'posko-pin'
+  );
   return {
     sessionIdHash: r.session_id_hash,
     csrfTokenHash: r.csrf_token_hash,
-    staffId: r.staff_id || r.actor_staff_key,
+    staffId: r.staff_id || '',
     username: r.username,
     fullName: r.full_name,
     role: r.actor_role,
     department: r.department || undefined,
-    isPinSession: r.is_pin_session,
+    isPinSession: isLegacyPin,
     createdAtMs: new Date(r.created_at).getTime(),
     expiresAtMs: new Date(r.expires_at).getTime(),
   };
@@ -614,8 +620,16 @@ export async function getStaffSessionFromPg(sessionIdHash: string): Promise<PgSe
 export async function upsertStaffSessionInPg(session: PgSessionRecord): Promise<void> {
   const pool = getPostgresPool();
   if (!pool) return;
-  const fkStaffId =
-    session.isPinSession || session.staffId === 'pin-super-admin' ? null : session.staffId;
+  const cleanStaffId = typeof session.staffId === 'string' ? session.staffId.trim() : '';
+  const cleanUsername = typeof session.username === 'string' ? session.username.trim().toLowerCase() : '';
+  if (
+    session.isPinSession === true ||
+    !cleanStaffId ||
+    cleanStaffId === 'pin-super-admin' ||
+    cleanUsername === 'posko-pin'
+  ) {
+    throw new Error('Legacy PIN sessions are disabled and cannot be persisted.');
+  }
   await pool.query(
     `INSERT INTO staff_sessions (
        session_id_hash, csrf_token_hash, staff_id, actor_staff_key, username,
@@ -631,13 +645,13 @@ export async function upsertStaffSessionInPg(session: PgSessionRecord): Promise<
     [
       session.sessionIdHash,
       session.csrfTokenHash,
-      fkStaffId,
-      session.staffId,
+      cleanStaffId,
+      cleanStaffId,
       session.username,
       session.fullName,
       session.role,
       session.department || null,
-      Boolean(session.isPinSession),
+      false,
       new Date(session.createdAtMs),
       new Date(session.expiresAtMs),
     ]

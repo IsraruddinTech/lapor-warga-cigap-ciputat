@@ -4793,15 +4793,18 @@ async function getStaffSessionFromPg(sessionIdHash) {
   );
   if (res.rowCount === 0) return null;
   const r = res.rows[0];
+  const isLegacyPin = Boolean(
+    r.is_pin_session || !r.staff_id || r.actor_staff_key === "pin-super-admin" || (r.username || "").trim().toLowerCase() === "posko-pin"
+  );
   return {
     sessionIdHash: r.session_id_hash,
     csrfTokenHash: r.csrf_token_hash,
-    staffId: r.staff_id || r.actor_staff_key,
+    staffId: r.staff_id || "",
     username: r.username,
     fullName: r.full_name,
     role: r.actor_role,
     department: r.department || void 0,
-    isPinSession: r.is_pin_session,
+    isPinSession: isLegacyPin,
     createdAtMs: new Date(r.created_at).getTime(),
     expiresAtMs: new Date(r.expires_at).getTime()
   };
@@ -4809,7 +4812,11 @@ async function getStaffSessionFromPg(sessionIdHash) {
 async function upsertStaffSessionInPg(session) {
   const pool = getPostgresPool();
   if (!pool) return;
-  const fkStaffId = session.isPinSession || session.staffId === "pin-super-admin" ? null : session.staffId;
+  const cleanStaffId = typeof session.staffId === "string" ? session.staffId.trim() : "";
+  const cleanUsername = typeof session.username === "string" ? session.username.trim().toLowerCase() : "";
+  if (session.isPinSession === true || !cleanStaffId || cleanStaffId === "pin-super-admin" || cleanUsername === "posko-pin") {
+    throw new Error("Legacy PIN sessions are disabled and cannot be persisted.");
+  }
   await pool.query(
     `INSERT INTO staff_sessions (
        session_id_hash, csrf_token_hash, staff_id, actor_staff_key, username,
@@ -4825,13 +4832,13 @@ async function upsertStaffSessionInPg(session) {
     [
       session.sessionIdHash,
       session.csrfTokenHash,
-      fkStaffId,
-      session.staffId,
+      cleanStaffId,
+      cleanStaffId,
       session.username,
       session.fullName,
       session.role,
       session.department || null,
-      Boolean(session.isPinSession),
+      false,
       new Date(session.createdAtMs),
       new Date(session.expiresAtMs)
     ]
@@ -6943,7 +6950,7 @@ import path2 from "path";
 var STATIC_ASSETS_MANIFEST = {
   version: 1,
   generated: true,
-  generatedAt: "2026-12-15T12:15:05.366Z",
+  generatedAt: "2026-12-15T14:35:52.381Z",
   sourceDir: "dist/assets/images",
   entries: [
     {
@@ -7755,13 +7762,6 @@ async function runProductionPreflightCheck(options = {}) {
       configured: (process.env.CIGAP_PHONE_ENCRYPTION_KEY?.trim().length || 0) >= 32,
       requiredForProduction: true,
       purpose: "Kunci rahasia \u2265 32 karakter terpisah untuk enkripsi AES-256-GCM kontak telepon warga"
-    },
-    {
-      name: "CIGAP_ADMIN_PASSCODE",
-      group: "security",
-      configured: Boolean(process.env.CIGAP_ADMIN_PASSCODE?.trim()),
-      requiredForProduction: false,
-      purpose: "Opsional: PIN cadangan SUPER_ADMIN (nama kanonis tunggal; akun petugas individual tetap utama)"
     }
   ];
   return {
@@ -8927,7 +8927,6 @@ function sessionToStaffUser(s) {
     role: s.role,
     department: s.department,
     isActive: true,
-    isPinSession: Boolean(s.isPinSession),
     createdAt: new Date(s.createdAtMs).toISOString(),
     updatedAt: new Date(s.createdAtMs).toISOString()
   };
@@ -8937,25 +8936,15 @@ function timingSafeMatchString(candidate, expected) {
   const expectedDigest = crypto8.createHash("sha256").update(expected, "utf8").digest();
   return crypto8.timingSafeEqual(candidateDigest, expectedDigest);
 }
-function getConfiguredAdminPasscodes() {
-  const list = [
-    process.env.CIGAP_ADMIN_PASSCODE,
-    process.env.CIGAP_ADMIN_BACKUP_PASSCODE
-  ].map((v) => typeof v === "string" ? v.trim() : "").filter((v) => v.length > 0);
-  return list;
-}
-function verifyAdminPasscode(inputPasscode) {
-  const configuredPasscodes = getConfiguredAdminPasscodes();
-  if (configuredPasscodes.length === 0) {
-    return { configured: false, valid: false };
+function isLegacyPinSessionRecord(s) {
+  if (!s) return true;
+  if (s.isPinSession === true) return true;
+  const staffId = typeof s.staffId === "string" ? s.staffId.trim() : "";
+  const username = typeof s.username === "string" ? s.username.trim().toLowerCase() : "";
+  if (!staffId || staffId === "pin-super-admin" || username === "posko-pin") {
+    return true;
   }
-  let matched = false;
-  for (const expected of configuredPasscodes) {
-    if (timingSafeMatchString(inputPasscode, expected)) {
-      matched = true;
-    }
-  }
-  return { configured: true, valid: matched };
+  return false;
 }
 function loadSessionsFromDisk() {
   ensureDirectories();
@@ -8970,17 +8959,16 @@ function loadSessionsFromDisk() {
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed.sessions)) {
       for (const s of parsed.sessions) {
-        if (s && typeof s.sessionIdHash === "string" && typeof s.csrfTokenHash === "string" && typeof s.expiresAtMs === "number" && s.expiresAtMs > now) {
-          const role = STAFF_ROLE_LIST.includes(s.role) ? s.role : "SUPER_ADMIN";
+        if (s && typeof s.sessionIdHash === "string" && typeof s.csrfTokenHash === "string" && typeof s.expiresAtMs === "number" && s.expiresAtMs > now && !isLegacyPinSessionRecord(s) && typeof s.staffId === "string" && s.staffId.trim().length > 0 && typeof s.username === "string" && s.username.trim().length > 0 && STAFF_ROLE_LIST.includes(s.role)) {
           map.set(s.sessionIdHash, {
             sessionIdHash: s.sessionIdHash,
             csrfTokenHash: s.csrfTokenHash,
-            staffId: typeof s.staffId === "string" && s.staffId ? s.staffId : "pin-super-admin",
-            username: typeof s.username === "string" && s.username ? s.username : "posko-pin",
-            fullName: typeof s.fullName === "string" && s.fullName ? s.fullName : "Koordinator Posko (PIN)",
-            role,
+            staffId: s.staffId.trim(),
+            username: s.username.trim(),
+            fullName: typeof s.fullName === "string" && s.fullName.trim() ? s.fullName.trim() : s.username.trim(),
+            role: s.role,
             department: typeof s.department === "string" ? s.department : void 0,
-            isPinSession: s.isPinSession !== void 0 ? Boolean(s.isPinSession) : true,
+            isPinSession: false,
             createdAtMs: typeof s.createdAtMs === "number" ? s.createdAtMs : now,
             expiresAtMs: s.expiresAtMs
           });
@@ -9763,26 +9751,39 @@ function createCigapServerApp() {
       }
       return null;
     }
-    if (!existing.isPinSession && existing.staffId !== "pin-super-admin") {
-      const currentDb = await loadDatabaseUnified();
-      const staff = (currentDb.staffUsers || []).find((u) => u.id === existing.staffId);
-      if (!staff || !staff.isActive) {
-        adminSessions.delete(sessionHash);
-        if (isPostgresDriverEnabled()) {
-          await deleteStaffSessionInPg(sessionHash).catch(() => {
-          });
-        } else {
-          try {
-            saveSessionsAtomic(adminSessions);
-          } catch {
-          }
+    if (isLegacyPinSessionRecord(existing)) {
+      adminSessions.delete(sessionHash);
+      if (isPostgresDriverEnabled()) {
+        await deleteStaffSessionInPg(sessionHash).catch(() => {
+        });
+      } else {
+        try {
+          saveSessionsAtomic(adminSessions);
+        } catch {
         }
-        return null;
       }
-      existing.role = staff.role;
-      existing.fullName = staff.fullName;
-      existing.department = staff.department;
+      return null;
     }
+    const currentDb = await loadDatabaseUnified();
+    const staff = (currentDb.staffUsers || []).find((u) => u.id === existing.staffId);
+    if (!staff || !staff.isActive) {
+      adminSessions.delete(sessionHash);
+      if (isPostgresDriverEnabled()) {
+        await deleteStaffSessionInPg(sessionHash).catch(() => {
+        });
+      } else {
+        try {
+          saveSessionsAtomic(adminSessions);
+        } catch {
+        }
+      }
+      return null;
+    }
+    existing.username = staff.username;
+    existing.role = staff.role;
+    existing.fullName = staff.fullName;
+    existing.department = staff.department;
+    existing.isPinSession = false;
     return existing;
   };
   const requireStaffAuth = (requiredPermission) => {
@@ -9969,6 +9970,12 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
     });
   });
   const issueStaffSession = async (req, res, staffInfo) => {
+    const cleanStaffId = typeof staffInfo.staffId === "string" ? staffInfo.staffId.trim() : "";
+    const cleanUsername = typeof staffInfo.username === "string" ? staffInfo.username.trim() : "";
+    if (!cleanStaffId || cleanStaffId === "pin-super-admin" || !cleanUsername || cleanUsername.toLowerCase() === "posko-pin") {
+      res.status(400).json({ error: "Identitas akun petugas tidak valid untuk pembuatan sesi." });
+      return null;
+    }
     const now = Date.now();
     const rawSessionId = crypto8.randomBytes(32).toString("hex");
     const rawCsrfToken = crypto8.randomBytes(32).toString("hex");
@@ -9976,12 +9983,12 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
     const sessionRecord = {
       sessionIdHash: hashSecretToken(rawSessionId),
       csrfTokenHash: hashSecretToken(rawCsrfToken),
-      staffId: staffInfo.staffId,
-      username: staffInfo.username,
+      staffId: cleanStaffId,
+      username: cleanUsername,
       fullName: staffInfo.fullName,
       role: staffInfo.role,
       department: staffInfo.department,
-      isPinSession: Boolean(staffInfo.isPinSession),
+      isPinSession: false,
       createdAtMs: now,
       expiresAtMs
     };
@@ -9996,7 +10003,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           fullName: sessionRecord.fullName,
           role: sessionRecord.role,
           department: sessionRecord.department,
-          isPinSession: sessionRecord.isPinSession,
+          isPinSession: false,
           createdAtMs: sessionRecord.createdAtMs,
           expiresAtMs: sessionRecord.expiresAtMs
         });
@@ -10021,12 +10028,10 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
   app2.get("/api/admin/setup-status", async (_req, res) => {
     try {
       const currentDb = await loadDatabaseUnified();
-      const pinConfigured = getConfiguredAdminPasscodes().length > 0;
       const staffCount = (currentDb.staffUsers || []).length;
       res.json({
-        pinConfigured,
         staffCount,
-        needsBootstrap: !pinConfigured && staffCount === 0
+        needsBootstrap: staffCount === 0
       });
     } catch (err) {
       console.error("Setup status error:", err);
@@ -10056,8 +10061,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
     }
     const outcome = await withDatabaseWriteLock(async () => {
       const currentDb = await loadDatabaseUnified();
-      const pinConfigured = getConfiguredAdminPasscodes().length > 0;
-      if (pinConfigured || (currentDb.staffUsers || []).length > 0) {
+      if ((currentDb.staffUsers || []).length > 0) {
         return { locked: true };
       }
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
@@ -10090,7 +10094,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
     });
     if (outcome.locked) {
       res.status(409).json({
-        error: "Inisialisasi awal Super Admin sudah terkunci karena autentikasi petugas telah dikonfigurasi."
+        error: "Inisialisasi awal Super Admin sudah terkunci karena akun petugas telah terdaftar."
       });
       return;
     }
@@ -10099,8 +10103,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       username: outcome.admin.username,
       fullName: outcome.admin.fullName,
       role: outcome.admin.role,
-      department: outcome.admin.department,
-      isPinSession: false
+      department: outcome.admin.department
     });
     if (!issued) return;
     res.status(201).json({
@@ -10159,105 +10162,57 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
     const body = req.body;
     const usernameInput = typeof body?.username === "string" ? body.username.trim().toLowerCase() : "";
     const passwordInput = typeof body?.password === "string" ? body.password : "";
-    const passcodeInput = typeof body?.passcode === "string" ? body.passcode.trim() : "";
-    if (usernameInput || passwordInput) {
-      if (!usernameInput || !passwordInput) {
-        res.status(400).json({ error: "Username dan kata sandi petugas wajib diisi." });
-        return;
-      }
-      const currentDb = await loadDatabaseUnified();
-      const matchedUser = (currentDb.staffUsers || []).find(
-        (u) => u.username.toLowerCase() === usernameInput
-      );
-      if (!matchedUser || !verifyStaffPassword(passwordInput, matchedUser.passwordHash)) {
-        recordLoginFailure("Username atau kata sandi petugas tidak valid");
-        return;
-      }
-      if (!matchedUser.isActive) {
-        res.status(403).json({
-          error: "Akun petugas ini sedang dinonaktifkan. Hubungi Super Admin Posko CiGap."
-        });
-        return;
-      }
-      loginAttempts.delete(clientIp);
-      await withDatabaseWriteLock(async () => {
-        const latestDb = await loadDatabaseUnified();
-        const uIdx = (latestDb.staffUsers || []).findIndex((u) => u.id === matchedUser.id);
-        if (uIdx !== -1 && latestDb.staffUsers) {
-          latestDb.staffUsers[uIdx].lastLoginAt = (/* @__PURE__ */ new Date()).toISOString();
-        }
-        appendAuditLog(latestDb, {
-          actorId: matchedUser.id,
-          actorName: matchedUser.fullName,
-          actorRole: matchedUser.role,
-          action: "STAFF_LOGIN",
-          targetType: "session",
-          targetId: matchedUser.id,
-          details: `Login akun petugas ${matchedUser.username} (${matchedUser.role}).`,
-          ip: clientIp
-        });
-        await saveDatabaseUnified(latestDb);
-        db = latestDb;
-      });
-      const issued2 = await issueStaffSession(req, res, {
-        staffId: matchedUser.id,
-        username: matchedUser.username,
-        fullName: matchedUser.fullName,
-        role: matchedUser.role,
-        department: matchedUser.department,
-        isPinSession: false
-      });
-      if (!issued2) return;
-      res.json({
-        authenticated: true,
-        user: issued2.user,
-        expiresAt: new Date(issued2.expiresAtMs).toISOString(),
-        csrfToken: issued2.rawCsrfToken,
-        storageInfo: getStorageStatusInfo()
-      });
-      return;
-    }
-    const verification = verifyAdminPasscode(passcodeInput);
-    if (!verification.configured) {
-      console.error("Admin login rejected: CIGAP_ADMIN_PASSCODE environment variable is not configured.");
-      res.status(503).json({
-        error: "Layanan login PIN belum dikonfigurasi pada server (CIGAP_ADMIN_PASSCODE belum diset). Gunakan login Akun Petugas."
-      });
-      return;
-    }
-    if (!/^\d{6}$/.test(passcodeInput)) {
+    const hasPasscodeOnly = typeof body?.passcode === "string" && body.passcode.trim().length > 0 && !usernameInput && !passwordInput;
+    if (hasPasscodeOnly) {
       res.status(400).json({
-        error: "Format PIN petugas harus berupa 6 digit angka."
+        error: "Login menggunakan PIN Posko telah dinonaktifkan. Masuk menggunakan username dan kata sandi akun petugas."
       });
       return;
     }
-    if (!verification.valid) {
-      recordLoginFailure("PIN petugas tidak valid");
+    if (!usernameInput || !passwordInput) {
+      res.status(400).json({ error: "Username dan kata sandi petugas wajib diisi." });
+      return;
+    }
+    const currentDb = await loadDatabaseUnified();
+    const matchedUser = (currentDb.staffUsers || []).find(
+      (u) => u.username.toLowerCase() === usernameInput
+    );
+    if (!matchedUser || !verifyStaffPassword(passwordInput, matchedUser.passwordHash)) {
+      recordLoginFailure("Username atau kata sandi petugas tidak valid");
+      return;
+    }
+    if (!matchedUser.isActive) {
+      res.status(403).json({
+        error: "Akun petugas ini sedang dinonaktifkan. Hubungi Super Admin Posko CiGap."
+      });
       return;
     }
     loginAttempts.delete(clientIp);
     await withDatabaseWriteLock(async () => {
       const latestDb = await loadDatabaseUnified();
+      const uIdx = (latestDb.staffUsers || []).findIndex((u) => u.id === matchedUser.id);
+      if (uIdx !== -1 && latestDb.staffUsers) {
+        latestDb.staffUsers[uIdx].lastLoginAt = (/* @__PURE__ */ new Date()).toISOString();
+      }
       appendAuditLog(latestDb, {
-        actorId: "pin-super-admin",
-        actorName: "Koordinator Posko (PIN)",
-        actorRole: "SUPER_ADMIN",
-        action: "STAFF_LOGIN_PIN",
+        actorId: matchedUser.id,
+        actorName: matchedUser.fullName,
+        actorRole: matchedUser.role,
+        action: "STAFF_LOGIN",
         targetType: "session",
-        targetId: "pin-super-admin",
-        details: "Login petugas melalui PIN Posko 6 digit (SUPER_ADMIN).",
+        targetId: matchedUser.id,
+        details: `Login akun petugas ${matchedUser.username} (${matchedUser.role}).`,
         ip: clientIp
       });
       await saveDatabaseUnified(latestDb);
       db = latestDb;
     });
     const issued = await issueStaffSession(req, res, {
-      staffId: "pin-super-admin",
-      username: "posko-pin",
-      fullName: "Koordinator Posko (PIN)",
-      role: "SUPER_ADMIN",
-      department: "Posko Kecamatan Ciputat",
-      isPinSession: true
+      staffId: matchedUser.id,
+      username: matchedUser.username,
+      fullName: matchedUser.fullName,
+      role: matchedUser.role,
+      department: matchedUser.department
     });
     if (!issued) return;
     res.json({
@@ -10294,7 +10249,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           fullName: session.fullName,
           role: session.role,
           department: session.department,
-          isPinSession: session.isPinSession,
+          isPinSession: false,
           createdAtMs: session.createdAtMs,
           expiresAtMs: session.expiresAtMs
         });
@@ -11541,7 +11496,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         const otherActiveSuperAdmins = staffUsers.filter(
           (u) => u.id !== target.id && u.role === "SUPER_ADMIN" && u.isActive
         ).length;
-        if (otherActiveSuperAdmins === 0 && getConfiguredAdminPasscodes().length === 0) {
+        if (otherActiveSuperAdmins === 0) {
           return { status: "last_super_admin" };
         }
       }

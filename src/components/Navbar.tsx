@@ -868,7 +868,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 title={
                   isAdmin
                     ? 'Sesi Petugas Aktif. Klik untuk membuka Dasbor Verifikasi'
-                    : 'Akses Khusus Petugas & Satgas Posko (Perlu PIN)'
+                    : 'Akses Khusus Petugas & Satgas Posko (Akun Petugas)'
                 }
                 className={`h-9 px-3 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all duration-150 border cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 ${
                   isAdmin
@@ -1265,7 +1265,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                       {isAdmin ? 'Sesi Petugas Aktif' : 'Akses Petugas'}
                     </div>
                     <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
-                      {isAdmin ? 'Hak akses verifikasi aktif' : 'Khusus Satgas (Perlu PIN)'}
+                      {isAdmin ? 'Hak akses verifikasi aktif' : 'Masuk Akun Petugas Posko'}
                     </div>
                   </div>
                 </div>
@@ -1303,7 +1303,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                     className="px-3 py-1.5 rounded-xl text-xs font-bold bg-purple-600 hover:bg-purple-700 text-white flex items-center gap-1 shrink-0 cursor-pointer"
                   >
                     <KeyRound size={12} />
-                    <span>Input PIN</span>
+                    <span>Masuk</span>
                   </button>
                 )}
               </div>

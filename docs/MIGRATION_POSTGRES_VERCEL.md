@@ -23,7 +23,7 @@ Hasil perbandingan langsung antara `server.ts`, `src/types.ts`, `data/cigap-db.j
 
 1. **`staff_sessions` (Persistensi Sesi Serverless):**
    - Menyimpan `session_id_hash` (PK) dan `csrf_token_hash` (SHA-256 hex, bukan token mentah) agar identik dengan `StoredAdminSession` pada `server.ts`.
-   - Menjadikan `staff_id` nullable (`REFERENCES staff_users(id)`) + menambahkan `actor_staff_key`, `username`, `full_name`, `department`, `is_pin_session` sehingga sesi akun individual maupun sesi cadangan PIN (`pin-super-admin`) sama-sama persisten lintas instance Vercel.
+   - Kolom `staff_id` (`REFERENCES staff_users(id)`), `actor_staff_key`, `username`, `full_name`, `department`, dan kolom historis `is_pin_session` dipertahankan secara non-destruktif; autentikasi runtime hanya menerbitkan sesi akun petugas individual (`is_pin_session = FALSE`) dan otomatis menolak/mencabut sesi PIN historis.
 2. **`warga_pelapor` (Anti Salah-Gabung Warga Bernama Sama):**
    - Menggunakan `normalized_phone_hash TEXT UNIQUE` (nullable). Dua warga bernama sama tanpa nomor kontak **tidak pernah digabung otomatis** dan masing-masing menerima `id_pelapor` unik (`PLP-YYYY-NNN`).
 3. **`laporan` (Penyelarasan Field Lengkap):**
@@ -88,7 +88,6 @@ Satu fungsi hanya memiliki **satu nama variabel kanonis** (tidak ada duplikasi s
 | `CIGAP_EMAIL_ENCRYPTION_KEY` | Wajib | Kunci acak ≥ 32 karakter terpisah untuk enkripsi AES-256-GCM alamat email pelapor | Wajib berbeda dari `OTP_HASH_SECRET` dan `CIGAP_PHONE_ENCRYPTION_KEY` |
 | `OTP_HASH_SECRET` | Wajib | Kunci acak ≥ 32 karakter (`openssl rand -hex 32`) untuk HMAC Email OTP & grant verifikasi | Server-side only |
 | `CIGAP_PHONE_ENCRYPTION_KEY` | Wajib | Kunci acak ≥ 32 karakter terpisah untuk enkripsi AES-256-GCM kontak telepon warga | Wajib berbeda dari `OTP_HASH_SECRET` |
-| `CIGAP_ADMIN_PASSCODE` | Opsional (cadangan) | PIN cadangan `SUPER_ADMIN` (opsional: `CIGAP_ADMIN_BACKUP_PASSCODE`) | Jangan gunakan `CIGAP_ADMIN_PIN`; akun petugas individual tetap utama |
 | `VITE_CIGAP_OFFICIAL_WHATSAPP` | Opsional | Nomor WhatsApp tujuan resmi untuk berbagi konfirmasi laporan manual (`wa.me`) | Publik client-side; kosongkan agar warga memilih kontak sendiri |
 | `NODE_ENV` | Otomatis di Vercel | `production` (memblokir `POST /api/reports/reset` pada runtime cloud) | Jangan aktifkan `CIGAP_ALLOW_SAMPLE_RESET` di Production |
 

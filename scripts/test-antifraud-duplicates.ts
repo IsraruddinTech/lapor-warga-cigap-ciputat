@@ -198,14 +198,14 @@ async function main() {
   // 2. HTTP END-TO-END TESTS: Non-destructive duplicate handling & RBAC
   // =========================================================================
   const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cigap-antifraud-dup-'));
-  const testAdminPin = '847291';
+  const superAdminUsername = 'superadmin.dup';
+  const superAdminPassword = 'SuperDupPassword!2026';
 
   await withIsolatedEnv(
     {
       CIGAP_DATA_DIR: tmpDataDir,
       CIGAP_STORAGE_DRIVER: 'json',
       CIGAP_MEDIA_DRIVER: 'local_disk',
-      CIGAP_ADMIN_PASSCODE: testAdminPin,
       NODE_ENV: 'test',
       VERCEL: undefined,
       DATABASE_URL: undefined,
@@ -235,7 +235,22 @@ async function main() {
           return { cookie, csrfToken: json.csrfToken };
         };
 
-        const superAdmin = await loginAs({ passcode: testAdminPin });
+        const bootRes = await fetch(`${baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+          body: JSON.stringify({
+            username: superAdminUsername,
+            fullName: 'Super Admin Duplikat',
+            password: superAdminPassword,
+            department: 'Posko Kecamatan Ciputat',
+          }),
+        });
+        assert.equal(bootRes.status, 201);
+
+        const superAdmin = await loginAs({
+          username: superAdminUsername,
+          password: superAdminPassword,
+        });
 
         // Create VERIFIKATOR and PETUGAS_LAPANGAN staff accounts
         for (const staff of [

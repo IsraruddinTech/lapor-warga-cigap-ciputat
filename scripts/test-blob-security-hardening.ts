@@ -512,7 +512,8 @@ async function main() {
 
   const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cigap-blob-http-test-'));
   const mockBlob = createMockBlobStore();
-  const testAdminPin = '918273';
+  const superAdminUsername = 'superadmin.blob';
+  const superAdminPassword = 'SuperBlobPassword!2026';
 
   await withIsolatedEnv(
     {
@@ -520,7 +521,6 @@ async function main() {
       CIGAP_STORAGE_DRIVER: 'json',
       CIGAP_MEDIA_DRIVER: 'vercel_blob',
       BLOB_READ_WRITE_TOKEN: SYNTHETIC_BLOB_TOKEN,
-      CIGAP_ADMIN_PASSCODE: testAdminPin,
       CIGAP_UPLOAD_RATE_LIMIT_MAX: '5',
       VERCEL: '1',
       VERCEL_ENV: 'preview',
@@ -541,11 +541,23 @@ async function main() {
         assert.ok(addr && typeof addr === 'object');
         const baseUrl = `http://127.0.0.1:${addr.port}`;
 
-        // Login synthetic SUPER_ADMIN once for admin upload & delete tests
+        // Bootstrap & login synthetic SUPER_ADMIN once for admin upload & delete tests
+        const bootRes = await fetch(`${baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+          body: JSON.stringify({
+            username: superAdminUsername,
+            fullName: 'Super Admin Blob',
+            password: superAdminPassword,
+            department: 'Posko Kecamatan Ciputat',
+          }),
+        });
+        assert.equal(bootRes.status, 201);
+
         const loginRes = await fetch(`${baseUrl}/api/admin/login`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Origin: baseUrl },
-          body: JSON.stringify({ passcode: testAdminPin }),
+          body: JSON.stringify({ username: superAdminUsername, password: superAdminPassword }),
         });
         assert.equal(loginRes.status, 200);
         const loginJson = (await loginRes.json()) as { csrfToken: string };

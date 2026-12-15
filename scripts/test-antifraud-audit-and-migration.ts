@@ -151,14 +151,14 @@ async function main() {
   // 2. UNIT & HTTP TESTS: appendAuditLog fail-closed, redaction, RBAC, filters
   // =========================================================================
   const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cigap-antifraud-audit-'));
-  const testAdminPin = '651423';
+  const superAdminUsername = 'superadmin.audit';
+  const superAdminPassword = 'SuperAuditPassword!2026';
 
   await withIsolatedEnv(
     {
       CIGAP_DATA_DIR: tmpDataDir,
       CIGAP_STORAGE_DRIVER: 'json',
       CIGAP_MEDIA_DRIVER: 'local_disk',
-      CIGAP_ADMIN_PASSCODE: testAdminPin,
       CIGAP_UPLOAD_RATE_LIMIT_MAX: '50',
       NODE_ENV: 'test',
       VERCEL: undefined,
@@ -289,7 +289,22 @@ async function main() {
           return { cookie, csrfToken: json.csrfToken };
         };
 
-        const superAdmin = await loginAs({ passcode: testAdminPin });
+        const bootRes = await fetch(`${baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+          body: JSON.stringify({
+            username: superAdminUsername,
+            fullName: 'Super Admin Audit',
+            password: superAdminPassword,
+            department: 'Posko Kecamatan Ciputat',
+          }),
+        });
+        assert.equal(bootRes.status, 201);
+
+        const superAdmin = await loginAs({
+          username: superAdminUsername,
+          password: superAdminPassword,
+        });
 
         const createStaffRes = await fetch(`${baseUrl}/api/admin/staff`, {
           method: 'POST',

@@ -1081,13 +1081,6 @@ export async function runProductionPreflightCheck(options: {
       requiredForProduction: true,
       purpose: 'Kunci rahasia ≥ 32 karakter terpisah untuk enkripsi AES-256-GCM kontak telepon warga',
     },
-    {
-      name: 'CIGAP_ADMIN_PASSCODE',
-      group: 'security',
-      configured: Boolean(process.env.CIGAP_ADMIN_PASSCODE?.trim()),
-      requiredForProduction: false,
-      purpose: 'Opsional: PIN cadangan SUPER_ADMIN (nama kanonis tunggal; akun petugas individual tetap utama)',
-    },
   ];
 
   return {

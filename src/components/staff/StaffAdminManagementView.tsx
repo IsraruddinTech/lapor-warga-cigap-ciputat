@@ -485,7 +485,7 @@ export const StaffAdminManagementView: React.FC<StaffAdminManagementViewProps> =
               Daftar Akun Terdaftar ({staffList.length})
             </h3>
             <span className="text-[11px] text-slate-500">
-              PIN Posko 6-digit tetap didukung sebagai cadangan akses Super Admin
+              Autentikasi eksklusif menggunakan akun petugas individual &amp; hak akses RBAC
             </span>
           </div>
 
