@@ -6,7 +6,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { INITIAL_NOTIFICATIONS, INITIAL_REPORTS, STATUS_LABELS, CATEGORY_LABELS } from './src/data/mockReports.ts';
-import { calculateDistanceMeters, verifyReportAuthenticity } from './src/utils/fakeReportVerifier.ts';
+import { verifyReportAuthenticity } from './src/utils/fakeReportVerifier.ts';
 import {
   isWithinBufferedMapBounds,
   SERVICE_AREA_OUTSIDE_MESSAGE,
@@ -83,6 +83,11 @@ import {
   serializeStaffReport,
   serializeTrackingReport,
 } from './server/reportSerializers.ts';
+import {
+  buildManualCandidateEntry,
+  validateConfirmSupportingGraph,
+  validateMarkRelatedGraph,
+} from './server/reportRelations.ts';
 import type {
   AuditLogEntry,
   CitizenReporterDetail,
@@ -5572,7 +5577,7 @@ export function createCigapServerApp(): express.Express {
             ? `${existing.internalNotes ? `${existing.internalNotes}\n` : ''}[${nowWib} - ${session.fullName}]: ${internalNote.trim()}`
             : existing.internalNotes;
 
-        const updated: StoredReportItem = {
+        let updated: StoredReportItem = {
           ...existing,
           status,
           urgency: hasPriorityPayload ? normalizedNextUrgency : existing.urgency,
@@ -5625,6 +5630,131 @@ export function createCigapServerApp(): express.Express {
               ? { ...m, accessTokenHash: null }
               : m
           );
+
+          // Non-destructive detachment: if a rejected report had active primary/supporting/pending relations, unlink them cleanly
+          const hadActiveRelation =
+            Boolean(updated.primaryReportId) ||
+            (updated.reportRelation?.supportingReportIds?.length ?? 0) > 0 ||
+            updated.reportRelation?.relationStatus === 'confirmed_supporting' ||
+            updated.reportRelation?.relationStatus === 'related_pending';
+
+          if (hadActiveRelation) {
+            currentDb.reports = currentDb.reports.map((rep) => {
+              if (rep.id === updated.id) {
+                return {
+                  ...rep,
+                  primaryReportId: null,
+                  supportingReportCount: 0,
+                  reportRelation: {
+                    relationRole: null,
+                    primaryReportId: null,
+                    supportingReportIds: [],
+                    relationStatus: 'none',
+                    relationUpdatedAt: nowIso,
+                    relationUpdatedBy: session.fullName,
+                    relationReason: 'Relasi dinonaktifkan karena laporan berstatus ditolak',
+                  },
+                  duplicateAnalysis: rep.duplicateAnalysis
+                    ? {
+                        ...rep.duplicateAnalysis,
+                        candidates: rep.duplicateAnalysis.candidates.map((c) =>
+                          c.reviewStatus === 'confirmed_related'
+                            ? {
+                                ...c,
+                                reviewStatus: 'unlinked' as const,
+                                reviewedBy: session.fullName,
+                                reviewedAt: nowIso,
+                              }
+                            : c
+                        ),
+                      }
+                    : rep.duplicateAnalysis,
+                };
+              }
+
+              const rel = rep.reportRelation;
+              const pointsToRejected =
+                rep.primaryReportId === updated.id || rel?.primaryReportId === updated.id;
+              const listsRejectedChild = Boolean(rel?.supportingReportIds?.includes(updated.id));
+              const hasPendingCand = Boolean(
+                rep.duplicateAnalysis?.candidates?.some(
+                  (c) => c.candidateReportId === updated.id && c.reviewStatus === 'confirmed_related'
+                )
+              );
+
+              if (!pointsToRejected && !listsRejectedChild && !hasPendingCand) {
+                return rep;
+              }
+
+              const nextSupporting = (rel?.supportingReportIds || []).filter(
+                (id) => id !== updated.id
+              );
+              const nextPrimary = pointsToRejected
+                ? null
+                : rep.primaryReportId ?? rel?.primaryReportId ?? null;
+
+              let nextRel: ReportRelationInfo = rel || {
+                relationRole: null,
+                primaryReportId: null,
+                supportingReportIds: [],
+                relationStatus: 'none',
+              };
+              if (nextSupporting.length > 0) {
+                nextRel = {
+                  relationRole: 'primary',
+                  primaryReportId: null,
+                  supportingReportIds: nextSupporting,
+                  relationStatus: 'confirmed_supporting',
+                  relationUpdatedAt: nowIso,
+                  relationUpdatedBy: session.fullName,
+                  relationReason: rel?.relationReason,
+                };
+              } else if (nextPrimary) {
+                nextRel = {
+                  relationRole: 'supporting',
+                  primaryReportId: nextPrimary,
+                  supportingReportIds: [],
+                  relationStatus: 'confirmed_supporting',
+                  relationUpdatedAt: nowIso,
+                  relationUpdatedBy: session.fullName,
+                  relationReason: rel?.relationReason,
+                };
+              } else {
+                nextRel = {
+                  relationRole: null,
+                  primaryReportId: null,
+                  supportingReportIds: [],
+                  relationStatus: 'none',
+                  relationUpdatedAt: nowIso,
+                  relationUpdatedBy: session.fullName,
+                  relationReason: 'Relasi dinonaktifkan karena laporan terkait ditolak',
+                };
+              }
+
+              return {
+                ...rep,
+                primaryReportId: nextPrimary,
+                supportingReportCount: nextSupporting.length,
+                reportRelation: nextRel,
+                duplicateAnalysis: rep.duplicateAnalysis
+                  ? {
+                      ...rep.duplicateAnalysis,
+                      candidates: rep.duplicateAnalysis.candidates.map((c) =>
+                        c.candidateReportId === updated.id && c.reviewStatus === 'confirmed_related'
+                          ? {
+                              ...c,
+                              reviewStatus: 'unlinked' as const,
+                              reviewedBy: session.fullName,
+                              reviewedAt: nowIso,
+                            }
+                          : c
+                      ),
+                    }
+                  : rep.duplicateAnalysis,
+              };
+            });
+            updated = currentDb.reports[idx];
+          }
         }
 
         const notifMeta = buildStatusNotificationMessage(
@@ -5852,55 +5982,20 @@ export function createCigapServerApp(): express.Express {
             owner: StoredReportItem,
             other: StoredReportItem,
             reviewStatus: 'confirmed_related' | 'not_duplicate' | 'unlinked'
-          ): DuplicateAnalysisResult | undefined => {
+          ): DuplicateAnalysisResult => {
             const existingAnalysis = owner.duplicateAnalysis;
+            const manualEntry = buildManualCandidateEntry(owner, other, reviewStatus, {
+              reviewedBy: session.fullName,
+              reviewedAt: nowIso,
+              reviewNote: safeReason,
+            });
             if (!existingAnalysis) {
-              if (reviewStatus === 'unlinked') return undefined;
-              const dist = Math.round(
-                calculateDistanceMeters(
-                  owner.coordinates.lat,
-                  owner.coordinates.lng,
-                  other.coordinates.lat,
-                  other.coordinates.lng
-                )
-              );
               return {
                 overallRisk: reviewStatus === 'confirmed_related' ? 'medium' : 'low',
                 topScore: reviewStatus === 'confirmed_related' ? 60 : 0,
                 radiusMeters: 250,
                 checkedAt: nowIso,
-                candidates: [
-                  {
-                    candidateReportId: other.id,
-                    candidateTitle: other.title,
-                    candidateCategory: other.category,
-                    candidateSubtype: other.subtype,
-                    candidateStatus: other.status,
-                    candidateCreatedAt: other.createdAt,
-                    candidateCreatedAtIso: other.createdAtIso,
-                    distanceMeters: Number.isFinite(dist) ? dist : 0,
-                    similarityScore: 60,
-                    riskLevel: 'medium',
-                    matchReasons: ['Ditinjau manual oleh petugas posko.'],
-                    indicators: {
-                      withinRadius250m: Number.isFinite(dist) ? dist <= 250 : false,
-                      distanceScore: 0,
-                      categoryMatch: owner.category === other.category,
-                      categoryFamilyMatch: owner.category === other.category,
-                      subtypeMatch: false,
-                      titleSimilarity: 0,
-                      descriptionSimilarity: 0,
-                      sharedFacilityKeywords: [],
-                      timeDeltaHours: null,
-                      candidateCompleted: other.status === 'selesai',
-                    },
-                    checkedAt: nowIso,
-                    reviewStatus,
-                    reviewedBy: session.fullName,
-                    reviewedAt: nowIso,
-                    reviewNote: safeReason,
-                  },
-                ],
+                candidates: [manualEntry],
               };
             }
 
@@ -5917,45 +6012,8 @@ export function createCigapServerApp(): express.Express {
               };
             });
 
-            if (!found && reviewStatus !== 'unlinked') {
-              const dist = Math.round(
-                calculateDistanceMeters(
-                  owner.coordinates.lat,
-                  owner.coordinates.lng,
-                  other.coordinates.lat,
-                  other.coordinates.lng
-                )
-              );
-              nextCandidates.push({
-                candidateReportId: other.id,
-                candidateTitle: other.title,
-                candidateCategory: other.category,
-                candidateSubtype: other.subtype,
-                candidateStatus: other.status,
-                candidateCreatedAt: other.createdAt,
-                candidateCreatedAtIso: other.createdAtIso,
-                distanceMeters: Number.isFinite(dist) ? dist : 0,
-                similarityScore: 55,
-                riskLevel: 'medium',
-                matchReasons: ['Ditinjau manual oleh petugas posko.'],
-                indicators: {
-                  withinRadius250m: Number.isFinite(dist) ? dist <= 250 : false,
-                  distanceScore: 0,
-                  categoryMatch: owner.category === other.category,
-                  categoryFamilyMatch: owner.category === other.category,
-                  subtypeMatch: false,
-                  titleSimilarity: 0,
-                  descriptionSimilarity: 0,
-                  sharedFacilityKeywords: [],
-                  timeDeltaHours: null,
-                  candidateCompleted: other.status === 'selesai',
-                },
-                checkedAt: nowIso,
-                reviewStatus,
-                reviewedBy: session.fullName,
-                reviewedAt: nowIso,
-                reviewNote: safeReason,
-              });
+            if (!found) {
+              nextCandidates.push(manualEntry);
             }
 
             return {
@@ -5983,6 +6041,17 @@ export function createCigapServerApp(): express.Express {
           let supportingCountForMeta = 0;
 
           if (action === 'mark_related') {
+            const validation = validateMarkRelatedGraph(
+              currentDb.reports,
+              reportA.id,
+              reportB.id
+            );
+            if (!validation.ok && 'error' in validation) {
+              return {
+                status: validation.statusCode === 409 ? ('conflict_chain' as const) : ('invalid_state' as const),
+                error: validation.error,
+              };
+            }
             const relA = baseRelation(reportA);
             const relB = baseRelation(reportB);
             nextA.duplicateAnalysis = upsertCandidateReview(reportA, reportB, 'confirmed_related');
@@ -6013,31 +6082,18 @@ export function createCigapServerApp(): express.Express {
             const primaryOrig = primaryId === reportA.id ? reportA : reportB;
             const supportingOrig = primaryId === reportA.id ? reportB : reportA;
 
-            if (primaryOrig.status === 'ditolak' || supportingOrig.status === 'ditolak') {
+            const graphCheck = validateConfirmSupportingGraph(
+              currentDb.reports,
+              primaryOrig.id,
+              supportingOrig.id
+            );
+            if (!graphCheck.ok && 'error' in graphCheck) {
               return {
-                status: 'invalid_state' as const,
-                error: 'Laporan yang berstatus ditolak tidak dapat dikonfirmasi sebagai relasi aktif.',
-              };
-            }
-
-            if (
-              primaryOrig.reportRelation?.relationStatus === 'confirmed_supporting' &&
-              primaryOrig.primaryReportId &&
-              primaryOrig.primaryReportId !== supportingOrig.id
-            ) {
-              return {
-                status: 'conflict_chain' as const,
-                error: `Laporan #${primaryOrig.id} saat ini berstatus laporan pendukung dari #${primaryOrig.primaryReportId}. Batalkan relasi tersebut terlebih dahulu.`,
-              };
-            }
-
-            const existingChildrenOnSupporting = (
-              supportingOrig.reportRelation?.supportingReportIds || []
-            ).filter((id) => id !== primaryOrig.id);
-            if (existingChildrenOnSupporting.length > 0) {
-              return {
-                status: 'conflict_chain' as const,
-                error: `Laporan #${supportingOrig.id} sudah menjadi laporan utama bagi ${existingChildrenOnSupporting.length} laporan pendukung lain.`,
+                status:
+                  graphCheck.statusCode === 409
+                    ? ('conflict_chain' as const)
+                    : ('invalid_state' as const),
+                error: graphCheck.error,
               };
             }
 
@@ -6094,8 +6150,10 @@ export function createCigapServerApp(): express.Express {
 
             const nextSupportingA = relA.supportingReportIds.filter((id) => id !== reportB.id);
             const nextSupportingB = relB.supportingReportIds.filter((id) => id !== reportA.id);
-            const nextPrimaryA = relA.primaryReportId === reportB.id ? null : relA.primaryReportId;
-            const nextPrimaryB = relB.primaryReportId === reportA.id ? null : relB.primaryReportId;
+            const currentPrimaryA = reportA.primaryReportId ?? relA.primaryReportId ?? null;
+            const currentPrimaryB = reportB.primaryReportId ?? relB.primaryReportId ?? null;
+            const nextPrimaryA = currentPrimaryA === reportB.id ? null : currentPrimaryA;
+            const nextPrimaryB = currentPrimaryB === reportA.id ? null : currentPrimaryB;
 
             const buildDetachedState = (
               prev: ReportRelationInfo,
@@ -6791,7 +6849,68 @@ export function createCigapServerApp(): express.Express {
         const deletedMediaIds = Array.from(deletedMediaIdSet);
 
         // 4. Commit database mutation FIRST before touching external object storage
-        currentDb.reports = remainingReports;
+        // Clean stale relation pointers to deleted reportId across remaining reports
+        const deleteNowIso = new Date().toISOString();
+        currentDb.reports = remainingReports.map((rem) => {
+          const rel = rem.reportRelation;
+          const hadDeletedPrimary = rem.primaryReportId === reportId || rel?.primaryReportId === reportId;
+          const hadDeletedSupporting = Boolean(rel?.supportingReportIds?.includes(reportId));
+          const hadDeletedCandidate = Boolean(
+            rem.duplicateAnalysis?.candidates?.some((c) => c.candidateReportId === reportId)
+          );
+          if (!hadDeletedPrimary && !hadDeletedSupporting && !hadDeletedCandidate) {
+            return rem;
+          }
+          const nextSupporting = (rel?.supportingReportIds || []).filter((id) => id !== reportId);
+          const nextPrimary = hadDeletedPrimary ? null : rem.primaryReportId ?? rel?.primaryReportId ?? null;
+          let nextRel = rel;
+          if (hadDeletedPrimary || hadDeletedSupporting) {
+            nextRel =
+              nextSupporting.length > 0
+                ? {
+                    relationRole: 'primary',
+                    primaryReportId: null,
+                    supportingReportIds: nextSupporting,
+                    relationStatus: 'confirmed_supporting',
+                    relationUpdatedAt: deleteNowIso,
+                    relationUpdatedBy: session.fullName,
+                    relationReason: rel?.relationReason,
+                  }
+                : nextPrimary
+                ? {
+                    relationRole: 'supporting',
+                    primaryReportId: nextPrimary,
+                    supportingReportIds: [],
+                    relationStatus: 'confirmed_supporting',
+                    relationUpdatedAt: deleteNowIso,
+                    relationUpdatedBy: session.fullName,
+                    relationReason: rel?.relationReason,
+                  }
+                : {
+                    relationRole: null,
+                    primaryReportId: null,
+                    supportingReportIds: [],
+                    relationStatus: 'none',
+                    relationUpdatedAt: deleteNowIso,
+                    relationUpdatedBy: session.fullName,
+                    relationReason: 'Relasi dibersihkan setelah laporan terkait dihapus',
+                  };
+          }
+          return {
+            ...rem,
+            primaryReportId: nextPrimary,
+            supportingReportCount: nextSupporting.length,
+            reportRelation: nextRel,
+            duplicateAnalysis: rem.duplicateAnalysis
+              ? {
+                  ...rem.duplicateAnalysis,
+                  candidates: rem.duplicateAnalysis.candidates.filter(
+                    (c) => c.candidateReportId !== reportId
+                  ),
+                }
+              : rem.duplicateAnalysis,
+          };
+        });
         currentDb.notifications = currentDb.notifications.filter((n) => n.reportId !== reportId);
         currentDb.supports = (currentDb.supports || []).filter((s) => s.reportId !== reportId);
         currentDb.mediaObjects = (currentDb.mediaObjects || [])

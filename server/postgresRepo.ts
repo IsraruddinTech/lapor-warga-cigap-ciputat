@@ -3,6 +3,11 @@ import crypto from 'crypto';
 import pg from 'pg';
 import type { Pool, PoolClient, QueryResultRow } from 'pg';
 import { resolveConfiguredMediaDriver } from './mediaStorage.ts';
+import {
+  buildDesiredReportRelationSyncPlan,
+  hydrateReportsWithPgRelations,
+  type PgReportRelationRow,
+} from './reportRelations.ts';
 import type {
   AuditLogEntry,
   ContactVerificationStatus,
@@ -25,6 +30,8 @@ import type {
   UserFeedback,
   FakeReportVerification,
 } from '../src/types.ts';
+
+export type { PgReportRelationRow } from './reportRelations.ts';
 /**
  * Legacy record shape retained for non-destructive read/migration compatibility
  * with historical rows in `otp_challenges` and legacy JSON backups.
@@ -271,7 +278,19 @@ export function createServerlessPool(
   }
 }
 
+let testPoolOverride: Pool | null = null;
+
+export function setPostgresPoolOverrideForTesting(pool: Pool | null): void {
+  if (process.env.NODE_ENV !== 'test' && process.env.CIGAP_ALLOW_PG_TEST_OVERRIDE !== '1') {
+    throw new Error('setPostgresPoolOverrideForTesting hanya diizinkan pada environment test.');
+  }
+  testPoolOverride = pool;
+}
+
 export function getPostgresPool(): Pool | null {
+  if (testPoolOverride) {
+    return testPoolOverride;
+  }
   const url = getPooledDatabaseUrl();
   if (!url) return null;
   if (cachedPool && cachedPoolUrl === url) {
@@ -721,7 +740,12 @@ function escapeSqlLikePattern(raw: string): string {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function hydratePgReportRows(reportRows: any[], photoRows: any[], timelineRows: any[]): Array<ReportItem & { trackingTokenHash?: string }> {
+function hydratePgReportRows(
+  reportRows: any[],
+  photoRows: any[],
+  timelineRows: any[],
+  relationRows?: readonly PgReportRelationRow[]
+): Array<ReportItem & { trackingTokenHash?: string }> {
   const photosByReport = new Map<string, ReportPhoto[]>();
   for (const row of photoRows) {
     if (row.jenis_foto !== 'bukti_pelapor') continue;
@@ -751,7 +775,7 @@ function hydratePgReportRows(reportRows: any[], photoRows: any[], timelineRows: 
     timelineByReport.set(row.id_tiket, list);
   }
 
-  return reportRows.map((r) => {
+  const mappedReports: Array<ReportItem & { trackingTokenHash?: string }> = reportRows.map((r) => {
     const photos = photosByReport.get(r.id_tiket) || [];
     const primaryUrl = r.primary_photo_url || photos[0]?.url || '';
     return {
@@ -821,6 +845,11 @@ function hydratePgReportRows(reportRows: any[], photoRows: any[], timelineRows: 
       timeline: timelineByReport.get(r.id_tiket) || [],
     };
   });
+
+  if (relationRows !== undefined) {
+    return hydrateReportsWithPgRelations(mappedReports, relationRows);
+  }
+  return mappedReports;
 }
 
 export interface PgMediaAccessContext {
@@ -1018,6 +1047,55 @@ export async function getMediaObjectFromPg(mediaId: string): Promise<PgMediaObje
   return mapPgMediaObjectRow(res.rows[0]);
 }
 
+export async function loadReportRelationsFromPg(
+  overrideTarget?: Pool | PoolClient
+): Promise<PgReportRelationRow[]> {
+  const pool = overrideTarget || activePgTxClientStorage.getStore() || getPostgresPool();
+  if (!pool) {
+    throw new Error('PostgreSQL tidak dikonfigurasi.');
+  }
+  const res = await pool.query<PgReportRelationRow>(
+    `SELECT id, primary_report_id, related_report_id, relation_status,
+            updated_by, reason, created_at, updated_at
+     FROM report_relations
+     ORDER BY updated_at ASC, created_at ASC`
+  );
+  return res.rows;
+}
+
+export async function recomputeLaporanRelationSummaryFromPgTx(
+  client: PoolClient
+): Promise<void> {
+  await client.query(
+    `UPDATE laporan l
+     SET supporting_report_count = COALESCE(rel_counts.cnt, 0),
+         primary_report_id = rel_primary.primary_id,
+         updated_at = NOW()
+     FROM (
+       SELECT id_tiket FROM laporan
+     ) all_l
+     LEFT JOIN (
+       SELECT primary_report_id AS id_tiket, COUNT(*)::int AS cnt
+       FROM report_relations
+       WHERE relation_status = 'confirmed_supporting'
+       GROUP BY primary_report_id
+     ) rel_counts ON rel_counts.id_tiket = all_l.id_tiket
+     LEFT JOIN (
+       SELECT DISTINCT ON (related_report_id)
+         related_report_id AS id_tiket,
+         primary_report_id AS primary_id
+       FROM report_relations
+       WHERE relation_status = 'confirmed_supporting'
+       ORDER BY related_report_id, updated_at DESC, created_at DESC
+     ) rel_primary ON rel_primary.id_tiket = all_l.id_tiket
+     WHERE l.id_tiket = all_l.id_tiket
+       AND (
+         l.supporting_report_count IS DISTINCT FROM COALESCE(rel_counts.cnt, 0)
+         OR l.primary_report_id IS DISTINCT FROM rel_primary.primary_id
+       )`
+  );
+}
+
 /**
  * Loads full relational CiGap snapshot from PostgreSQL (used when CIGAP_STORAGE_DRIVER=postgres).
  * Automatically reuses the active locked transaction PoolClient when called inside withPgLockedMutationTransaction.
@@ -1036,6 +1114,7 @@ export async function loadSnapshotFromPostgres(
     reportsRes,
     photosRes,
     timelineRes,
+    relationsRes,
     supportsRes,
     notifsRes,
     auditRes,
@@ -1051,6 +1130,12 @@ export async function loadSnapshotFromPostgres(
     pool.query('SELECT * FROM laporan ORDER BY created_at DESC'),
     pool.query('SELECT * FROM laporan_foto ORDER BY uploaded_at ASC'),
     pool.query('SELECT * FROM laporan_timeline ORDER BY created_at ASC'),
+    pool.query<PgReportRelationRow>(
+      `SELECT id, primary_report_id, related_report_id, relation_status,
+              updated_by, reason, created_at, updated_at
+       FROM report_relations
+       ORDER BY updated_at ASC, created_at ASC`
+    ),
     pool.query('SELECT id_tiket, supporter_hash, created_at FROM report_supports'),
     pool.query('SELECT * FROM notifications ORDER BY created_at DESC LIMIT 500'),
     pool.query('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 2000'),
@@ -1074,7 +1159,12 @@ export async function loadSnapshotFromPostgres(
     ),
   ]);
 
-  const reports = hydratePgReportRows(reportsRes.rows, photosRes.rows, timelineRes.rows);
+  const reports = hydratePgReportRows(
+    reportsRes.rows,
+    photosRes.rows,
+    timelineRes.rows,
+    relationsRes.rows
+  );
 
   const lastSequenceByYear: Record<string, number> = {};
   const lastReporterSeqByYear: Record<string, number> = {};
@@ -1726,38 +1816,52 @@ export async function syncSnapshotToPostgresTx(
     );
   }
 
-  // 11b. report_relations (sync confirmed/pending/not_duplicate relations from reportRelation)
-  for (const r of snapshot.reports || []) {
-    const rel = r.reportRelation;
-    if (!rel || !r.primaryReportId || r.primaryReportId === r.id) continue;
-    if (!validReportIds.has(r.primaryReportId)) continue;
-    const mappedStatus =
-      rel.relationStatus === 'confirmed_supporting'
-        ? 'confirmed_supporting'
-        : rel.relationStatus === 'not_duplicate'
-        ? 'not_duplicate'
-        : rel.relationStatus === 'related_pending'
-        ? 'related_pending'
-        : 'unlinked';
+  // 11b. report_relations (authoritative sync: confirmed_supporting, related_pending, not_duplicate, unlinked)
+  let existingRelationsRows: PgReportRelationRow[] = [];
+  if (!options.idempotentMigrationMode) {
+    const existingRelationsRes = await client.query<PgReportRelationRow>(
+      `SELECT id, primary_report_id, related_report_id, relation_status,
+              updated_by, reason, created_at, updated_at
+       FROM report_relations
+       ORDER BY updated_at ASC, created_at ASC`
+    );
+    existingRelationsRows = existingRelationsRes.rows;
+  }
+  const relationPlan = buildDesiredReportRelationSyncPlan(
+    snapshot.reports || [],
+    existingRelationsRows,
+    { idempotentMigrationMode: Boolean(options.idempotentMigrationMode) }
+  );
+
+  for (const relRec of relationPlan) {
     await client.query(
       `INSERT INTO report_relations (
          id, primary_report_id, related_report_id, relation_status,
          updated_by, reason, created_at, updated_at
        ) VALUES ($1,$2,$3,$4,$5,$6,NOW(),NOW())
-       ON CONFLICT (primary_report_id, related_report_id) DO UPDATE SET
-         relation_status = EXCLUDED.relation_status,
-         updated_by = EXCLUDED.updated_by,
-         reason = EXCLUDED.reason,
-         updated_at = NOW()`,
+       ON CONFLICT (primary_report_id, related_report_id) ${
+         onConflictMode === 'DO NOTHING'
+           ? 'DO NOTHING'
+           : `DO UPDATE SET
+               relation_status = EXCLUDED.relation_status,
+               updated_by = EXCLUDED.updated_by,
+               reason = EXCLUDED.reason,
+               updated_at = NOW()`
+       }`,
       [
-        `rel:${r.primaryReportId}:${r.id}`,
-        r.primaryReportId,
-        r.id,
-        mappedStatus,
-        rel.relationUpdatedBy || 'Posko CiGap',
-        rel.relationReason || null,
+        relRec.id,
+        relRec.primaryReportId,
+        relRec.relatedReportId,
+        relRec.relationStatus,
+        relRec.updatedBy || 'Posko CiGap',
+        relRec.reason || null,
       ]
     );
+  }
+
+  // Recompute supporting_report_count & primary_report_id on laporan directly from report_relations
+  if (!options.idempotentMigrationMode) {
+    await recomputeLaporanRelationSummaryFromPgTx(client);
   }
 
   // 12. system_settings

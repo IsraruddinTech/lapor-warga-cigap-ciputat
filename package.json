@@ -33,7 +33,8 @@
     "test:contact-phone-bundle": "tsx scripts/test-contact-phone-and-bundle.ts",
     "test:antifraud-photo": "tsx scripts/test-antifraud-photo-validation.ts",
     "test:antifraud-duplicates": "tsx scripts/test-antifraud-duplicates.ts",
-    "test:antifraud-audit": "tsx scripts/test-antifraud-audit-and-migration.ts"
+    "test:antifraud-audit": "tsx scripts/test-antifraud-audit-and-migration.ts",
+    "test:antifraud-pg-relations": "tsx scripts/test-antifraud-postgres-relations.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

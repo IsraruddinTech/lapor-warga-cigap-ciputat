@@ -3792,6 +3792,726 @@ function extractMediaIdFromUrl(url) {
   return match ? match[1] : null;
 }
 
+// server/reportRelations.ts
+function canonicalPairKey(a, b) {
+  return a < b ? `${a}::${b}` : `${b}::${a}`;
+}
+function canonicalPairTuple(a, b) {
+  return a < b ? [a, b] : [b, a];
+}
+function buildDeterministicRelationId(primaryId, relatedId) {
+  return `rel:${primaryId}:${relatedId}`;
+}
+function toIsoStringSafe(raw) {
+  if (!raw) return (/* @__PURE__ */ new Date()).toISOString();
+  if (raw instanceof Date) {
+    return Number.isNaN(raw.getTime()) ? (/* @__PURE__ */ new Date()).toISOString() : raw.toISOString();
+  }
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : (/* @__PURE__ */ new Date()).toISOString();
+}
+function toTimestampMs(raw) {
+  if (!raw) return 0;
+  if (raw instanceof Date) return Number.isNaN(raw.getTime()) ? 0 : raw.getTime();
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+function statusOrderRank(status) {
+  switch (status) {
+    case "unlinked":
+      return 0;
+    case "not_duplicate":
+      return 1;
+    case "related_pending":
+      return 2;
+    case "confirmed_supporting":
+      return 3;
+  }
+}
+function sortPgRelationRowsChronologically(rows) {
+  return [...rows].sort((a, b) => {
+    const updDiff = toTimestampMs(a.updated_at) - toTimestampMs(b.updated_at);
+    if (updDiff !== 0) return updDiff;
+    const crtDiff = toTimestampMs(a.created_at) - toTimestampMs(b.created_at);
+    if (crtDiff !== 0) return crtDiff;
+    const rankDiff = statusOrderRank(a.relation_status) - statusOrderRank(b.relation_status);
+    if (rankDiff !== 0) return rankDiff;
+    return a.id.localeCompare(b.id);
+  });
+}
+function buildConfirmedEdgeGraph(reports, extraRelationRows = []) {
+  const childrenByPrimary = /* @__PURE__ */ new Map();
+  const primariesBySupporting = /* @__PURE__ */ new Map();
+  const activePairs = /* @__PURE__ */ new Set();
+  const addEdge = (primaryId, supportingId) => {
+    if (!primaryId || !supportingId || primaryId === supportingId) return;
+    activePairs.add(`${primaryId}->${supportingId}`);
+    const ch = childrenByPrimary.get(primaryId) || /* @__PURE__ */ new Set();
+    ch.add(supportingId);
+    childrenByPrimary.set(primaryId, ch);
+    const pr = primariesBySupporting.get(supportingId) || /* @__PURE__ */ new Set();
+    pr.add(primaryId);
+    primariesBySupporting.set(supportingId, pr);
+  };
+  if (extraRelationRows.length > 0) {
+    const ordered = sortPgRelationRowsChronologically(extraRelationRows);
+    const pairStatus = /* @__PURE__ */ new Map();
+    for (const row of ordered) {
+      if (!row.primary_report_id || !row.related_report_id) continue;
+      if (row.primary_report_id === row.related_report_id) continue;
+      pairStatus.set(canonicalPairKey(row.primary_report_id, row.related_report_id), row);
+    }
+    for (const row of pairStatus.values()) {
+      if (row.relation_status === "confirmed_supporting") {
+        addEdge(row.primary_report_id, row.related_report_id);
+      }
+    }
+  } else {
+    for (const r of reports) {
+      if (r.status === "ditolak") continue;
+      const rel = r.reportRelation;
+      if (rel?.relationStatus === "confirmed_supporting") {
+        const primary = (r.primaryReportId ?? rel.primaryReportId ?? "").trim();
+        if (primary && primary !== r.id) {
+          addEdge(primary, r.id);
+        }
+        if (Array.isArray(rel.supportingReportIds)) {
+          for (const sid of rel.supportingReportIds) {
+            if (typeof sid === "string" && sid.trim() && sid.trim() !== r.id) {
+              addEdge(r.id, sid.trim());
+            }
+          }
+        }
+      }
+    }
+  }
+  return { childrenByPrimary, primariesBySupporting };
+}
+function isReachableInGraph(adjacency, startId, targetId) {
+  if (startId === targetId) return true;
+  const visited = /* @__PURE__ */ new Set([startId]);
+  const queue = [startId];
+  while (queue.length > 0) {
+    const curr = queue.shift();
+    const neighbors = adjacency.get(curr);
+    if (!neighbors) continue;
+    for (const next of neighbors) {
+      if (next === targetId) return true;
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return false;
+}
+function validateConfirmSupportingGraph(reports, primaryId, supportingId, extraRelationRows = []) {
+  if (!primaryId || !supportingId || primaryId === supportingId) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: "SELF_LINK",
+      error: "Laporan tidak dapat dihubungkan dengan dirinya sendiri."
+    };
+  }
+  const byId = new Map(reports.map((r) => [r.id, r]));
+  const primaryRep = byId.get(primaryId);
+  const supportingRep = byId.get(supportingId);
+  if (primaryRep?.status === "ditolak" || supportingRep?.status === "ditolak") {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: "REJECTED_REPORT",
+      error: "Laporan yang berstatus ditolak tidak dapat dikonfirmasi sebagai relasi aktif."
+    };
+  }
+  const graph = buildConfirmedEdgeGraph(reports, extraRelationRows);
+  if (graph.childrenByPrimary.get(supportingId)?.has(primaryId) || graph.primariesBySupporting.get(primaryId)?.has(supportingId)) {
+    return {
+      ok: false,
+      statusCode: 409,
+      code: "REVERSE_RELATION_CONFLICT",
+      error: `Laporan #${primaryId} saat ini berstatus laporan pendukung dari #${supportingId}. Batalkan relasi tersebut terlebih dahulu sebelum membalik arah relasi.`
+    };
+  }
+  const existingPrimariesOfSupporting = Array.from(
+    graph.primariesBySupporting.get(supportingId) || []
+  ).filter((pid) => pid !== primaryId);
+  if (existingPrimariesOfSupporting.length > 0) {
+    return {
+      ok: false,
+      statusCode: 409,
+      code: "MULTIPLE_PRIMARY_CONFLICT",
+      error: `Laporan #${supportingId} sudah terhubung sebagai pendukung dari laporan utama #${existingPrimariesOfSupporting[0]}. Satu laporan pendukung tidak boleh memiliki lebih dari satu laporan utama.`
+    };
+  }
+  const existingPrimariesOfPrimary = Array.from(
+    graph.primariesBySupporting.get(primaryId) || []
+  ).filter((pid) => pid !== supportingId);
+  if (existingPrimariesOfPrimary.length > 0) {
+    return {
+      ok: false,
+      statusCode: 409,
+      code: "PRIMARY_IS_SUPPORTING",
+      error: `Laporan #${primaryId} saat ini berstatus laporan pendukung dari #${existingPrimariesOfPrimary[0]}. Batalkan relasi tersebut terlebih dahulu.`
+    };
+  }
+  const existingChildrenOnSupporting = Array.from(
+    graph.childrenByPrimary.get(supportingId) || []
+  ).filter((cid) => cid !== primaryId);
+  if (existingChildrenOnSupporting.length > 0) {
+    return {
+      ok: false,
+      statusCode: 409,
+      code: "SUPPORTING_HAS_CHILDREN",
+      error: `Laporan #${supportingId} sudah menjadi laporan utama bagi ${existingChildrenOnSupporting.length} laporan pendukung lain.`
+    };
+  }
+  if (isReachableInGraph(graph.childrenByPrimary, supportingId, primaryId)) {
+    return {
+      ok: false,
+      statusCode: 409,
+      code: "RELATION_CYCLE_DETECTED",
+      error: `Relasi antara #${primaryId} dan #${supportingId} ditolak karena membentuk siklus relasi laporan.`
+    };
+  }
+  return { ok: true };
+}
+function validateMarkRelatedGraph(reports, reportAId, reportBId, extraRelationRows = []) {
+  if (!reportAId || !reportBId || reportAId === reportBId) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: "SELF_LINK",
+      error: "Laporan tidak dapat dihubungkan dengan dirinya sendiri."
+    };
+  }
+  const byId = new Map(reports.map((r) => [r.id, r]));
+  const repA = byId.get(reportAId);
+  const repB = byId.get(reportBId);
+  if (repA?.status === "ditolak" || repB?.status === "ditolak") {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: "REJECTED_REPORT",
+      error: "Laporan yang berstatus ditolak tidak dapat ditandai sebagai relasi aktif."
+    };
+  }
+  const graph = buildConfirmedEdgeGraph(reports, extraRelationRows);
+  const alreadyConfirmedPair = graph.childrenByPrimary.get(reportAId)?.has(reportBId) || graph.childrenByPrimary.get(reportBId)?.has(reportAId);
+  if (alreadyConfirmedPair) {
+    return {
+      ok: false,
+      statusCode: 409,
+      code: "ALREADY_CONFIRMED_PAIR",
+      error: `Laporan #${reportAId} dan #${reportBId} sudah terkonfirmasi sebagai relasi utama-pendukung. Gunakan batalkan relasi terlebih dahulu jika ingin mengubah status.`
+    };
+  }
+  return { ok: true };
+}
+function buildManualCandidateEntry(owner, other, reviewStatus, meta) {
+  const rawDist = calculateDistanceMeters(
+    owner.coordinates?.lat ?? 0,
+    owner.coordinates?.lng ?? 0,
+    other.coordinates?.lat ?? 0,
+    other.coordinates?.lng ?? 0
+  );
+  const dist = Number.isFinite(rawDist) ? Math.round(rawDist) : 0;
+  return {
+    candidateReportId: other.id,
+    candidateTitle: other.title,
+    candidateCategory: other.category,
+    candidateSubtype: other.subtype,
+    candidateStatus: other.status,
+    candidateCreatedAt: other.createdAt,
+    candidateCreatedAtIso: other.createdAtIso,
+    distanceMeters: dist,
+    similarityScore: reviewStatus === "confirmed_related" ? 60 : 0,
+    riskLevel: reviewStatus === "confirmed_related" ? "medium" : "low",
+    matchReasons: ["Ditinjau manual oleh petugas posko."],
+    indicators: {
+      withinRadius250m: dist <= 250,
+      distanceScore: 0,
+      categoryMatch: owner.category === other.category,
+      categoryFamilyMatch: owner.category === other.category,
+      subtypeMatch: false,
+      titleSimilarity: 0,
+      descriptionSimilarity: 0,
+      sharedFacilityKeywords: [],
+      timeDeltaHours: null,
+      candidateCompleted: other.status === "selesai"
+    },
+    checkedAt: meta.reviewedAt,
+    reviewStatus,
+    reviewedBy: meta.reviewedBy,
+    reviewedAt: meta.reviewedAt,
+    reviewNote: meta.reviewNote
+  };
+}
+function hydrateReportsWithPgRelations(reports, relationRows) {
+  const reportById = new Map(reports.map((r) => [r.id, r]));
+  const orderedRows = sortPgRelationRowsChronologically(relationRows);
+  const latestByPair = /* @__PURE__ */ new Map();
+  for (const row of orderedRows) {
+    if (!row.primary_report_id || !row.related_report_id) continue;
+    if (row.primary_report_id === row.related_report_id) continue;
+    if (!reportById.has(row.primary_report_id) || !reportById.has(row.related_report_id)) {
+      continue;
+    }
+    latestByPair.set(canonicalPairKey(row.primary_report_id, row.related_report_id), row);
+  }
+  const confirmedRows = Array.from(latestByPair.values()).filter(
+    (r) => r.relation_status === "confirmed_supporting"
+  );
+  const supportingOfPrimary = /* @__PURE__ */ new Map();
+  const primaryOfSupporting = /* @__PURE__ */ new Map();
+  const latestConfirmedRowByPrimary = /* @__PURE__ */ new Map();
+  for (const row of confirmedRows) {
+    const primaryId = row.primary_report_id;
+    const supportingId = row.related_report_id;
+    if (primaryOfSupporting.has(supportingId)) continue;
+    if (primaryOfSupporting.has(primaryId)) continue;
+    if ((supportingOfPrimary.get(supportingId) || []).length > 0) continue;
+    const children = supportingOfPrimary.get(primaryId) || [];
+    if (children.includes(supportingId)) continue;
+    const childrenAdjacency = /* @__PURE__ */ new Map();
+    for (const [pid, sids] of supportingOfPrimary.entries()) {
+      childrenAdjacency.set(pid, new Set(sids));
+    }
+    if (isReachableInGraph(childrenAdjacency, supportingId, primaryId)) continue;
+    primaryOfSupporting.set(supportingId, row);
+    supportingOfPrimary.set(primaryId, [...children, supportingId]);
+    latestConfirmedRowByPrimary.set(primaryId, row);
+  }
+  const pendingRowsByReport = /* @__PURE__ */ new Map();
+  const notDupRowsByReport = /* @__PURE__ */ new Map();
+  const unlinkedRowsByReport = /* @__PURE__ */ new Map();
+  const pairStateForReport = /* @__PURE__ */ new Map();
+  for (const row of latestByPair.values()) {
+    const pushMap = (map, key) => {
+      const list = map.get(key) || [];
+      list.push(row);
+      map.set(key, list);
+    };
+    const setPeer = (ownerId, peerId) => {
+      const m = pairStateForReport.get(ownerId) || /* @__PURE__ */ new Map();
+      m.set(peerId, row);
+      pairStateForReport.set(ownerId, m);
+    };
+    setPeer(row.primary_report_id, row.related_report_id);
+    setPeer(row.related_report_id, row.primary_report_id);
+    if (row.relation_status === "related_pending") {
+      pushMap(pendingRowsByReport, row.primary_report_id);
+      pushMap(pendingRowsByReport, row.related_report_id);
+    } else if (row.relation_status === "not_duplicate") {
+      pushMap(notDupRowsByReport, row.primary_report_id);
+      pushMap(notDupRowsByReport, row.related_report_id);
+    } else if (row.relation_status === "unlinked") {
+      pushMap(unlinkedRowsByReport, row.primary_report_id);
+      pushMap(unlinkedRowsByReport, row.related_report_id);
+    }
+  }
+  return reports.map((report) => {
+    const supportingIds = (supportingOfPrimary.get(report.id) || []).slice().sort();
+    const asSupportingRow = primaryOfSupporting.get(report.id);
+    const asPrimaryRow = latestConfirmedRowByPrimary.get(report.id);
+    const pendingRows = pendingRowsByReport.get(report.id) || [];
+    const notDupRows = notDupRowsByReport.get(report.id) || [];
+    const unlinkedRows = unlinkedRowsByReport.get(report.id) || [];
+    const latestPendingRow = pendingRows[pendingRows.length - 1];
+    const latestNotDupRow = notDupRows[notDupRows.length - 1];
+    const latestUnlinkedRow = unlinkedRows[unlinkedRows.length - 1];
+    let nextRelation;
+    let nextPrimaryReportId = null;
+    const nextSupportingCount = supportingIds.length;
+    if (supportingIds.length > 0) {
+      nextRelation = {
+        relationRole: "primary",
+        primaryReportId: null,
+        supportingReportIds: supportingIds,
+        relationStatus: "confirmed_supporting",
+        relationUpdatedAt: toIsoStringSafe(asPrimaryRow?.updated_at ?? asPrimaryRow?.created_at),
+        relationUpdatedBy: asPrimaryRow?.updated_by || report.reportRelation?.relationUpdatedBy,
+        relationReason: asPrimaryRow?.reason ?? report.reportRelation?.relationReason
+      };
+    } else if (asSupportingRow) {
+      nextPrimaryReportId = asSupportingRow.primary_report_id;
+      nextRelation = {
+        relationRole: "supporting",
+        primaryReportId: asSupportingRow.primary_report_id,
+        supportingReportIds: [],
+        relationStatus: "confirmed_supporting",
+        relationUpdatedAt: toIsoStringSafe(asSupportingRow.updated_at ?? asSupportingRow.created_at),
+        relationUpdatedBy: asSupportingRow.updated_by || report.reportRelation?.relationUpdatedBy,
+        relationReason: asSupportingRow.reason ?? report.reportRelation?.relationReason
+      };
+    } else if (latestPendingRow) {
+      nextRelation = {
+        relationRole: null,
+        primaryReportId: null,
+        supportingReportIds: [],
+        relationStatus: "related_pending",
+        relationUpdatedAt: toIsoStringSafe(latestPendingRow.updated_at ?? latestPendingRow.created_at),
+        relationUpdatedBy: latestPendingRow.updated_by,
+        relationReason: latestPendingRow.reason ?? void 0
+      };
+    } else if (latestNotDupRow && (!latestUnlinkedRow || toTimestampMs(latestNotDupRow.updated_at) >= toTimestampMs(latestUnlinkedRow.updated_at))) {
+      nextRelation = {
+        relationRole: null,
+        primaryReportId: null,
+        supportingReportIds: [],
+        relationStatus: "not_duplicate",
+        relationUpdatedAt: toIsoStringSafe(latestNotDupRow.updated_at ?? latestNotDupRow.created_at),
+        relationUpdatedBy: latestNotDupRow.updated_by,
+        relationReason: latestNotDupRow.reason ?? void 0
+      };
+    } else if (latestUnlinkedRow) {
+      nextRelation = {
+        relationRole: null,
+        primaryReportId: null,
+        supportingReportIds: [],
+        relationStatus: "none",
+        relationUpdatedAt: toIsoStringSafe(latestUnlinkedRow.updated_at ?? latestUnlinkedRow.created_at),
+        relationUpdatedBy: latestUnlinkedRow.updated_by,
+        relationReason: latestUnlinkedRow.reason ?? void 0
+      };
+    } else {
+      nextRelation = {
+        relationRole: null,
+        primaryReportId: null,
+        supportingReportIds: [],
+        relationStatus: "none"
+      };
+    }
+    const peers = pairStateForReport.get(report.id);
+    let nextDuplicateAnalysis = report.duplicateAnalysis;
+    if (peers && peers.size > 0) {
+      const existingCandidates = Array.isArray(report.duplicateAnalysis?.candidates) ? report.duplicateAnalysis.candidates : [];
+      const seenPeers = /* @__PURE__ */ new Set();
+      const updatedCandidates = existingCandidates.map((cand) => {
+        seenPeers.add(cand.candidateReportId);
+        const relRow = peers.get(cand.candidateReportId);
+        if (!relRow) {
+          if (cand.reviewStatus === "confirmed_related") {
+            return { ...cand, reviewStatus: "unlinked" };
+          }
+          return cand;
+        }
+        const mappedReviewStatus = relRow.relation_status === "confirmed_supporting" || relRow.relation_status === "related_pending" ? "confirmed_related" : relRow.relation_status === "not_duplicate" ? "not_duplicate" : "unlinked";
+        return {
+          ...cand,
+          reviewStatus: mappedReviewStatus,
+          reviewedBy: relRow.updated_by || cand.reviewedBy,
+          reviewedAt: toIsoStringSafe(relRow.updated_at ?? relRow.created_at),
+          reviewNote: relRow.reason ?? cand.reviewNote
+        };
+      });
+      for (const [peerId, relRow] of peers.entries()) {
+        if (seenPeers.has(peerId)) continue;
+        const peerReport = reportById.get(peerId);
+        if (!peerReport) continue;
+        const mappedReviewStatus = relRow.relation_status === "confirmed_supporting" || relRow.relation_status === "related_pending" ? "confirmed_related" : relRow.relation_status === "not_duplicate" ? "not_duplicate" : "unlinked";
+        updatedCandidates.push(
+          buildManualCandidateEntry(report, peerReport, mappedReviewStatus, {
+            reviewedBy: relRow.updated_by || "Posko CiGap",
+            reviewedAt: toIsoStringSafe(relRow.updated_at ?? relRow.created_at),
+            reviewNote: relRow.reason ?? void 0
+          })
+        );
+      }
+      if (updatedCandidates.length > 0) {
+        const base = report.duplicateAnalysis || {
+          overallRisk: "low",
+          topScore: 0,
+          radiusMeters: 250,
+          checkedAt: nextRelation.relationUpdatedAt || (/* @__PURE__ */ new Date()).toISOString(),
+          candidates: []
+        };
+        nextDuplicateAnalysis = {
+          ...base,
+          candidates: updatedCandidates
+        };
+      }
+    } else if (report.duplicateAnalysis?.candidates?.some((c) => c.reviewStatus === "confirmed_related")) {
+      nextDuplicateAnalysis = {
+        ...report.duplicateAnalysis,
+        candidates: report.duplicateAnalysis.candidates.map(
+          (c) => c.reviewStatus === "confirmed_related" ? { ...c, reviewStatus: "unlinked" } : c
+        )
+      };
+    }
+    return {
+      ...report,
+      primaryReportId: nextPrimaryReportId,
+      supportingReportCount: nextSupportingCount,
+      reportRelation: nextRelation,
+      duplicateAnalysis: nextDuplicateAnalysis
+    };
+  });
+}
+function buildDesiredReportRelationSyncPlan(reports, existingPgRows, options = {}) {
+  const reportById = new Map(reports.map((r) => [r.id, r]));
+  const validReportIds = new Set(reports.map((r) => r.id));
+  const upsertsByDirectionalKey = /* @__PURE__ */ new Map();
+  const setRecord = (rec) => {
+    if (rec.primaryReportId === rec.relatedReportId) return;
+    if (!validReportIds.has(rec.primaryReportId) || !validReportIds.has(rec.relatedReportId)) return;
+    upsertsByDirectionalKey.set(`${rec.primaryReportId}->${rec.relatedReportId}`, rec);
+  };
+  const confirmedEdges = /* @__PURE__ */ new Map();
+  for (const r of reports) {
+    if (r.status === "ditolak") continue;
+    const rel = r.reportRelation;
+    if (rel?.relationStatus === "confirmed_supporting") {
+      const pId = (r.primaryReportId ?? rel.primaryReportId ?? "").trim();
+      if (pId && pId !== r.id && validReportIds.has(pId)) {
+        const primaryRep = reportById.get(pId);
+        if (primaryRep && primaryRep.status !== "ditolak") {
+          confirmedEdges.set(`${pId}->${r.id}`, {
+            primaryId: pId,
+            supportingId: r.id,
+            updatedBy: rel.relationUpdatedBy || primaryRep.reportRelation?.relationUpdatedBy || "Posko CiGap",
+            reason: rel.relationReason ?? primaryRep.reportRelation?.relationReason ?? null
+          });
+        }
+      }
+      if (Array.isArray(rel.supportingReportIds)) {
+        for (const sidRaw of rel.supportingReportIds) {
+          const sid = typeof sidRaw === "string" ? sidRaw.trim() : "";
+          if (!sid || sid === r.id || !validReportIds.has(sid)) continue;
+          const supRep = reportById.get(sid);
+          if (!supRep || supRep.status === "ditolak") continue;
+          if (options.idempotentMigrationMode && supRep.primaryReportId && supRep.primaryReportId !== r.id) {
+            continue;
+          }
+          if (!confirmedEdges.has(`${r.id}->${sid}`)) {
+            confirmedEdges.set(`${r.id}->${sid}`, {
+              primaryId: r.id,
+              supportingId: sid,
+              updatedBy: rel.relationUpdatedBy || supRep.reportRelation?.relationUpdatedBy || "Posko CiGap",
+              reason: rel.relationReason ?? supRep.reportRelation?.relationReason ?? null
+            });
+          }
+        }
+      }
+    }
+  }
+  if (!options.idempotentMigrationMode) {
+    const primariesSeenForSupporting = /* @__PURE__ */ new Map();
+    const childrenSeen = /* @__PURE__ */ new Map();
+    for (const edge of confirmedEdges.values()) {
+      const prevPrimary = primariesSeenForSupporting.get(edge.supportingId);
+      if (prevPrimary && prevPrimary !== edge.primaryId) {
+        throw new Error(
+          `Konflik relasi PostgreSQL: laporan #${edge.supportingId} memiliki lebih dari satu laporan utama (#${prevPrimary} dan #${edge.primaryId}).`
+        );
+      }
+      primariesSeenForSupporting.set(edge.supportingId, edge.primaryId);
+      const ch = childrenSeen.get(edge.primaryId) || /* @__PURE__ */ new Set();
+      ch.add(edge.supportingId);
+      childrenSeen.set(edge.primaryId, ch);
+    }
+    for (const edge of confirmedEdges.values()) {
+      if (primariesSeenForSupporting.has(edge.primaryId)) {
+        throw new Error(
+          `Konflik rantai relasi PostgreSQL: laporan utama #${edge.primaryId} juga tercatat sebagai pendukung #${primariesSeenForSupporting.get(edge.primaryId)}.`
+        );
+      }
+      if ((childrenSeen.get(edge.supportingId)?.size ?? 0) > 0) {
+        throw new Error(
+          `Konflik rantai relasi PostgreSQL: laporan pendukung #${edge.supportingId} juga memiliki laporan pendukung.`
+        );
+      }
+    }
+  }
+  const confirmedPairKeys = /* @__PURE__ */ new Set();
+  for (const edge of confirmedEdges.values()) {
+    confirmedPairKeys.add(canonicalPairKey(edge.primaryId, edge.supportingId));
+    setRecord({
+      id: buildDeterministicRelationId(edge.primaryId, edge.supportingId),
+      primaryReportId: edge.primaryId,
+      relatedReportId: edge.supportingId,
+      relationStatus: "confirmed_supporting",
+      updatedBy: edge.updatedBy,
+      reason: edge.reason
+    });
+    const oppositeExisting = existingPgRows.find(
+      (row) => row.primary_report_id === edge.supportingId && row.related_report_id === edge.primaryId && row.relation_status !== "unlinked"
+    );
+    if (oppositeExisting) {
+      setRecord({
+        id: oppositeExisting.id,
+        primaryReportId: oppositeExisting.primary_report_id,
+        relatedReportId: oppositeExisting.related_report_id,
+        relationStatus: "unlinked",
+        updatedBy: edge.updatedBy,
+        reason: "Arah relasi diperbarui pada transaksi terbaru"
+      });
+    }
+  }
+  const existingByPair = /* @__PURE__ */ new Map();
+  for (const row of existingPgRows) {
+    const key = canonicalPairKey(row.primary_report_id, row.related_report_id);
+    const list = existingByPair.get(key) || [];
+    list.push(row);
+    existingByPair.set(key, list);
+  }
+  const intentByPair = /* @__PURE__ */ new Map();
+  for (const r of reports) {
+    const cands = r.duplicateAnalysis?.candidates;
+    if (!Array.isArray(cands)) continue;
+    for (const c of cands) {
+      if (!c || !c.candidateReportId || c.candidateReportId === r.id) continue;
+      if (!validReportIds.has(c.candidateReportId)) continue;
+      if (c.reviewStatus === "pending") continue;
+      const key = canonicalPairKey(r.id, c.candidateReportId);
+      if (confirmedPairKeys.has(key)) continue;
+      const [pairFirst, pairSecond] = canonicalPairTuple(r.id, c.candidateReportId);
+      const tsMs = Math.max(
+        toTimestampMs(c.reviewedAt),
+        toTimestampMs(r.reportRelation?.relationUpdatedAt)
+      );
+      const nextIntent = {
+        pairFirst,
+        pairSecond,
+        reviewStatus: c.reviewStatus,
+        reviewedAtMs: tsMs,
+        updatedBy: c.reviewedBy || r.reportRelation?.relationUpdatedBy || "Posko CiGap",
+        reason: c.reviewNote ?? r.reportRelation?.relationReason ?? null
+      };
+      const prev = intentByPair.get(key);
+      if (!prev || nextIntent.reviewedAtMs >= prev.reviewedAtMs) {
+        intentByPair.set(key, nextIntent);
+      }
+    }
+  }
+  for (const [pairKey, intent] of intentByPair.entries()) {
+    const existingRows = existingByPair.get(pairKey) || [];
+    const repFirst = reportById.get(intent.pairFirst);
+    const repSecond = reportById.get(intent.pairSecond);
+    if (intent.reviewStatus === "confirmed_related") {
+      const bothNonRejected = repFirst?.status !== "ditolak" && repSecond?.status !== "ditolak";
+      if (bothNonRejected) {
+        const canonicalExisting = existingRows.find(
+          (row) => row.primary_report_id === intent.pairFirst && row.related_report_id === intent.pairSecond
+        );
+        setRecord({
+          id: canonicalExisting?.id || buildDeterministicRelationId(intent.pairFirst, intent.pairSecond),
+          primaryReportId: intent.pairFirst,
+          relatedReportId: intent.pairSecond,
+          relationStatus: "related_pending",
+          updatedBy: intent.updatedBy,
+          reason: intent.reason
+        });
+        for (const row of existingRows) {
+          if ((row.primary_report_id !== intent.pairFirst || row.related_report_id !== intent.pairSecond) && row.relation_status !== "unlinked") {
+            setRecord({
+              id: row.id,
+              primaryReportId: row.primary_report_id,
+              relatedReportId: row.related_report_id,
+              relationStatus: "unlinked",
+              updatedBy: intent.updatedBy,
+              reason: intent.reason
+            });
+          }
+        }
+      } else {
+        for (const row of existingRows) {
+          if (row.relation_status === "confirmed_supporting" || row.relation_status === "related_pending") {
+            setRecord({
+              id: row.id,
+              primaryReportId: row.primary_report_id,
+              relatedReportId: row.related_report_id,
+              relationStatus: "unlinked",
+              updatedBy: intent.updatedBy,
+              reason: intent.reason
+            });
+          }
+        }
+      }
+      continue;
+    }
+    if (intent.reviewStatus === "not_duplicate") {
+      const targetRow = existingRows.find(
+        (row) => row.primary_report_id === intent.pairFirst && row.related_report_id === intent.pairSecond
+      ) || existingRows[0];
+      if (targetRow) {
+        setRecord({
+          id: targetRow.id,
+          primaryReportId: targetRow.primary_report_id,
+          relatedReportId: targetRow.related_report_id,
+          relationStatus: "not_duplicate",
+          updatedBy: intent.updatedBy,
+          reason: intent.reason
+        });
+        for (const row of existingRows) {
+          if (row.id !== targetRow.id && row.relation_status !== "unlinked") {
+            setRecord({
+              id: row.id,
+              primaryReportId: row.primary_report_id,
+              relatedReportId: row.related_report_id,
+              relationStatus: "unlinked",
+              updatedBy: intent.updatedBy,
+              reason: intent.reason
+            });
+          }
+        }
+      } else {
+        setRecord({
+          id: buildDeterministicRelationId(intent.pairFirst, intent.pairSecond),
+          primaryReportId: intent.pairFirst,
+          relatedReportId: intent.pairSecond,
+          relationStatus: "not_duplicate",
+          updatedBy: intent.updatedBy,
+          reason: intent.reason
+        });
+      }
+      continue;
+    }
+    if (intent.reviewStatus === "unlinked") {
+      if (existingRows.length > 0) {
+        for (const row of existingRows) {
+          setRecord({
+            id: row.id,
+            primaryReportId: row.primary_report_id,
+            relatedReportId: row.related_report_id,
+            relationStatus: "unlinked",
+            updatedBy: intent.updatedBy,
+            reason: intent.reason
+          });
+        }
+      } else {
+        setRecord({
+          id: buildDeterministicRelationId(intent.pairFirst, intent.pairSecond),
+          primaryReportId: intent.pairFirst,
+          relatedReportId: intent.pairSecond,
+          relationStatus: "unlinked",
+          updatedBy: intent.updatedBy,
+          reason: intent.reason
+        });
+      }
+    }
+  }
+  for (const row of existingPgRows) {
+    if (!validReportIds.has(row.primary_report_id) || !validReportIds.has(row.related_report_id)) {
+      continue;
+    }
+    const dirKey = `${row.primary_report_id}->${row.related_report_id}`;
+    if (upsertsByDirectionalKey.has(dirKey)) continue;
+    if (row.relation_status === "confirmed_supporting" || row.relation_status === "related_pending") {
+      setRecord({
+        id: row.id,
+        primaryReportId: row.primary_report_id,
+        relatedReportId: row.related_report_id,
+        relationStatus: "unlinked",
+        updatedBy: reportById.get(row.related_report_id)?.reportRelation?.relationUpdatedBy || reportById.get(row.primary_report_id)?.reportRelation?.relationUpdatedBy || row.updated_by || "Posko CiGap",
+        reason: reportById.get(row.related_report_id)?.reportRelation?.relationReason || "Relasi dinonaktifkan saat sinkronisasi status laporan"
+      });
+    }
+  }
+  return Array.from(upsertsByDirectionalKey.values());
+}
+
 // server/postgresRepo.ts
 var { Pool: PgPool } = pg;
 var REQUIRED_POSTGRES_TABLES = [
@@ -3873,7 +4593,11 @@ function createServerlessPool(connectionString, maxConnections = 5, timeoutOptio
     };
   }
 }
+var testPoolOverride = null;
 function getPostgresPool() {
+  if (testPoolOverride) {
+    return testPoolOverride;
+  }
   const url = getPooledDatabaseUrl();
   if (!url) return null;
   if (cachedPool && cachedPoolUrl === url) {
@@ -4139,7 +4863,7 @@ function mapPgMediaObjectRow(r) {
 function escapeSqlLikePattern(raw) {
   return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
-function hydratePgReportRows(reportRows, photoRows, timelineRows) {
+function hydratePgReportRows(reportRows, photoRows, timelineRows, relationRows) {
   const photosByReport = /* @__PURE__ */ new Map();
   for (const row of photoRows) {
     if (row.jenis_foto !== "bukti_pelapor") continue;
@@ -4167,7 +4891,7 @@ function hydratePgReportRows(reportRows, photoRows, timelineRows) {
     });
     timelineByReport.set(row.id_tiket, list);
   }
-  return reportRows.map((r) => {
+  const mappedReports = reportRows.map((r) => {
     const photos = photosByReport.get(r.id_tiket) || [];
     const primaryUrl = r.primary_photo_url || photos[0]?.url || "";
     return {
@@ -4226,6 +4950,10 @@ function hydratePgReportRows(reportRows, photoRows, timelineRows) {
       timeline: timelineByReport.get(r.id_tiket) || []
     };
   });
+  if (relationRows !== void 0) {
+    return hydrateReportsWithPgRelations(mappedReports, relationRows);
+  }
+  return mappedReports;
 }
 async function getMediaAccessContextFromPg(mediaId, overrideTarget) {
   const pool = overrideTarget || activePgTxClientStorage.getStore() || getPostgresPool();
@@ -4362,6 +5090,36 @@ async function getLegacyUploadAccessContextFromPg(legacyUrl, rawFileName, overri
     referencedReports: hydratePgReportRows(reportsRes.rows, photosRes.rows, timelineRes.rows)
   };
 }
+async function recomputeLaporanRelationSummaryFromPgTx(client) {
+  await client.query(
+    `UPDATE laporan l
+     SET supporting_report_count = COALESCE(rel_counts.cnt, 0),
+         primary_report_id = rel_primary.primary_id,
+         updated_at = NOW()
+     FROM (
+       SELECT id_tiket FROM laporan
+     ) all_l
+     LEFT JOIN (
+       SELECT primary_report_id AS id_tiket, COUNT(*)::int AS cnt
+       FROM report_relations
+       WHERE relation_status = 'confirmed_supporting'
+       GROUP BY primary_report_id
+     ) rel_counts ON rel_counts.id_tiket = all_l.id_tiket
+     LEFT JOIN (
+       SELECT DISTINCT ON (related_report_id)
+         related_report_id AS id_tiket,
+         primary_report_id AS primary_id
+       FROM report_relations
+       WHERE relation_status = 'confirmed_supporting'
+       ORDER BY related_report_id, updated_at DESC, created_at DESC
+     ) rel_primary ON rel_primary.id_tiket = all_l.id_tiket
+     WHERE l.id_tiket = all_l.id_tiket
+       AND (
+         l.supporting_report_count IS DISTINCT FROM COALESCE(rel_counts.cnt, 0)
+         OR l.primary_report_id IS DISTINCT FROM rel_primary.primary_id
+       )`
+  );
+}
 async function loadSnapshotFromPostgres(overrideTarget) {
   const pool = overrideTarget || activePgTxClientStorage.getStore() || getPostgresPool();
   if (!pool) {
@@ -4373,6 +5131,7 @@ async function loadSnapshotFromPostgres(overrideTarget) {
     reportsRes,
     photosRes,
     timelineRes,
+    relationsRes,
     supportsRes,
     notifsRes,
     auditRes,
@@ -4388,6 +5147,12 @@ async function loadSnapshotFromPostgres(overrideTarget) {
     pool.query("SELECT * FROM laporan ORDER BY created_at DESC"),
     pool.query("SELECT * FROM laporan_foto ORDER BY uploaded_at ASC"),
     pool.query("SELECT * FROM laporan_timeline ORDER BY created_at ASC"),
+    pool.query(
+      `SELECT id, primary_report_id, related_report_id, relation_status,
+              updated_by, reason, created_at, updated_at
+       FROM report_relations
+       ORDER BY updated_at ASC, created_at ASC`
+    ),
     pool.query("SELECT id_tiket, supporter_hash, created_at FROM report_supports"),
     pool.query("SELECT * FROM notifications ORDER BY created_at DESC LIMIT 500"),
     pool.query("SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 2000"),
@@ -4410,7 +5175,12 @@ async function loadSnapshotFromPostgres(overrideTarget) {
        ORDER BY received_at DESC LIMIT 2000`
     )
   ]);
-  const reports = hydratePgReportRows(reportsRes.rows, photosRes.rows, timelineRes.rows);
+  const reports = hydratePgReportRows(
+    reportsRes.rows,
+    photosRes.rows,
+    timelineRes.rows,
+    relationsRes.rows
+  );
   const lastSequenceByYear = {};
   const lastReporterSeqByYear = {};
   for (const row of seqRes.rows) {
@@ -4972,30 +5742,44 @@ async function syncSnapshotToPostgresTx(client, snapshot, options = {}) {
       ]
     );
   }
-  for (const r of snapshot.reports || []) {
-    const rel = r.reportRelation;
-    if (!rel || !r.primaryReportId || r.primaryReportId === r.id) continue;
-    if (!validReportIds.has(r.primaryReportId)) continue;
-    const mappedStatus = rel.relationStatus === "confirmed_supporting" ? "confirmed_supporting" : rel.relationStatus === "not_duplicate" ? "not_duplicate" : rel.relationStatus === "related_pending" ? "related_pending" : "unlinked";
+  let existingRelationsRows = [];
+  if (!options.idempotentMigrationMode) {
+    const existingRelationsRes = await client.query(
+      `SELECT id, primary_report_id, related_report_id, relation_status,
+              updated_by, reason, created_at, updated_at
+       FROM report_relations
+       ORDER BY updated_at ASC, created_at ASC`
+    );
+    existingRelationsRows = existingRelationsRes.rows;
+  }
+  const relationPlan = buildDesiredReportRelationSyncPlan(
+    snapshot.reports || [],
+    existingRelationsRows,
+    { idempotentMigrationMode: Boolean(options.idempotentMigrationMode) }
+  );
+  for (const relRec of relationPlan) {
     await client.query(
       `INSERT INTO report_relations (
          id, primary_report_id, related_report_id, relation_status,
          updated_by, reason, created_at, updated_at
        ) VALUES ($1,$2,$3,$4,$5,$6,NOW(),NOW())
-       ON CONFLICT (primary_report_id, related_report_id) DO UPDATE SET
-         relation_status = EXCLUDED.relation_status,
-         updated_by = EXCLUDED.updated_by,
-         reason = EXCLUDED.reason,
-         updated_at = NOW()`,
+       ON CONFLICT (primary_report_id, related_report_id) ${onConflictMode === "DO NOTHING" ? "DO NOTHING" : `DO UPDATE SET
+               relation_status = EXCLUDED.relation_status,
+               updated_by = EXCLUDED.updated_by,
+               reason = EXCLUDED.reason,
+               updated_at = NOW()`}`,
       [
-        `rel:${r.primaryReportId}:${r.id}`,
-        r.primaryReportId,
-        r.id,
-        mappedStatus,
-        rel.relationUpdatedBy || "Posko CiGap",
-        rel.relationReason || null
+        relRec.id,
+        relRec.primaryReportId,
+        relRec.relatedReportId,
+        relRec.relationStatus,
+        relRec.updatedBy || "Posko CiGap",
+        relRec.reason || null
       ]
     );
+  }
+  if (!options.idempotentMigrationMode) {
+    await recomputeLaporanRelationSummaryFromPgTx(client);
   }
   if (snapshot.systemSettings) {
     const s = snapshot.systemSettings;
@@ -6151,7 +6935,7 @@ import path2 from "path";
 var STATIC_ASSETS_MANIFEST = {
   version: 1,
   generated: true,
-  generatedAt: "2026-12-15T02:59:48.346Z",
+  generatedAt: "2026-12-15T09:52:47.913Z",
   sourceDir: "dist/assets/images",
   entries: [
     {
@@ -11681,7 +12465,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           const delayTriggered = Boolean(isDelayed) || estimateChanged && Boolean(existing.estimatedCompletionDate);
           const nextInternalNotes = typeof internalNote === "string" && internalNote.trim() ? `${existing.internalNotes ? `${existing.internalNotes}
 ` : ""}[${nowWib} - ${session.fullName}]: ${internalNote.trim()}` : existing.internalNotes;
-          const updated = {
+          let updated = {
             ...existing,
             status,
             urgency: hasPriorityPayload ? normalizedNextUrgency : existing.urgency,
@@ -11714,6 +12498,108 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
             currentDb.mediaObjects = (currentDb.mediaObjects || []).map(
               (m) => m.reportId === updated.id || isMediaIdReferencedOnReport(updated, m.id) ? { ...m, accessTokenHash: null } : m
             );
+            const hadActiveRelation = Boolean(updated.primaryReportId) || (updated.reportRelation?.supportingReportIds?.length ?? 0) > 0 || updated.reportRelation?.relationStatus === "confirmed_supporting" || updated.reportRelation?.relationStatus === "related_pending";
+            if (hadActiveRelation) {
+              currentDb.reports = currentDb.reports.map((rep) => {
+                if (rep.id === updated.id) {
+                  return {
+                    ...rep,
+                    primaryReportId: null,
+                    supportingReportCount: 0,
+                    reportRelation: {
+                      relationRole: null,
+                      primaryReportId: null,
+                      supportingReportIds: [],
+                      relationStatus: "none",
+                      relationUpdatedAt: nowIso,
+                      relationUpdatedBy: session.fullName,
+                      relationReason: "Relasi dinonaktifkan karena laporan berstatus ditolak"
+                    },
+                    duplicateAnalysis: rep.duplicateAnalysis ? {
+                      ...rep.duplicateAnalysis,
+                      candidates: rep.duplicateAnalysis.candidates.map(
+                        (c) => c.reviewStatus === "confirmed_related" ? {
+                          ...c,
+                          reviewStatus: "unlinked",
+                          reviewedBy: session.fullName,
+                          reviewedAt: nowIso
+                        } : c
+                      )
+                    } : rep.duplicateAnalysis
+                  };
+                }
+                const rel = rep.reportRelation;
+                const pointsToRejected = rep.primaryReportId === updated.id || rel?.primaryReportId === updated.id;
+                const listsRejectedChild = Boolean(rel?.supportingReportIds?.includes(updated.id));
+                const hasPendingCand = Boolean(
+                  rep.duplicateAnalysis?.candidates?.some(
+                    (c) => c.candidateReportId === updated.id && c.reviewStatus === "confirmed_related"
+                  )
+                );
+                if (!pointsToRejected && !listsRejectedChild && !hasPendingCand) {
+                  return rep;
+                }
+                const nextSupporting = (rel?.supportingReportIds || []).filter(
+                  (id) => id !== updated.id
+                );
+                const nextPrimary = pointsToRejected ? null : rep.primaryReportId ?? rel?.primaryReportId ?? null;
+                let nextRel = rel || {
+                  relationRole: null,
+                  primaryReportId: null,
+                  supportingReportIds: [],
+                  relationStatus: "none"
+                };
+                if (nextSupporting.length > 0) {
+                  nextRel = {
+                    relationRole: "primary",
+                    primaryReportId: null,
+                    supportingReportIds: nextSupporting,
+                    relationStatus: "confirmed_supporting",
+                    relationUpdatedAt: nowIso,
+                    relationUpdatedBy: session.fullName,
+                    relationReason: rel?.relationReason
+                  };
+                } else if (nextPrimary) {
+                  nextRel = {
+                    relationRole: "supporting",
+                    primaryReportId: nextPrimary,
+                    supportingReportIds: [],
+                    relationStatus: "confirmed_supporting",
+                    relationUpdatedAt: nowIso,
+                    relationUpdatedBy: session.fullName,
+                    relationReason: rel?.relationReason
+                  };
+                } else {
+                  nextRel = {
+                    relationRole: null,
+                    primaryReportId: null,
+                    supportingReportIds: [],
+                    relationStatus: "none",
+                    relationUpdatedAt: nowIso,
+                    relationUpdatedBy: session.fullName,
+                    relationReason: "Relasi dinonaktifkan karena laporan terkait ditolak"
+                  };
+                }
+                return {
+                  ...rep,
+                  primaryReportId: nextPrimary,
+                  supportingReportCount: nextSupporting.length,
+                  reportRelation: nextRel,
+                  duplicateAnalysis: rep.duplicateAnalysis ? {
+                    ...rep.duplicateAnalysis,
+                    candidates: rep.duplicateAnalysis.candidates.map(
+                      (c) => c.candidateReportId === updated.id && c.reviewStatus === "confirmed_related" ? {
+                        ...c,
+                        reviewStatus: "unlinked",
+                        reviewedBy: session.fullName,
+                        reviewedAt: nowIso
+                      } : c
+                    )
+                  } : rep.duplicateAnalysis
+                };
+              });
+              updated = currentDb.reports[idx];
+            }
           }
           const notifMeta = buildStatusNotificationMessage(
             status,
@@ -11899,53 +12785,18 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           const nowIso = (/* @__PURE__ */ new Date()).toISOString();
           const upsertCandidateReview = (owner, other, reviewStatus) => {
             const existingAnalysis = owner.duplicateAnalysis;
+            const manualEntry = buildManualCandidateEntry(owner, other, reviewStatus, {
+              reviewedBy: session.fullName,
+              reviewedAt: nowIso,
+              reviewNote: safeReason
+            });
             if (!existingAnalysis) {
-              if (reviewStatus === "unlinked") return void 0;
-              const dist = Math.round(
-                calculateDistanceMeters(
-                  owner.coordinates.lat,
-                  owner.coordinates.lng,
-                  other.coordinates.lat,
-                  other.coordinates.lng
-                )
-              );
               return {
                 overallRisk: reviewStatus === "confirmed_related" ? "medium" : "low",
                 topScore: reviewStatus === "confirmed_related" ? 60 : 0,
                 radiusMeters: 250,
                 checkedAt: nowIso,
-                candidates: [
-                  {
-                    candidateReportId: other.id,
-                    candidateTitle: other.title,
-                    candidateCategory: other.category,
-                    candidateSubtype: other.subtype,
-                    candidateStatus: other.status,
-                    candidateCreatedAt: other.createdAt,
-                    candidateCreatedAtIso: other.createdAtIso,
-                    distanceMeters: Number.isFinite(dist) ? dist : 0,
-                    similarityScore: 60,
-                    riskLevel: "medium",
-                    matchReasons: ["Ditinjau manual oleh petugas posko."],
-                    indicators: {
-                      withinRadius250m: Number.isFinite(dist) ? dist <= 250 : false,
-                      distanceScore: 0,
-                      categoryMatch: owner.category === other.category,
-                      categoryFamilyMatch: owner.category === other.category,
-                      subtypeMatch: false,
-                      titleSimilarity: 0,
-                      descriptionSimilarity: 0,
-                      sharedFacilityKeywords: [],
-                      timeDeltaHours: null,
-                      candidateCompleted: other.status === "selesai"
-                    },
-                    checkedAt: nowIso,
-                    reviewStatus,
-                    reviewedBy: session.fullName,
-                    reviewedAt: nowIso,
-                    reviewNote: safeReason
-                  }
-                ]
+                candidates: [manualEntry]
               };
             }
             let found = false;
@@ -11960,45 +12811,8 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
                 reviewNote: safeReason
               };
             });
-            if (!found && reviewStatus !== "unlinked") {
-              const dist = Math.round(
-                calculateDistanceMeters(
-                  owner.coordinates.lat,
-                  owner.coordinates.lng,
-                  other.coordinates.lat,
-                  other.coordinates.lng
-                )
-              );
-              nextCandidates.push({
-                candidateReportId: other.id,
-                candidateTitle: other.title,
-                candidateCategory: other.category,
-                candidateSubtype: other.subtype,
-                candidateStatus: other.status,
-                candidateCreatedAt: other.createdAt,
-                candidateCreatedAtIso: other.createdAtIso,
-                distanceMeters: Number.isFinite(dist) ? dist : 0,
-                similarityScore: 55,
-                riskLevel: "medium",
-                matchReasons: ["Ditinjau manual oleh petugas posko."],
-                indicators: {
-                  withinRadius250m: Number.isFinite(dist) ? dist <= 250 : false,
-                  distanceScore: 0,
-                  categoryMatch: owner.category === other.category,
-                  categoryFamilyMatch: owner.category === other.category,
-                  subtypeMatch: false,
-                  titleSimilarity: 0,
-                  descriptionSimilarity: 0,
-                  sharedFacilityKeywords: [],
-                  timeDeltaHours: null,
-                  candidateCompleted: other.status === "selesai"
-                },
-                checkedAt: nowIso,
-                reviewStatus,
-                reviewedBy: session.fullName,
-                reviewedAt: nowIso,
-                reviewNote: safeReason
-              });
+            if (!found) {
+              nextCandidates.push(manualEntry);
             }
             return {
               ...existingAnalysis,
@@ -12020,6 +12834,17 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           let primaryReportIdForMeta = null;
           let supportingCountForMeta = 0;
           if (action === "mark_related") {
+            const validation = validateMarkRelatedGraph(
+              currentDb.reports,
+              reportA.id,
+              reportB.id
+            );
+            if (!validation.ok && "error" in validation) {
+              return {
+                status: validation.statusCode === 409 ? "conflict_chain" : "invalid_state",
+                error: validation.error
+              };
+            }
             const relA = baseRelation(reportA);
             const relB = baseRelation(reportB);
             nextA.duplicateAnalysis = upsertCandidateReview(reportA, reportB, "confirmed_related");
@@ -12043,23 +12868,15 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
             const primaryId = requestedPrimaryId || relatedReportId;
             const primaryOrig = primaryId === reportA.id ? reportA : reportB;
             const supportingOrig = primaryId === reportA.id ? reportB : reportA;
-            if (primaryOrig.status === "ditolak" || supportingOrig.status === "ditolak") {
+            const graphCheck = validateConfirmSupportingGraph(
+              currentDb.reports,
+              primaryOrig.id,
+              supportingOrig.id
+            );
+            if (!graphCheck.ok && "error" in graphCheck) {
               return {
-                status: "invalid_state",
-                error: "Laporan yang berstatus ditolak tidak dapat dikonfirmasi sebagai relasi aktif."
-              };
-            }
-            if (primaryOrig.reportRelation?.relationStatus === "confirmed_supporting" && primaryOrig.primaryReportId && primaryOrig.primaryReportId !== supportingOrig.id) {
-              return {
-                status: "conflict_chain",
-                error: `Laporan #${primaryOrig.id} saat ini berstatus laporan pendukung dari #${primaryOrig.primaryReportId}. Batalkan relasi tersebut terlebih dahulu.`
-              };
-            }
-            const existingChildrenOnSupporting = (supportingOrig.reportRelation?.supportingReportIds || []).filter((id) => id !== primaryOrig.id);
-            if (existingChildrenOnSupporting.length > 0) {
-              return {
-                status: "conflict_chain",
-                error: `Laporan #${supportingOrig.id} sudah menjadi laporan utama bagi ${existingChildrenOnSupporting.length} laporan pendukung lain.`
+                status: graphCheck.statusCode === 409 ? "conflict_chain" : "invalid_state",
+                error: graphCheck.error
               };
             }
             const relPrimary = baseRelation(primaryOrig);
@@ -12110,8 +12927,10 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
             const relB = baseRelation(reportB);
             const nextSupportingA = relA.supportingReportIds.filter((id) => id !== reportB.id);
             const nextSupportingB = relB.supportingReportIds.filter((id) => id !== reportA.id);
-            const nextPrimaryA = relA.primaryReportId === reportB.id ? null : relA.primaryReportId;
-            const nextPrimaryB = relB.primaryReportId === reportA.id ? null : relB.primaryReportId;
+            const currentPrimaryA = reportA.primaryReportId ?? relA.primaryReportId ?? null;
+            const currentPrimaryB = reportB.primaryReportId ?? relB.primaryReportId ?? null;
+            const nextPrimaryA = currentPrimaryA === reportB.id ? null : currentPrimaryA;
+            const nextPrimaryB = currentPrimaryB === reportA.id ? null : currentPrimaryB;
             const buildDetachedState = (prev, remainingSupporting, remainingPrimary) => {
               if (remainingSupporting.length > 0) {
                 return {
@@ -12608,7 +13427,60 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
         );
         const deletedMediaIdSet = new Set(unreferencedMedia.map((m) => m.id));
         const deletedMediaIds = Array.from(deletedMediaIdSet);
-        currentDb.reports = remainingReports;
+        const deleteNowIso = (/* @__PURE__ */ new Date()).toISOString();
+        currentDb.reports = remainingReports.map((rem) => {
+          const rel = rem.reportRelation;
+          const hadDeletedPrimary = rem.primaryReportId === reportId || rel?.primaryReportId === reportId;
+          const hadDeletedSupporting = Boolean(rel?.supportingReportIds?.includes(reportId));
+          const hadDeletedCandidate = Boolean(
+            rem.duplicateAnalysis?.candidates?.some((c) => c.candidateReportId === reportId)
+          );
+          if (!hadDeletedPrimary && !hadDeletedSupporting && !hadDeletedCandidate) {
+            return rem;
+          }
+          const nextSupporting = (rel?.supportingReportIds || []).filter((id) => id !== reportId);
+          const nextPrimary = hadDeletedPrimary ? null : rem.primaryReportId ?? rel?.primaryReportId ?? null;
+          let nextRel = rel;
+          if (hadDeletedPrimary || hadDeletedSupporting) {
+            nextRel = nextSupporting.length > 0 ? {
+              relationRole: "primary",
+              primaryReportId: null,
+              supportingReportIds: nextSupporting,
+              relationStatus: "confirmed_supporting",
+              relationUpdatedAt: deleteNowIso,
+              relationUpdatedBy: session.fullName,
+              relationReason: rel?.relationReason
+            } : nextPrimary ? {
+              relationRole: "supporting",
+              primaryReportId: nextPrimary,
+              supportingReportIds: [],
+              relationStatus: "confirmed_supporting",
+              relationUpdatedAt: deleteNowIso,
+              relationUpdatedBy: session.fullName,
+              relationReason: rel?.relationReason
+            } : {
+              relationRole: null,
+              primaryReportId: null,
+              supportingReportIds: [],
+              relationStatus: "none",
+              relationUpdatedAt: deleteNowIso,
+              relationUpdatedBy: session.fullName,
+              relationReason: "Relasi dibersihkan setelah laporan terkait dihapus"
+            };
+          }
+          return {
+            ...rem,
+            primaryReportId: nextPrimary,
+            supportingReportCount: nextSupporting.length,
+            reportRelation: nextRel,
+            duplicateAnalysis: rem.duplicateAnalysis ? {
+              ...rem.duplicateAnalysis,
+              candidates: rem.duplicateAnalysis.candidates.filter(
+                (c) => c.candidateReportId !== reportId
+              )
+            } : rem.duplicateAnalysis
+          };
+        });
         currentDb.notifications = currentDb.notifications.filter((n) => n.reportId !== reportId);
         currentDb.supports = (currentDb.supports || []).filter((s) => s.reportId !== reportId);
         currentDb.mediaObjects = (currentDb.mediaObjects || []).filter((m) => !deletedMediaIdSet.has(m.id)).map((m) => {
