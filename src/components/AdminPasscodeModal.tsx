@@ -1,17 +1,14 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   ShieldCheck,
   Lock,
   X,
-  KeyRound,
   AlertTriangle,
   Eye,
   EyeOff,
   CheckCircle2,
-  Delete,
   Loader2,
-  UserCheck,
   UserPlus,
 } from 'lucide-react';
 import { StaffUser, ThemeAccent } from '../types';
@@ -19,7 +16,6 @@ import {
   ApiHttpError,
   bootstrapSuperAdminOnServer,
   fetchAdminSetupStatus,
-  loginAdminOnServer,
   loginStaffAccountOnServer,
 } from '../utils/cigapApi';
 
@@ -31,7 +27,7 @@ interface AdminPasscodeModalProps {
   elderlyMode?: boolean;
 }
 
-type AuthTab = 'account' | 'pin' | 'bootstrap';
+type AuthMode = 'account' | 'bootstrap';
 
 export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
   isOpen,
@@ -39,9 +35,8 @@ export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
   onSuccess,
   elderlyMode = false,
 }) => {
-  const [activeTab, setActiveTab] = useState<AuthTab>('account');
-  const [pinConfigured, setPinConfigured] = useState(true);
-  const [needsBootstrap, setNeedsBootstrap] = useState(false);
+  const [authMode, setAuthMode] = useState<AuthMode>('account');
+  const [isCheckingSetup, setIsCheckingSetup] = useState(false);
 
   // Account login state
   const [username, setUsername] = useState('');
@@ -50,14 +45,9 @@ export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
 
   // Bootstrap first Super Admin state
   const [bootFullName, setBootFullName] = useState('');
-  const [bootUsername, setBootUsername] = useState('');
+  const [bootUsername, setBootUsername] = useState('superadmin');
   const [bootDepartment, setBootDepartment] = useState('Posko Kecamatan Ciputat');
   const [bootPassword, setBootPassword] = useState('');
-
-  // PIN login state
-  const [digits, setDigits] = useState<string[]>(['', '', '', '', '', '']);
-  const [showPin, setShowPin] = useState(false);
-  const inputRefs = useRef<(HTMLInputElement | null)[]>([]);
 
   // Shared status state
   const [errorMessage, setErrorMessage] = useState('');
@@ -69,44 +59,37 @@ export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
-    setDigits(['', '', '', '', '', '']);
     setUsername('');
     setPassword('');
+    setBootFullName('');
+    setBootUsername('superadmin');
+    setBootDepartment('Posko Kecamatan Ciputat');
+    setBootPassword('');
     setErrorMessage('');
     setIsSuccess(false);
     setIsVerifying(false);
+    setIsCheckingSetup(true);
 
     let mounted = true;
     fetchAdminSetupStatus()
       .then((status) => {
         if (!mounted) return;
-        setPinConfigured(status.pinConfigured);
-        setNeedsBootstrap(status.needsBootstrap);
-        if (status.needsBootstrap) {
-          setActiveTab('bootstrap');
-        } else if (status.staffCount === 0 && status.pinConfigured) {
-          setActiveTab('pin');
-        } else {
-          setActiveTab('account');
-        }
+        setAuthMode(status.needsBootstrap ? 'bootstrap' : 'account');
       })
       .catch(() => {
-        // default tab remains account
+        if (!mounted) return;
+        setAuthMode('account');
+      })
+      .finally(() => {
+        if (mounted) {
+          setIsCheckingSetup(false);
+        }
       });
 
     return () => {
       mounted = false;
     };
   }, [isOpen]);
-
-  useEffect(() => {
-    if (isOpen && activeTab === 'pin') {
-      const timer = setTimeout(() => {
-        inputRefs.current[0]?.focus();
-      }, 150);
-      return () => clearTimeout(timer);
-    }
-  }, [isOpen, activeTab]);
 
   useEffect(() => {
     if (cooldownSeconds > 0) {
@@ -119,9 +102,7 @@ export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
 
   if (!isOpen) return null;
 
-  const currentPin = digits.join('');
-
-  const handleAuthError = (err: unknown, fallback: string, clearPin = false) => {
+  const handleAuthError = (err: unknown, fallback: string) => {
     setIsShaking(true);
     if (err instanceof ApiHttpError && err.status === 429) {
       const waitSeconds =
@@ -138,10 +119,6 @@ export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
 
     setTimeout(() => {
       setIsShaking(false);
-      if (clearPin) {
-        setDigits(['', '', '', '', '', '']);
-        inputRefs.current[0]?.focus();
-      }
     }, 550);
   };
 
@@ -198,138 +175,13 @@ export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
       });
       completeLogin(data.user);
     } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 409) {
+        setAuthMode('account');
+      }
       handleAuthError(err, 'Gagal menginisialisasi akun Super Admin.');
     } finally {
       setIsVerifying(false);
     }
-  };
-
-  const verifyPasscode = async (pinToTest: string) => {
-    if (cooldownSeconds > 0 || isVerifying || isSuccess) return;
-    if (pinToTest.length !== 6) return;
-
-    setIsVerifying(true);
-    setErrorMessage('');
-    try {
-      const data = await loginAdminOnServer(pinToTest);
-      completeLogin(data.user);
-    } catch (err) {
-      handleAuthError(err, 'PIN petugas tidak valid.', true);
-    } finally {
-      setIsVerifying(false);
-    }
-  };
-
-  const handleInputChange = (index: number, value: string) => {
-    if (cooldownSeconds > 0 || isVerifying || isSuccess) return;
-    const cleanVal = value.replace(/\D/g, '');
-    if (cleanVal.length >= 6) {
-      const newDigits = cleanVal.slice(0, 6).split('');
-      setDigits(newDigits);
-      void verifyPasscode(newDigits.join(''));
-      return;
-    }
-
-    const digitChar = cleanVal.slice(-1);
-    const newDigits = [...digits];
-    newDigits[index] = digitChar;
-    setDigits(newDigits);
-    setErrorMessage('');
-
-    if (digitChar && index < 5) {
-      inputRefs.current[index + 1]?.focus();
-    }
-
-    if (index === 5 && digitChar) {
-      const fullPin = newDigits.join('');
-      if (fullPin.length === 6) {
-        void verifyPasscode(fullPin);
-      }
-    }
-  };
-
-  const handleKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Backspace') {
-      if (!digits[index] && index > 0) {
-        const newDigits = [...digits];
-        newDigits[index - 1] = '';
-        setDigits(newDigits);
-        inputRefs.current[index - 1]?.focus();
-      } else {
-        const newDigits = [...digits];
-        newDigits[index] = '';
-        setDigits(newDigits);
-      }
-    } else if (e.key === 'ArrowLeft' && index > 0) {
-      inputRefs.current[index - 1]?.focus();
-    } else if (e.key === 'ArrowRight' && index < 5) {
-      inputRefs.current[index + 1]?.focus();
-    } else if (e.key === 'Enter') {
-      e.preventDefault();
-      if (currentPin.length === 6) {
-        void verifyPasscode(currentPin);
-      }
-    }
-  };
-
-  const handlePaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
-    if (cooldownSeconds > 0 || isVerifying || isSuccess) return;
-    const pastedText = e.clipboardData.getData('text') || '';
-    const cleanVal = pastedText.replace(/\D/g, '');
-    if (!cleanVal) return;
-
-    e.preventDefault();
-    const sliced = cleanVal.slice(0, 6).split('');
-    const newDigits = ['', '', '', '', '', ''];
-    for (let i = 0; i < sliced.length; i++) {
-      newDigits[i] = sliced[i];
-    }
-    setDigits(newDigits);
-    setErrorMessage('');
-
-    if (sliced.length === 6) {
-      void verifyPasscode(newDigits.join(''));
-    } else {
-      inputRefs.current[Math.min(sliced.length, 5)]?.focus();
-    }
-  };
-
-  const handleNumpadPress = (num: string) => {
-    if (cooldownSeconds > 0 || isVerifying || isSuccess) return;
-    const firstEmptyIndex = digits.findIndex((d) => d === '');
-    if (firstEmptyIndex !== -1) {
-      const newDigits = [...digits];
-      newDigits[firstEmptyIndex] = num;
-      setDigits(newDigits);
-      setErrorMessage('');
-
-      if (firstEmptyIndex < 5) {
-        inputRefs.current[firstEmptyIndex + 1]?.focus();
-      }
-      if (firstEmptyIndex === 5) {
-        void verifyPasscode(newDigits.join(''));
-      }
-    }
-  };
-
-  const handleNumpadBackspace = () => {
-    if (cooldownSeconds > 0 || isVerifying || isSuccess) return;
-    for (let i = 5; i >= 0; i--) {
-      if (digits[i] !== '') {
-        const newDigits = [...digits];
-        newDigits[i] = '';
-        setDigits(newDigits);
-        inputRefs.current[i]?.focus();
-        break;
-      }
-    }
-  };
-
-  const handleNumpadClear = () => {
-    if (cooldownSeconds > 0 || isVerifying || isSuccess) return;
-    setDigits(['', '', '', '', '', '']);
-    setErrorMessage('');
-    inputRefs.current[0]?.focus();
   };
 
   return (
@@ -338,7 +190,7 @@ export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
         className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/75 backdrop-blur-md overflow-y-auto"
         role="dialog"
         aria-modal="true"
-        aria-labelledby="passcode-modal-title"
+        aria-labelledby="staff-auth-modal-title"
       >
         <motion.div
           initial={{ opacity: 0, scale: 0.95, y: 15 }}
@@ -373,7 +225,7 @@ export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
             </div>
 
             <h2
-              id="passcode-modal-title"
+              id="staff-auth-modal-title"
               className={`${elderlyMode ? 'text-2xl' : 'text-xl'} font-black text-white leading-tight flex items-center gap-2`}
             >
               <ShieldCheck className="text-sky-300" size={22} />
@@ -385,47 +237,16 @@ export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
           </div>
 
           <div className="p-5 sm:p-6 space-y-5">
-            {/* Mode Switcher */}
-            {!needsBootstrap && (
-              <div className="grid grid-cols-2 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveTab('account');
-                    setErrorMessage('');
-                  }}
-                  className={`py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                    activeTab === 'account'
-                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-                  }`}
-                >
-                  <UserCheck size={14} />
-                  <span>Akun Petugas</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveTab('pin');
-                    setErrorMessage('');
-                  }}
-                  className={`py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                    activeTab === 'pin'
-                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-                  }`}
-                >
-                  <KeyRound size={14} />
-                  <span>PIN Posko (6 Digit)</span>
-                </button>
+            {isCheckingSetup ? (
+              <div className="py-10 flex items-center justify-center gap-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                <Loader2 size={16} className="animate-spin text-sky-600" />
+                <span>Memeriksa status autentikasi Posko...</span>
               </div>
-            )}
-
-            {/* Tab: One-Time Super Admin Bootstrap */}
-            {activeTab === 'bootstrap' && (
+            ) : authMode === 'bootstrap' ? (
+              /* One-Time Super Admin Bootstrap (Shown ONLY when staffCount === 0) */
               <form onSubmit={handleBootstrapSubmit} className="space-y-3.5">
                 <div className="p-3 rounded-xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 text-xs text-sky-900 dark:text-sky-200">
-                  <strong>Inisialisasi Awal:</strong> Belum ada PIN server atau akun petugas yang terdaftar. Buat akun <strong>Super Admin</strong> pertama untuk mengelola Posko CiGap.
+                  <strong>Inisialisasi Awal:</strong> Belum ada akun petugas yang terdaftar. Buat akun <strong>Super Admin</strong> pertama untuk mengelola Posko CiGap.
                 </div>
                 <div>
                   <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
@@ -481,12 +302,17 @@ export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
                   />
                 </div>
 
-                {errorMessage && (
+                {isSuccess ? (
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-600 dark:text-emerald-400">
+                    <CheckCircle2 size={15} />
+                    <span>{successText}</span>
+                  </div>
+                ) : errorMessage ? (
                   <div className="flex items-center gap-1.5 text-xs font-bold text-rose-600 dark:text-rose-400">
                     <AlertTriangle size={15} className="shrink-0" />
                     <span>{errorMessage}</span>
                   </div>
-                )}
+                ) : null}
 
                 <button
                   type="submit"
@@ -497,10 +323,8 @@ export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
                   <span>Buat Akun Super Admin & Masuk</span>
                 </button>
               </form>
-            )}
-
-            {/* Tab: Individual Staff Account Login */}
-            {activeTab === 'account' && (
+            ) : (
+              /* Individual Staff Account Login (Username + Password ONLY) */
               <form onSubmit={handleAccountSubmit} className="space-y-4">
                 <div className="space-y-3">
                   <div>
@@ -591,158 +415,6 @@ export const AdminPasscodeModal: React.FC<AdminPasscodeModalProps> = ({
                   </button>
                 </div>
               </form>
-            )}
-
-            {/* Tab: 6-Digit PIN Login (Backwards-compatible Super Admin) */}
-            {activeTab === 'pin' && (
-              <div className="space-y-4">
-                {!pinConfigured && (
-                  <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300">
-                    PIN Posko belum dikonfigurasi pada server (`CIGAP_ADMIN_PASSCODE`). Gunakan tab <strong>Akun Petugas</strong>.
-                  </div>
-                )}
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1">
-                      <KeyRound size={14} className="text-sky-600" />
-                      6 Digit PIN Posko (Super Admin)
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setShowPin(!showPin)}
-                      className="text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 flex items-center gap-1 font-semibold cursor-pointer"
-                    >
-                      {showPin ? (
-                        <>
-                          <EyeOff size={14} /> Sembunyikan
-                        </>
-                      ) : (
-                        <>
-                          <Eye size={14} /> Lihat Digit
-                        </>
-                      )}
-                    </button>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-1.5 sm:gap-2">
-                    {digits.map((digit, idx) => (
-                      <input
-                        key={idx}
-                        ref={(el) => {
-                          inputRefs.current[idx] = el;
-                        }}
-                        type={showPin ? 'text' : 'password'}
-                        inputMode="numeric"
-                        pattern="[0-9]*"
-                        maxLength={1}
-                        value={digit}
-                        disabled={cooldownSeconds > 0 || isVerifying || isSuccess}
-                        onChange={(e) => handleInputChange(idx, e.target.value)}
-                        onKeyDown={(e) => handleKeyDown(idx, e)}
-                        onPaste={handlePaste}
-                        className={`w-11 h-12 sm:w-12 sm:h-13 text-center text-xl font-black rounded-xl border-2 transition-all outline-none ${
-                          isSuccess
-                            ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
-                            : errorMessage
-                            ? 'border-rose-400 bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300'
-                            : digit
-                            ? 'border-sky-600 dark:border-sky-400 bg-sky-50/50 dark:bg-sky-950/30 text-sky-900 dark:text-sky-100'
-                            : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 text-slate-800 dark:text-slate-100 focus:border-sky-500'
-                        }`}
-                      />
-                    ))}
-                  </div>
-
-                  <div className="min-h-[22px]">
-                    {isSuccess ? (
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-600 dark:text-emerald-400">
-                        <CheckCircle2 size={15} />
-                        <span>{successText}</span>
-                      </div>
-                    ) : isVerifying ? (
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-sky-600 dark:text-sky-400">
-                        <Loader2 size={15} className="animate-spin" />
-                        <span>Memverifikasi PIN petugas ke server...</span>
-                      </div>
-                    ) : errorMessage ? (
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-rose-600 dark:text-rose-400">
-                        <AlertTriangle size={15} className="shrink-0" />
-                        <span>{errorMessage}</span>
-                      </div>
-                    ) : cooldownSeconds > 0 ? (
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-amber-600 dark:text-amber-400">
-                        <AlertTriangle size={15} />
-                        <span>Sistem dikunci sementara: {cooldownSeconds} detik</span>
-                      </div>
-                    ) : (
-                      <p className="text-[11px] text-slate-400 dark:text-slate-500">
-                        Masukkan PIN 6 digit atau gunakan numpad di bawah.
-                      </p>
-                    )}
-                  </div>
-                </div>
-
-                {/* Compact Numpad */}
-                <div className="bg-slate-100 dark:bg-slate-800/60 p-2.5 rounded-2xl border border-slate-200 dark:border-slate-800">
-                  <div className="grid grid-cols-3 gap-2">
-                    {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((num) => (
-                      <button
-                        key={num}
-                        type="button"
-                        disabled={cooldownSeconds > 0 || isVerifying || isSuccess}
-                        onClick={() => handleNumpadPress(num)}
-                        className="h-10 rounded-xl bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 font-bold text-base hover:bg-sky-50 dark:hover:bg-slate-700 active:scale-95 transition-all border border-slate-200/80 dark:border-slate-700/60 disabled:opacity-40 cursor-pointer"
-                      >
-                        {num}
-                      </button>
-                    ))}
-                    <button
-                      type="button"
-                      disabled={cooldownSeconds > 0 || isVerifying || isSuccess}
-                      onClick={handleNumpadClear}
-                      className="h-10 rounded-xl bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold text-xs hover:bg-slate-300 disabled:opacity-40 cursor-pointer"
-                    >
-                      Reset
-                    </button>
-                    <button
-                      type="button"
-                      disabled={cooldownSeconds > 0 || isVerifying || isSuccess}
-                      onClick={() => handleNumpadPress('0')}
-                      className="h-10 rounded-xl bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 font-bold text-base hover:bg-sky-50 dark:hover:bg-slate-700 border border-slate-200/80 dark:border-slate-700/60 disabled:opacity-40 cursor-pointer"
-                    >
-                      0
-                    </button>
-                    <button
-                      type="button"
-                      disabled={cooldownSeconds > 0 || isVerifying || isSuccess}
-                      onClick={handleNumpadBackspace}
-                      className="h-10 rounded-xl bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold flex items-center justify-center hover:bg-slate-300 disabled:opacity-40 cursor-pointer"
-                      title="Hapus Digit Terakhir"
-                    >
-                      <Delete size={17} />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
-                  <button
-                    type="button"
-                    onClick={onClose}
-                    className="px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                  >
-                    Batal
-                  </button>
-                  <button
-                    type="button"
-                    disabled={currentPin.length !== 6 || cooldownSeconds > 0 || isVerifying || isSuccess}
-                    onClick={() => void verifyPasscode(currentPin)}
-                    className="px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-[#0F4C81] hover:bg-sky-800 text-white disabled:opacity-50 flex items-center gap-1.5 shadow-sm transition-all min-h-[42px] cursor-pointer"
-                  >
-                    {isVerifying ? <Loader2 size={16} className="animate-spin" /> : <ShieldCheck size={16} />}
-                    <span>{isVerifying ? 'Memverifikasi...' : 'Masuk dengan PIN'}</span>
-                  </button>
-                </div>
-              </div>
             )}
           </div>
         </motion.div>

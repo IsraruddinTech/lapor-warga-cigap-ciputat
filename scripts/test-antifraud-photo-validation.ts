@@ -333,14 +333,14 @@ async function main() {
   // 2. HTTP TESTS: /api/uploads, /api/admin/uploads, /api/reports anti-orphan
   // =========================================================================
   const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cigap-antifraud-photo-'));
-  const testAdminPin = '739182';
+  const superAdminUsername = 'superadmin.photo';
+  const superAdminPassword = 'SuperPhotoPassword!2026';
 
   await withIsolatedEnv(
     {
       CIGAP_DATA_DIR: tmpDataDir,
       CIGAP_STORAGE_DRIVER: 'json',
       CIGAP_MEDIA_DRIVER: 'local_disk',
-      CIGAP_ADMIN_PASSCODE: testAdminPin,
       CIGAP_UPLOAD_RATE_LIMIT_MAX: '50',
       NODE_ENV: 'test',
       VERCEL: undefined,
@@ -363,11 +363,23 @@ async function main() {
         const countUploadFiles = () =>
           fs.existsSync(uploadsDir) ? fs.readdirSync(uploadsDir).length : 0;
 
-        // Login as SUPER_ADMIN to inspect audit logs
+        // Bootstrap & login as SUPER_ADMIN to inspect audit logs
+        const bootRes = await fetch(`${baseUrl}/api/admin/bootstrap-super-admin`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+          body: JSON.stringify({
+            username: superAdminUsername,
+            fullName: 'Super Admin Foto',
+            password: superAdminPassword,
+            department: 'Posko Kecamatan Ciputat',
+          }),
+        });
+        assert.equal(bootRes.status, 201);
+
         const loginRes = await fetch(`${baseUrl}/api/admin/login`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Origin: baseUrl },
-          body: JSON.stringify({ passcode: testAdminPin }),
+          body: JSON.stringify({ username: superAdminUsername, password: superAdminPassword }),
         });
         assert.equal(loginRes.status, 200);
         const loginJson = (await loginRes.json()) as { csrfToken: string };

@@ -165,7 +165,6 @@ export interface AdminSessionStatusResponse {
 }
 
 export interface AdminSetupStatusResponse {
-  pinConfigured: boolean;
   staffCount: number;
   needsBootstrap: boolean;
 }
@@ -176,7 +175,7 @@ export async function fetchAdminSetupStatus(): Promise<AdminSetupStatusResponse>
     credentials: 'same-origin',
   });
   if (!res.ok) {
-    return { pinConfigured: true, staffCount: 0, needsBootstrap: false };
+    return { staffCount: 0, needsBootstrap: false };
   }
   return parseJsonSuccess<AdminSetupStatusResponse>(res, 'Gagal membaca status konfigurasi petugas.');
 }
@@ -199,26 +198,6 @@ export async function bootstrapSuperAdminOnServer(payload: {
   const data = await parseJsonSuccess<AdminSessionStatusResponse>(
     res,
     'Respons server tidak valid saat membuat akun Super Admin.'
-  );
-  inMemoryCsrfToken = data.csrfToken || null;
-  return data;
-}
-
-export async function loginAdminOnServer(
-  passcode: string
-): Promise<AdminSessionStatusResponse> {
-  const res = await fetch('/api/admin/login', {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ passcode }),
-  });
-  if (!res.ok) {
-    throw await parseErrorResponse(res, 'Verifikasi PIN petugas gagal.');
-  }
-  const data = await parseJsonSuccess<AdminSessionStatusResponse>(
-    res,
-    'Endpoint /api/admin/login tidak mengembalikan respons JSON yang valid.'
   );
   inMemoryCsrfToken = data.csrfToken || null;
   return data;

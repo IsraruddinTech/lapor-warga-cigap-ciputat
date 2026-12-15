@@ -361,7 +361,7 @@ export const StaffPoskoShell: React.FC<StaffPoskoShellProps> = ({
         <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
           {currentStaff.fullName}
         </div>
-        {!currentStaff.isPinSession && currentStaff.username && (
+        {currentStaff.username && (
           <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
             @{currentStaff.username}
           </div>
@@ -370,28 +370,12 @@ export const StaffPoskoShell: React.FC<StaffPoskoShellProps> = ({
           <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${roleDef.badgeTone}`}>
             {roleDef.label}
           </span>
-          {currentStaff.isPinSession ? (
-            <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
-              Mode Cadangan PIN
+          {currentStaff.department && (
+            <span className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+              {currentStaff.department}
             </span>
-          ) : (
-            currentStaff.department && (
-              <span className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
-                {currentStaff.department}
-              </span>
-            )
           )}
         </div>
-        {currentStaff.isPinSession &&
-          hasStaffPermission(currentStaff.role, 'canManageStaff') && (
-            <button
-              type="button"
-              onClick={() => handleNavigate('admin_petugas')}
-              className="w-full mt-1 px-2.5 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-950/70 border border-amber-200 dark:border-amber-800/80 text-[10px] font-semibold text-amber-900 dark:text-amber-200 text-left transition-colors"
-            >
-              Gunakan akun petugas individual → Kelola di Manajemen Petugas
-            </button>
-          )}
       </div>
 
       {/* Grouped Navigation */}

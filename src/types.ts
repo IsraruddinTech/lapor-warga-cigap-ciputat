@@ -336,7 +336,6 @@ export interface StaffUser {
   role: StaffRole;
   department?: string;
   isActive: boolean;
-  isPinSession?: boolean;
   createdAt: string;
   updatedAt: string;
   lastLoginAt?: string;
