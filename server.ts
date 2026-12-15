@@ -88,6 +88,13 @@ import {
   validateConfirmSupportingGraph,
   validateMarkRelatedGraph,
 } from './server/reportRelations.ts';
+import {
+  appendAuditLog,
+  MAX_AUDIT_LOGS,
+  redactAuditText,
+  sanitizeAuditMetadataValue,
+} from './server/auditLog.ts';
+export { appendAuditLog, redactAuditText, sanitizeAuditMetadataValue };
 import type {
   AuditLogEntry,
   CitizenReporterDetail,
@@ -297,7 +304,6 @@ const UPLOAD_RATE_LIMIT_MAX = 15;
 const UPLOAD_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000; // 10 menit
 const IDEMPOTENCY_TTL_MS = 10 * 60 * 1000; // 10 menit
 const MEDIA_PREVIEW_TOKEN_TTL_MS = 30 * 60 * 1000; // 30 menit (maksimal untuk pratinjau pra-submit)
-const MAX_AUDIT_LOGS = 2000;
 
 function isUsingEphemeralVercelTmpStorage(): boolean {
   return Boolean(process.env.VERCEL) && !isPostgresDriverEnabled() && !process.env.CIGAP_DATA_DIR?.trim();
@@ -827,94 +833,6 @@ function sessionToStaffUser(s: StoredAdminSession): StaffUser {
     createdAt: new Date(s.createdAtMs).toISOString(),
     updatedAt: new Date(s.createdAtMs).toISOString(),
   };
-}
-
-const AUDIT_SENSITIVE_KEY_RE =
-  /(otp|code|token|grant|secret|password|hash|base64|dataurl|phone|telepon|email|exif|gps|lat|lng|device|model|imei)/i;
-
-export function redactAuditText(raw: string): string {
-  return raw
-    .replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, '[data-image-redacted]')
-    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[email-redacted]')
-    .replace(/(?:\+62|62|0)8[\d\s-]{7,14}/g, '[phone-redacted]')
-    .replace(/\b(?:tok|CIGAP)-[A-Za-z0-9-]{4,}\b/g, '[token-redacted]');
-}
-
-export function sanitizeAuditMetadataValue(value: unknown, depth: number = 0): unknown {
-  if (depth > 4 || value === undefined) return undefined;
-  if (value === null || typeof value === 'boolean' || typeof value === 'number') {
-    return typeof value === 'number' && !Number.isFinite(value) ? null : value;
-  }
-  if (typeof value === 'string') {
-    return redactAuditText(value.trim()).slice(0, 300);
-  }
-  if (Array.isArray(value)) {
-    return value
-      .slice(0, 20)
-      .map((item) => sanitizeAuditMetadataValue(item, depth + 1))
-      .filter((item) => item !== undefined);
-  }
-  if (typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-      if (AUDIT_SENSITIVE_KEY_RE.test(key) && key !== 'hasTrackingToken') {
-        continue;
-      }
-      const cleaned = sanitizeAuditMetadataValue(val, depth + 1);
-      if (cleaned !== undefined) {
-        out[key] = cleaned;
-      }
-    }
-    return out;
-  }
-  return undefined;
-}
-
-export function appendAuditLog(
-  database: CigapDatabase,
-  entry: Omit<AuditLogEntry, 'id' | 'timestamp' | 'createdAtIso'>
-): AuditLogEntry {
-  const actorId = typeof entry.actorId === 'string' ? entry.actorId.trim() : '';
-  const actorName = typeof entry.actorName === 'string' ? entry.actorName.trim() : '';
-  const action = typeof entry.action === 'string' ? entry.action.trim() : '';
-  const details = typeof entry.details === 'string' ? redactAuditText(entry.details.trim()) : '';
-
-  if (!actorId || !actorName || !entry.actorRole || !action || !entry.targetType || !details) {
-    throw new Error('Entri audit log wajib memiliki actor, role, action, targetType, dan details.');
-  }
-
-  const now = new Date();
-  const safeReason =
-    typeof entry.reason === 'string' && entry.reason.trim()
-      ? redactAuditText(entry.reason.trim()).slice(0, 400)
-      : undefined;
-  const safeMetadataRaw =
-    entry.metadata && typeof entry.metadata === 'object'
-      ? sanitizeAuditMetadataValue(entry.metadata)
-      : undefined;
-  const safeMetadata =
-    safeMetadataRaw && typeof safeMetadataRaw === 'object' && !Array.isArray(safeMetadataRaw)
-      ? (safeMetadataRaw as AuditLogEntry['metadata'])
-      : undefined;
-
-  const record: AuditLogEntry = {
-    id: `aud-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
-    timestamp: formatWibNow(now),
-    createdAtIso: now.toISOString(),
-    actorId,
-    actorName,
-    actorRole: entry.actorRole,
-    action,
-    targetType: entry.targetType,
-    targetId: entry.targetId,
-    details: details.slice(0, 1000),
-    reason: safeReason,
-    metadata: safeMetadata && Object.keys(safeMetadata).length > 0 ? safeMetadata : undefined,
-    ip: entry.ip,
-  };
-  const existing = Array.isArray(database.auditLogs) ? database.auditLogs : [];
-  database.auditLogs = [record, ...existing].slice(0, MAX_AUDIT_LOGS);
-  return record;
 }
 
 function timingSafeMatchString(candidate: string, expected: string): boolean {

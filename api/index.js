@@ -3,7 +3,7 @@ import "dotenv/config";
 import express from "express";
 import fs3 from "fs";
 import path3 from "path";
-import crypto7 from "crypto";
+import crypto8 from "crypto";
 import { fileURLToPath } from "url";
 
 // src/data/mockReports.ts
@@ -5356,9 +5356,13 @@ async function syncSnapshotToPostgresTx(client, snapshot, options = {}) {
   }
   const validStaffIds = new Set((snapshot.staffUsers || []).map((u) => u.id));
   const validReporterIds = new Set((snapshot.reporters || []).map((r) => r.id_pelapor));
-  for (const r of snapshot.reports || []) {
+  const orderedReportsForUpsert = [...snapshot.reports || []].sort(
+    (a, b) => (a.primaryReportId ? 1 : 0) - (b.primaryReportId ? 1 : 0)
+  );
+  for (const r of orderedReportsForUpsert) {
     const safeReporterId = r.reporterId && validReporterIds.has(r.reporterId) ? r.reporterId : null;
     const safeStaffId = r.assignedStaffId && validStaffIds.has(r.assignedStaffId) ? r.assignedStaffId : null;
+    const safePrimaryReportId = r.primaryReportId && r.primaryReportId !== r.id ? r.primaryReportId : null;
     const createdDate = r.createdAtIso ? new Date(r.createdAtIso) : /* @__PURE__ */ new Date();
     const validEstDate = r.estimatedCompletionDate && /^\d{4}-\d{2}-\d{2}$/.test(r.estimatedCompletionDate) ? r.estimatedCompletionDate : null;
     await client.query(
@@ -5470,7 +5474,7 @@ async function syncSnapshotToPostgresTx(client, snapshot, options = {}) {
         r.duplicateAnalysis ? JSON.stringify(r.duplicateAnalysis) : null,
         r.reportRelation ? JSON.stringify(r.reportRelation) : null,
         typeof r.supportingReportCount === "number" ? r.supportingReportCount : 0,
-        r.primaryReportId || null
+        safePrimaryReportId
       ]
     );
     const mediaById = new Map((snapshot.mediaObjects || []).map((m) => [m.id, m]));
@@ -6935,7 +6939,7 @@ import path2 from "path";
 var STATIC_ASSETS_MANIFEST = {
   version: 1,
   generated: true,
-  generatedAt: "2026-12-15T09:52:47.913Z",
+  generatedAt: "2026-12-15T10:41:42.260Z",
   sourceDir: "dist/assets/images",
   entries: [
     {
@@ -8370,6 +8374,107 @@ function serializeStaffReport(r, options = {}) {
   return dto;
 }
 
+// server/auditLog.ts
+import crypto7 from "node:crypto";
+var MAX_AUDIT_LOGS = 2e3;
+var BULAN_SHORT_ID = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "Mei",
+  "Jun",
+  "Jul",
+  "Agu",
+  "Sep",
+  "Okt",
+  "Nov",
+  "Des"
+];
+function formatAuditWibNow(date = /* @__PURE__ */ new Date()) {
+  try {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Jakarta",
+      day: "2-digit",
+      month: "numeric",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false
+    }).formatToParts(date);
+    const get = (t) => parts.find((p) => p.type === t)?.value || "";
+    const day = get("day");
+    const monthIdx = Math.max(0, Number(get("month")) - 1);
+    const year = get("year");
+    const hour = get("hour");
+    const minute = get("minute");
+    return `${day} ${BULAN_SHORT_ID[monthIdx]} ${year}, ${hour}:${minute} WIB`;
+  } catch {
+    return date.toISOString();
+  }
+}
+var AUDIT_SENSITIVE_KEY_RE = /(otp|code|token|grant|secret|password|hash|base64|dataurl|phone|telepon|email|exif|gps|lat|lng|device|model|imei)/i;
+function redactAuditText(raw) {
+  return raw.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, "[data-image-redacted]").replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[email-redacted]").replace(/(?:\+62|62|0)8[\d\s-]{7,14}/g, "[phone-redacted]").replace(/\b(?:tok|CIGAP)-[A-Za-z0-9-]{4,}\b/g, "[token-redacted]");
+}
+function sanitizeAuditMetadataValue(value, depth = 0) {
+  if (depth > 4 || value === void 0) return void 0;
+  if (value === null || typeof value === "boolean" || typeof value === "number") {
+    return typeof value === "number" && !Number.isFinite(value) ? null : value;
+  }
+  if (typeof value === "string") {
+    return redactAuditText(value.trim()).slice(0, 300);
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, 20).map((item) => sanitizeAuditMetadataValue(item, depth + 1)).filter((item) => item !== void 0);
+  }
+  if (typeof value === "object") {
+    const out = {};
+    for (const [key, val] of Object.entries(value)) {
+      if (AUDIT_SENSITIVE_KEY_RE.test(key) && key !== "hasTrackingToken") {
+        continue;
+      }
+      const cleaned = sanitizeAuditMetadataValue(val, depth + 1);
+      if (cleaned !== void 0) {
+        out[key] = cleaned;
+      }
+    }
+    return out;
+  }
+  return void 0;
+}
+function appendAuditLog(database, entry) {
+  const actorId = typeof entry.actorId === "string" ? entry.actorId.trim() : "";
+  const actorName = typeof entry.actorName === "string" ? entry.actorName.trim() : "";
+  const action = typeof entry.action === "string" ? entry.action.trim() : "";
+  const details = typeof entry.details === "string" ? redactAuditText(entry.details.trim()) : "";
+  if (!actorId || !actorName || !entry.actorRole || !action || !entry.targetType || !details) {
+    throw new Error("Entri audit log wajib memiliki actor, role, action, targetType, dan details.");
+  }
+  const now = /* @__PURE__ */ new Date();
+  const safeReason = typeof entry.reason === "string" && entry.reason.trim() ? redactAuditText(entry.reason.trim()).slice(0, 400) : void 0;
+  const safeMetadataRaw = entry.metadata && typeof entry.metadata === "object" ? sanitizeAuditMetadataValue(entry.metadata) : void 0;
+  const safeMetadata = safeMetadataRaw && typeof safeMetadataRaw === "object" && !Array.isArray(safeMetadataRaw) ? safeMetadataRaw : void 0;
+  const record = {
+    id: `aud-${Date.now()}-${crypto7.randomUUID().slice(0, 6)}`,
+    timestamp: formatAuditWibNow(now),
+    createdAtIso: now.toISOString(),
+    actorId,
+    actorName,
+    actorRole: entry.actorRole,
+    action,
+    targetType: entry.targetType,
+    targetId: entry.targetId,
+    details: details.slice(0, 1e3),
+    reason: safeReason,
+    metadata: safeMetadata && Object.keys(safeMetadata).length > 0 ? safeMetadata : void 0,
+    ip: entry.ip
+  };
+  const existing = Array.isArray(database.auditLogs) ? database.auditLogs : [];
+  database.auditLogs = [record, ...existing].slice(0, MAX_AUDIT_LOGS);
+  return record;
+}
+
 // server.ts
 var IS_VERCEL = Boolean(process.env.VERCEL);
 var PORT = Number(process.env.PORT) || 3e3;
@@ -8436,7 +8541,6 @@ var UPLOAD_RATE_LIMIT_MAX = 15;
 var UPLOAD_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1e3;
 var IDEMPOTENCY_TTL_MS = 10 * 60 * 1e3;
 var MEDIA_PREVIEW_TOKEN_TTL_MS = 30 * 60 * 1e3;
-var MAX_AUDIT_LOGS = 2e3;
 function isUsingEphemeralVercelTmpStorage() {
   return Boolean(process.env.VERCEL) && !isPostgresDriverEnabled() && !process.env.CIGAP_DATA_DIR?.trim();
 }
@@ -8483,7 +8587,7 @@ var DEFAULT_SYSTEM_SETTINGS = {
   updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
   updatedBy: "Sistem CiGap"
 };
-var BULAN_SHORT_ID = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"];
+var BULAN_SHORT_ID2 = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"];
 function formatWibNow(date = /* @__PURE__ */ new Date()) {
   try {
     const parts = new Intl.DateTimeFormat("en-GB", {
@@ -8501,9 +8605,9 @@ function formatWibNow(date = /* @__PURE__ */ new Date()) {
     const year = get("year");
     const hour = get("hour");
     const minute = get("minute");
-    return `${day} ${BULAN_SHORT_ID[monthIdx]} ${year}, ${hour}:${minute} WIB`;
+    return `${day} ${BULAN_SHORT_ID2[monthIdx]} ${year}, ${hour}:${minute} WIB`;
   } catch {
-    return `${date.getDate()} ${BULAN_SHORT_ID[date.getMonth()]} ${date.getFullYear()} WIB`;
+    return `${date.getDate()} ${BULAN_SHORT_ID2[date.getMonth()]} ${date.getFullYear()} WIB`;
   }
 }
 function ensureDirectories() {
@@ -8601,11 +8705,11 @@ function withDatabaseWriteLock(task) {
   return run;
 }
 function hashSecretToken(raw) {
-  return crypto7.createHash("sha256").update(raw, "utf8").digest("hex");
+  return crypto8.createHash("sha256").update(raw, "utf8").digest("hex");
 }
 function hashStaffPassword(password) {
-  const salt = crypto7.randomBytes(16).toString("hex");
-  const derived = crypto7.scryptSync(password, salt, 64).toString("hex");
+  const salt = crypto8.randomBytes(16).toString("hex");
+  const derived = crypto8.scryptSync(password, salt, 64).toString("hex");
   return `scrypt$${salt}$${derived}`;
 }
 function verifyStaffPassword(password, storedHash) {
@@ -8615,16 +8719,16 @@ function verifyStaffPassword(password, storedHash) {
   const [, salt, expectedHex] = parts;
   if (!salt || !expectedHex) return false;
   try {
-    const derivedBuf = crypto7.scryptSync(password, salt, 64);
+    const derivedBuf = crypto8.scryptSync(password, salt, 64);
     const expectedBuf = Buffer.from(expectedHex, "hex");
     if (derivedBuf.length !== expectedBuf.length) return false;
-    return crypto7.timingSafeEqual(derivedBuf, expectedBuf);
+    return crypto8.timingSafeEqual(derivedBuf, expectedBuf);
   } catch {
     return false;
   }
 }
 function generateSecretTrackingToken() {
-  const hex = crypto7.randomBytes(9).toString("hex").toUpperCase();
+  const hex = crypto8.randomBytes(9).toString("hex").toUpperCase();
   return `CGP-${hex.slice(0, 6)}-${hex.slice(6, 12)}-${hex.slice(12, 18)}`;
 }
 function isRealReporterName2(raw) {
@@ -8813,71 +8917,10 @@ function sessionToStaffUser(s) {
     updatedAt: new Date(s.createdAtMs).toISOString()
   };
 }
-var AUDIT_SENSITIVE_KEY_RE = /(otp|code|token|grant|secret|password|hash|base64|dataurl|phone|telepon|email|exif|gps|lat|lng|device|model|imei)/i;
-function redactAuditText(raw) {
-  return raw.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, "[data-image-redacted]").replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[email-redacted]").replace(/(?:\+62|62|0)8[\d\s-]{7,14}/g, "[phone-redacted]").replace(/\b(?:tok|CIGAP)-[A-Za-z0-9-]{4,}\b/g, "[token-redacted]");
-}
-function sanitizeAuditMetadataValue(value, depth = 0) {
-  if (depth > 4 || value === void 0) return void 0;
-  if (value === null || typeof value === "boolean" || typeof value === "number") {
-    return typeof value === "number" && !Number.isFinite(value) ? null : value;
-  }
-  if (typeof value === "string") {
-    return redactAuditText(value.trim()).slice(0, 300);
-  }
-  if (Array.isArray(value)) {
-    return value.slice(0, 20).map((item) => sanitizeAuditMetadataValue(item, depth + 1)).filter((item) => item !== void 0);
-  }
-  if (typeof value === "object") {
-    const out = {};
-    for (const [key, val] of Object.entries(value)) {
-      if (AUDIT_SENSITIVE_KEY_RE.test(key) && key !== "hasTrackingToken") {
-        continue;
-      }
-      const cleaned = sanitizeAuditMetadataValue(val, depth + 1);
-      if (cleaned !== void 0) {
-        out[key] = cleaned;
-      }
-    }
-    return out;
-  }
-  return void 0;
-}
-function appendAuditLog(database, entry) {
-  const actorId = typeof entry.actorId === "string" ? entry.actorId.trim() : "";
-  const actorName = typeof entry.actorName === "string" ? entry.actorName.trim() : "";
-  const action = typeof entry.action === "string" ? entry.action.trim() : "";
-  const details = typeof entry.details === "string" ? redactAuditText(entry.details.trim()) : "";
-  if (!actorId || !actorName || !entry.actorRole || !action || !entry.targetType || !details) {
-    throw new Error("Entri audit log wajib memiliki actor, role, action, targetType, dan details.");
-  }
-  const now = /* @__PURE__ */ new Date();
-  const safeReason = typeof entry.reason === "string" && entry.reason.trim() ? redactAuditText(entry.reason.trim()).slice(0, 400) : void 0;
-  const safeMetadataRaw = entry.metadata && typeof entry.metadata === "object" ? sanitizeAuditMetadataValue(entry.metadata) : void 0;
-  const safeMetadata = safeMetadataRaw && typeof safeMetadataRaw === "object" && !Array.isArray(safeMetadataRaw) ? safeMetadataRaw : void 0;
-  const record = {
-    id: `aud-${Date.now()}-${crypto7.randomUUID().slice(0, 6)}`,
-    timestamp: formatWibNow(now),
-    createdAtIso: now.toISOString(),
-    actorId,
-    actorName,
-    actorRole: entry.actorRole,
-    action,
-    targetType: entry.targetType,
-    targetId: entry.targetId,
-    details: details.slice(0, 1e3),
-    reason: safeReason,
-    metadata: safeMetadata && Object.keys(safeMetadata).length > 0 ? safeMetadata : void 0,
-    ip: entry.ip
-  };
-  const existing = Array.isArray(database.auditLogs) ? database.auditLogs : [];
-  database.auditLogs = [record, ...existing].slice(0, MAX_AUDIT_LOGS);
-  return record;
-}
 function timingSafeMatchString(candidate, expected) {
-  const candidateDigest = crypto7.createHash("sha256").update(candidate, "utf8").digest();
-  const expectedDigest = crypto7.createHash("sha256").update(expected, "utf8").digest();
-  return crypto7.timingSafeEqual(candidateDigest, expectedDigest);
+  const candidateDigest = crypto8.createHash("sha256").update(candidate, "utf8").digest();
+  const expectedDigest = crypto8.createHash("sha256").update(expected, "utf8").digest();
+  return crypto8.timingSafeEqual(candidateDigest, expectedDigest);
 }
 function getConfiguredAdminPasscodes() {
   const list = [
@@ -8947,7 +8990,7 @@ function saveSessionsAtomic(sessionsMap) {
   const serialized = JSON.stringify({ sessions: activeSessions }, null, 2);
   const tmpFile = path3.join(
     getDataDir(),
-    `cigap-sessions.json.tmp-${process.pid}-${Date.now()}-${crypto7.randomUUID().slice(0, 8)}`
+    `cigap-sessions.json.tmp-${process.pid}-${Date.now()}-${crypto8.randomUUID().slice(0, 8)}`
   );
   let fd = null;
   try {
@@ -9032,7 +9075,7 @@ function getOrCreateSupporterHash(req, res) {
   if (typeof existingToken === "string" && /^[a-f0-9]{64}$/i.test(existingToken)) {
     return hashSecretToken(existingToken);
   }
-  const freshToken = crypto7.randomBytes(32).toString("hex");
+  const freshToken = crypto8.randomBytes(32).toString("hex");
   res.append("Set-Cookie", buildSupporterCookieHeader(freshToken, isHttpsRequest(req)));
   return hashSecretToken(freshToken);
 }
@@ -9281,7 +9324,7 @@ function saveDatabase(database) {
   const serialized = JSON.stringify(database, null, 2);
   const tmpFile = path3.join(
     getDataDir(),
-    `cigap-db.json.tmp-${process.pid}-${Date.now()}-${crypto7.randomUUID().slice(0, 8)}`
+    `cigap-db.json.tmp-${process.pid}-${Date.now()}-${crypto8.randomUUID().slice(0, 8)}`
   );
   let fd = null;
   try {
@@ -9912,8 +9955,8 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
   });
   const issueStaffSession = async (req, res, staffInfo) => {
     const now = Date.now();
-    const rawSessionId = crypto7.randomBytes(32).toString("hex");
-    const rawCsrfToken = crypto7.randomBytes(32).toString("hex");
+    const rawSessionId = crypto8.randomBytes(32).toString("hex");
+    const rawCsrfToken = crypto8.randomBytes(32).toString("hex");
     const expiresAtMs = now + SESSION_TTL_MS;
     const sessionRecord = {
       sessionIdHash: hashSecretToken(rawSessionId),
@@ -10004,7 +10047,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       }
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       const newAdmin = {
-        id: `stf-${Date.now()}-${crypto7.randomUUID().slice(0, 6)}`,
+        id: `stf-${Date.now()}-${crypto8.randomUUID().slice(0, 6)}`,
         username: cleanUsername,
         fullName: cleanFullName,
         role: "SUPER_ADMIN",
@@ -10223,7 +10266,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       res.json({ authenticated: false });
       return;
     }
-    const freshCsrfToken = crypto7.randomBytes(32).toString("hex");
+    const freshCsrfToken = crypto8.randomBytes(32).toString("hex");
     session.csrfTokenHash = hashSecretToken(freshCsrfToken);
     adminSessions.set(session.sessionIdHash, session);
     try {
@@ -10774,7 +10817,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           const previewToken = typeof req.query.t === "string" ? req.query.t.trim() : "";
           const hasValidUnlinkedPreviewToken = Boolean(
             previewToken && record.accessTokenHash && isPreviewTokenWithinTtl(record.createdAt) && timingSafeHexEquals(
-              crypto7.createHash("sha256").update(previewToken, "utf8").digest("hex"),
+              crypto8.createHash("sha256").update(previewToken, "utf8").digest("hex"),
               record.accessTokenHash
             )
           );
@@ -11058,7 +11101,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       const yr = Number.isNaN(parsedDate.getTime()) ? (/* @__PURE__ */ new Date()).getFullYear() : parsedDate.getFullYear();
       const mo = Number.isNaN(parsedDate.getTime()) ? (/* @__PURE__ */ new Date()).getMonth() : parsedDate.getMonth();
       const key = `${yr}-${String(mo + 1).padStart(2, "0")}`;
-      const label = `${BULAN_SHORT_ID[mo]} ${yr}`;
+      const label = `${BULAN_SHORT_ID2[mo]} ${yr}`;
       const existingBucket = monthBuckets.get(key) || { month: key, label, count: 0, resolved: 0 };
       existingBucket.count += 1;
       if (r.status === "selesai") existingBucket.resolved += 1;
@@ -11428,7 +11471,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
       }
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       const created = {
-        id: `stf-${Date.now()}-${crypto7.randomUUID().slice(0, 6)}`,
+        id: `stf-${Date.now()}-${crypto8.randomUUID().slice(0, 6)}`,
         username: cleanUsername,
         fullName: cleanFullName,
         role,
@@ -12037,7 +12080,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
             false
           );
           const newNotification = {
-            id: `notif-${Date.now()}-${crypto7.randomUUID().slice(0, 5)}`,
+            id: `notif-${Date.now()}-${crypto8.randomUUID().slice(0, 5)}`,
             reportId: prepared.id,
             reportTitle: prepared.title,
             status: prepared.status,
@@ -12436,7 +12479,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           const noteText = requestedPublicNote || defaultDescription;
           const actorLabel = `${session.fullName} (${session.department || nextAssignedDept || "Posko CiGap"})`;
           const newStep = {
-            id: `t-${Date.now()}-${crypto7.randomUUID().slice(0, 5)}`,
+            id: `t-${Date.now()}-${crypto8.randomUUID().slice(0, 5)}`,
             status,
             title: statusInfo?.label || status,
             description: noteText,
@@ -12452,7 +12495,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           const nextPriorityHistory = Array.isArray(existing.priorityHistory) ? [...existing.priorityHistory] : [];
           if (priorityChanged) {
             nextPriorityHistory.push({
-              id: `prio-${Date.now()}-${crypto7.randomUUID().slice(0, 5)}`,
+              id: `prio-${Date.now()}-${crypto8.randomUUID().slice(0, 5)}`,
               previousPriority: existing.urgency,
               newPriority: normalizedNextUrgency,
               reason: priorityReason?.trim() || void 0,
@@ -12609,7 +12652,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           );
           const createdNotifications = [];
           const mainNotif = {
-            id: `notif-${Date.now()}-${crypto7.randomUUID().slice(0, 5)}`,
+            id: `notif-${Date.now()}-${crypto8.randomUUID().slice(0, 5)}`,
             reportId: updated.id,
             reportTitle: updated.title,
             status: updated.status,
@@ -12623,7 +12666,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           createdNotifications.push(mainNotif);
           if (delayTriggered && status !== existing.status) {
             createdNotifications.push({
-              id: `notif-delay-${Date.now()}-${crypto7.randomUUID().slice(0, 5)}`,
+              id: `notif-delay-${Date.now()}-${crypto8.randomUUID().slice(0, 5)}`,
               reportId: updated.id,
               reportTitle: updated.title,
               status: updated.status,
@@ -13193,7 +13236,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           const nextPriorityHistory = Array.isArray(existing.priorityHistory) ? [...existing.priorityHistory] : [];
           if (priorityChanged) {
             nextPriorityHistory.push({
-              id: `prio-${Date.now()}-${crypto7.randomUUID().slice(0, 5)}`,
+              id: `prio-${Date.now()}-${crypto8.randomUUID().slice(0, 5)}`,
               previousPriority: existing.urgency,
               newPriority: nextUrgency,
               reason: "Penyesuaian melalui menu Edit Laporan petugas",
@@ -13211,7 +13254,7 @@ data: ${JSON.stringify({ ok: true, timestamp: (/* @__PURE__ */ new Date()).toISO
           const rawNextResolved = prePersistedEditPhotos ? prePersistedEditPhotos.resolvedPhotoUrl ?? existing.resolvedPhotoUrl : validatedPutResolvedPhoto !== void 0 ? validatedPutResolvedPhoto : typeof body.resolvedPhotoUrl === "string" ? body.resolvedPhotoUrl.trim() || void 0 : existing.resolvedPhotoUrl;
           const nextResolvedPhotoUrl = rawNextResolved && rawNextResolved.startsWith("/api/media/") ? sanitizePublicPhotoUrl(rawNextResolved, { allowedOrigins: putAllowedOrigins }) : rawNextResolved;
           const editStep = {
-            id: `t-edit-${Date.now()}-${crypto7.randomUUID().slice(0, 5)}`,
+            id: `t-edit-${Date.now()}-${crypto8.randomUUID().slice(0, 5)}`,
             status: existing.status,
             title: "Informasi Laporan Diperbarui",
             description: "Perubahan data laporan disimpan oleh Posko Terpadu CiGap.",

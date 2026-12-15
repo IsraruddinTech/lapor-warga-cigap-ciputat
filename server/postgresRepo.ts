@@ -1376,12 +1376,17 @@ export async function syncSnapshotToPostgresTx(
   // 4. laporan + laporan_foto + laporan_timeline
   const validStaffIds = new Set((snapshot.staffUsers || []).map((u) => u.id));
   const validReporterIds = new Set((snapshot.reporters || []).map((r) => r.id_pelapor));
+  const orderedReportsForUpsert = [...(snapshot.reports || [])].sort(
+    (a, b) => (a.primaryReportId ? 1 : 0) - (b.primaryReportId ? 1 : 0)
+  );
 
-  for (const r of snapshot.reports || []) {
+  for (const r of orderedReportsForUpsert) {
     const safeReporterId =
       r.reporterId && validReporterIds.has(r.reporterId) ? r.reporterId : null;
     const safeStaffId =
       r.assignedStaffId && validStaffIds.has(r.assignedStaffId) ? r.assignedStaffId : null;
+    const safePrimaryReportId =
+      r.primaryReportId && r.primaryReportId !== r.id ? r.primaryReportId : null;
     const createdDate = r.createdAtIso ? new Date(r.createdAtIso) : new Date();
     const validEstDate =
       r.estimatedCompletionDate && /^\d{4}-\d{2}-\d{2}$/.test(r.estimatedCompletionDate)
@@ -1501,7 +1506,7 @@ export async function syncSnapshotToPostgresTx(
         r.duplicateAnalysis ? JSON.stringify(r.duplicateAnalysis) : null,
         r.reportRelation ? JSON.stringify(r.reportRelation) : null,
         typeof r.supportingReportCount === 'number' ? r.supportingReportCount : 0,
-        r.primaryReportId || null,
+        safePrimaryReportId,
       ]
     );
 
