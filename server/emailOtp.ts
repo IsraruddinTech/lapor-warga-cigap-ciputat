@@ -74,6 +74,7 @@ export interface EmailOtpConfig {
   maxAttempts: number;
   maxSendsPerWindow: number;
   ipMaxSendsPerWindow: number;
+  ipMaxVerifyAttemptsPerWindow: number;
   windowMs: number;
   grantTtlMs: number;
 }
@@ -195,6 +196,10 @@ export function getEmailOtpConfigValues(): EmailOtpConfig {
     maxAttempts,
     maxSendsPerWindow,
     ipMaxSendsPerWindow: Math.max(maxSendsPerWindow * 3, 10),
+    ipMaxVerifyAttemptsPerWindow: Math.min(
+      100,
+      Math.max(5, Number(process.env.EMAIL_OTP_MAX_VERIFY_PER_IP) || 15)
+    ),
     windowMs,
     grantTtlMs: 15 * 60 * 1000,
   };

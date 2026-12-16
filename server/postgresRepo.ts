@@ -506,20 +506,36 @@ function getFallbackMediaDriverFromEnv(): 'local_disk' | 'vercel_blob' | 's3' {
 }
 
 /**
- * Persistent sliding-window rate limiter in PostgreSQL (safe across serverless instances).
+ * Persistent fixed-window rate limiter in PostgreSQL (safe across serverless instances).
  */
 export async function checkAndConsumePgRateLimit(params: {
   rateKey: string;
   maxRequests: number;
   windowMs: number;
 }): Promise<{ allowed: boolean; count: number; retryAfterSeconds: number }> {
+  if (
+    typeof params.rateKey !== 'string' ||
+    !params.rateKey.trim() ||
+    params.rateKey.length > 512 ||
+    !Number.isInteger(params.maxRequests) ||
+    params.maxRequests < 1 ||
+    !Number.isFinite(params.windowMs) ||
+    params.windowMs <= 0
+  ) {
+    throw new Error('Parameter PostgreSQL rate limit tidak valid.');
+  }
+
   const pool = getPostgresPool();
   if (!pool) {
-    return { allowed: true, count: 0, retryAfterSeconds: 0 };
+    throw new Error('PostgreSQL rate limiter tidak tersedia; permintaan ditolak (fail-closed).');
   }
 
   return withPgTransaction(async (client) => {
     const now = new Date();
+
+    // Lock the key even when its row does not exist yet, preventing concurrent first-insert races.
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [params.rateKey]);
+
     const res = await client.query<{ window_start: Date; request_count: number }>(
       `SELECT window_start, request_count
        FROM otp_rate_limits
@@ -540,8 +556,9 @@ export async function checkAndConsumePgRateLimit(params: {
     const row = res.rows[0];
     const windowStartMs = new Date(row.window_start).getTime();
     const elapsedMs = now.getTime() - windowStartMs;
+    const currentCount = Number(row.request_count);
 
-    if (elapsedMs > params.windowMs) {
+    if (elapsedMs >= params.windowMs) {
       await client.query(
         `UPDATE otp_rate_limits
          SET window_start = $2, request_count = 1, updated_at = $2
@@ -551,15 +568,15 @@ export async function checkAndConsumePgRateLimit(params: {
       return { allowed: true, count: 1, retryAfterSeconds: 0 };
     }
 
-    if (row.request_count >= params.maxRequests) {
+    if (currentCount >= params.maxRequests) {
       const retryAfterSeconds = Math.max(
         1,
         Math.ceil((windowStartMs + params.windowMs - now.getTime()) / 1000)
       );
-      return { allowed: false, count: row.request_count, retryAfterSeconds };
+      return { allowed: false, count: currentCount, retryAfterSeconds };
     }
 
-    const nextCount = row.request_count + 1;
+    const nextCount = currentCount + 1;
     await client.query(
       `UPDATE otp_rate_limits
        SET request_count = $2, updated_at = $3

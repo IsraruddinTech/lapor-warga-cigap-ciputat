@@ -36,7 +36,8 @@
     "test:antifraud-audit": "tsx scripts/test-antifraud-audit-and-migration.ts",
     "test:antifraud-pg-relations": "tsx scripts/test-antifraud-postgres-relations.ts",
     "test:antifraud-pg-real": "tsx scripts/test-antifraud-postgres-real.ts",
-    "test:auth-no-pin": "tsx scripts/test-auth-no-pin.ts"
+    "test:auth-no-pin": "tsx scripts/test-auth-no-pin.ts",
+    "preflight:gate": "tsx scripts/preflight-check.ts --require-cutover"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

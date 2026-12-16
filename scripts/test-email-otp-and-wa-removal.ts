@@ -83,6 +83,7 @@ const ISOLATED_ENV_KEYS = [
   'CIGAP_PHONE_ENCRYPTION_KEY',
   'EMAIL_OTP_RESEND_COOLDOWN_SECONDS',
   'EMAIL_OTP_MAX_ATTEMPTS',
+  'EMAIL_OTP_MAX_VERIFY_PER_IP',
   'DATABASE_URL',
   'DATABASE_URL_UNPOOLED',
 ] as const;
@@ -412,6 +413,36 @@ async function main(): Promise<void> {
         body: JSON.stringify({ challenge_id: challengeId, email: testEmail, otp: otpCode }),
       });
       assert.equal(replayRes.status, 400);
+
+      // Per-IP verification limiter counts malformed requests before challenge lookup.
+      await withTempEnv({ EMAIL_OTP_MAX_VERIFY_PER_IP: '5' }, async () => {
+        const verifyIp = '198.51.100.77';
+        for (let i = 0; i < 5; i += 1) {
+          const limited = await fetch(`${baseUrl}/api/otp/email/verify`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Origin: baseUrl,
+              'X-Forwarded-For': verifyIp,
+            },
+            body: JSON.stringify({ challenge_id: '', email: '', otp: '' }),
+          });
+          assert.equal(limited.status, 400, `Verify IP attempt ${i + 1} should reach validation`);
+        }
+        const blocked = await fetch(`${baseUrl}/api/otp/email/verify`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: baseUrl,
+            'X-Forwarded-For': verifyIp,
+          },
+          body: JSON.stringify({ challenge_id: '', email: '', otp: '' }),
+        });
+        assert.equal(blocked.status, 429);
+        assert.ok(Number(blocked.headers.get('retry-after')) >= 1);
+        const blockedJson = (await blocked.json()) as { verified: boolean };
+        assert.equal(blockedJson.verified, false);
+      });
 
       // Per-email send window rate limit (max 3 per 15 min)
       const rlEmail = 'ratelimit.tester@example.test';

@@ -36,11 +36,12 @@ const emailOtpIpSendHistory = new Map<string, number[]>();
 
 async function consumeEmailOtpIpRateLimit(
   clientIp: string,
-  options: { maxRequests: number; windowMs: number }
+  options: { maxRequests: number; windowMs: number },
+  scope: 'send' | 'verify'
 ): Promise<EmailIpRateLimitResult> {
   if (isPostgresDriverEnabled()) {
     const result = await checkAndConsumePgRateLimit({
-      rateKey: `email_otp_ip:${clientIp}`,
+      rateKey: `email_otp_${scope}_ip:${crypto.createHash('sha256').update(clientIp).digest('hex')}`,
       maxRequests: options.maxRequests,
       windowMs: options.windowMs,
     });
@@ -51,7 +52,8 @@ async function consumeEmailOtpIpRateLimit(
   }
 
   const nowMs = Date.now();
-  const recent = (emailOtpIpSendHistory.get(clientIp) || []).filter(
+  const memoryKey = `${scope}:${clientIp}`;
+  const recent = (emailOtpIpSendHistory.get(memoryKey) || []).filter(
     (timestamp) => nowMs - timestamp <= options.windowMs
   );
   if (recent.length >= options.maxRequests) {
@@ -63,7 +65,7 @@ async function consumeEmailOtpIpRateLimit(
   }
 
   recent.push(nowMs);
-  emailOtpIpSendHistory.set(clientIp, recent);
+  emailOtpIpSendHistory.set(memoryKey, recent);
   return { allowed: true, retryAfterSeconds: 0 };
 }
 
@@ -164,7 +166,7 @@ export function registerEmailOtpRoutes(
       const ipLimit = await consumeEmailOtpIpRateLimit(clientIp, {
         maxRequests: config.ipMaxSendsPerWindow,
         windowMs: config.windowMs,
-      });
+      }, 'send');
       if (!ipLimit.allowed) {
         res.setHeader('Retry-After', String(ipLimit.retryAfterSeconds));
         res.status(429).json({
@@ -278,6 +280,34 @@ export function registerEmailOtpRoutes(
   app.post('/api/otp/email/verify', async (req: Request, res: Response) => {
     if (!dependencies.isAllowedOrigin(req)) {
       sendInvalidOrigin(res);
+      return;
+    }
+
+    try {
+      const config = getEmailOtpConfigValues();
+      const ipLimit = await consumeEmailOtpIpRateLimit(
+        dependencies.getClientIp(req),
+        {
+          maxRequests: config.ipMaxVerifyAttemptsPerWindow,
+          windowMs: config.windowMs,
+        },
+        'verify'
+      );
+      if (!ipLimit.allowed) {
+        res.setHeader('Retry-After', String(ipLimit.retryAfterSeconds));
+        res.status(429).json({
+          verified: false,
+          error: 'Terlalu banyak percobaan verifikasi OTP dari jaringan ini. Silakan coba lagi nanti.',
+          retryAfterSeconds: ipLimit.retryAfterSeconds,
+        });
+        return;
+      }
+    } catch (error) {
+      console.error('Email OTP IP rate limit failed:', error instanceof Error ? error.message : 'unknown error');
+      res.status(503).json({
+        verified: false,
+        error: 'Layanan verifikasi Email belum siap. Silakan coba kembali nanti.',
+      });
       return;
     }
 

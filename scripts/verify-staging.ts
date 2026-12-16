@@ -151,7 +151,7 @@ async function main() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ dataUrl: VALID_1X1_PNG_DATA_URL, prefix: 'staging-probe' }),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(60_000),
     });
     const upData = (await upRes.json().catch(() => ({}))) as {
       id?: string;

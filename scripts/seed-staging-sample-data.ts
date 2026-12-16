@@ -10,7 +10,7 @@
  * - Strictly requires explicit `--target=staging`. Rejects production, main, omitted, or unknown targets.
  * - Default mode is `--dry-run` (ZERO database connections, ZERO SQL executed).
  * - Requires `DATABASE_URL_UNPOOLED` explicitly (ZERO fallback to `DATABASE_URL`).
- * - Exact hostname allowlist: `ep-autumn-grass-bi67ubq5.c-5.ap-southeast-1.aws.neon.tech`
+ * - Exact hostname allowlist: `ep-young-darkness-bivxf6up.c-5.ap-southeast-1.aws.neon.tech`
  * - Exact database pathname allowlist: `/neondb`
  * - Rejects any `-pooler` hostname, malformed URLs, or Vercel Production runtime.
  * - NEVER logs username, password, token, secret, or raw connection string.

@@ -1553,6 +1553,10 @@ function getEmailOtpConfigValues() {
     maxAttempts,
     maxSendsPerWindow,
     ipMaxSendsPerWindow: Math.max(maxSendsPerWindow * 3, 10),
+    ipMaxVerifyAttemptsPerWindow: Math.min(
+      100,
+      Math.max(5, Number(process.env.EMAIL_OTP_MAX_VERIFY_PER_IP) || 15)
+    ),
     windowMs,
     grantTtlMs: 15 * 60 * 1e3
   };
@@ -4731,12 +4735,16 @@ function getFallbackMediaDriverFromEnv() {
   return resolveConfiguredMediaDriver(process.env);
 }
 async function checkAndConsumePgRateLimit(params) {
+  if (typeof params.rateKey !== "string" || !params.rateKey.trim() || params.rateKey.length > 512 || !Number.isInteger(params.maxRequests) || params.maxRequests < 1 || !Number.isFinite(params.windowMs) || params.windowMs <= 0) {
+    throw new Error("Parameter PostgreSQL rate limit tidak valid.");
+  }
   const pool = getPostgresPool();
   if (!pool) {
-    return { allowed: true, count: 0, retryAfterSeconds: 0 };
+    throw new Error("PostgreSQL rate limiter tidak tersedia; permintaan ditolak (fail-closed).");
   }
   return withPgTransaction(async (client) => {
     const now = /* @__PURE__ */ new Date();
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [params.rateKey]);
     const res = await client.query(
       `SELECT window_start, request_count
        FROM otp_rate_limits
@@ -4755,7 +4763,8 @@ async function checkAndConsumePgRateLimit(params) {
     const row = res.rows[0];
     const windowStartMs = new Date(row.window_start).getTime();
     const elapsedMs = now.getTime() - windowStartMs;
-    if (elapsedMs > params.windowMs) {
+    const currentCount = Number(row.request_count);
+    if (elapsedMs >= params.windowMs) {
       await client.query(
         `UPDATE otp_rate_limits
          SET window_start = $2, request_count = 1, updated_at = $2
@@ -4764,14 +4773,14 @@ async function checkAndConsumePgRateLimit(params) {
       );
       return { allowed: true, count: 1, retryAfterSeconds: 0 };
     }
-    if (row.request_count >= params.maxRequests) {
+    if (currentCount >= params.maxRequests) {
       const retryAfterSeconds = Math.max(
         1,
         Math.ceil((windowStartMs + params.windowMs - now.getTime()) / 1e3)
       );
-      return { allowed: false, count: row.request_count, retryAfterSeconds };
+      return { allowed: false, count: currentCount, retryAfterSeconds };
     }
-    const nextCount = row.request_count + 1;
+    const nextCount = currentCount + 1;
     await client.query(
       `UPDATE otp_rate_limits
        SET request_count = $2, updated_at = $3
@@ -6215,10 +6224,10 @@ async function isEmailRecipientSuppressed(recipientHash) {
 // server/emailOtpRoutes.ts
 import crypto5 from "crypto";
 var emailOtpIpSendHistory = /* @__PURE__ */ new Map();
-async function consumeEmailOtpIpRateLimit(clientIp, options) {
+async function consumeEmailOtpIpRateLimit(clientIp, options, scope) {
   if (isPostgresDriverEnabled()) {
     const result = await checkAndConsumePgRateLimit({
-      rateKey: `email_otp_ip:${clientIp}`,
+      rateKey: `email_otp_${scope}_ip:${crypto5.createHash("sha256").update(clientIp).digest("hex")}`,
       maxRequests: options.maxRequests,
       windowMs: options.windowMs
     });
@@ -6228,7 +6237,8 @@ async function consumeEmailOtpIpRateLimit(clientIp, options) {
     };
   }
   const nowMs = Date.now();
-  const recent = (emailOtpIpSendHistory.get(clientIp) || []).filter(
+  const memoryKey = `${scope}:${clientIp}`;
+  const recent = (emailOtpIpSendHistory.get(memoryKey) || []).filter(
     (timestamp) => nowMs - timestamp <= options.windowMs
   );
   if (recent.length >= options.maxRequests) {
@@ -6239,7 +6249,7 @@ async function consumeEmailOtpIpRateLimit(clientIp, options) {
     };
   }
   recent.push(nowMs);
-  emailOtpIpSendHistory.set(clientIp, recent);
+  emailOtpIpSendHistory.set(memoryKey, recent);
   return { allowed: true, retryAfterSeconds: 0 };
 }
 function sendInvalidOrigin(res) {
@@ -6313,7 +6323,7 @@ function registerEmailOtpRoutes(app2, dependencies) {
       const ipLimit = await consumeEmailOtpIpRateLimit(clientIp, {
         maxRequests: config.ipMaxSendsPerWindow,
         windowMs: config.windowMs
-      });
+      }, "send");
       if (!ipLimit.allowed) {
         res.setHeader("Retry-After", String(ipLimit.retryAfterSeconds));
         res.status(429).json({
@@ -6411,6 +6421,33 @@ function registerEmailOtpRoutes(app2, dependencies) {
   app2.post("/api/otp/email/verify", async (req, res) => {
     if (!dependencies.isAllowedOrigin(req)) {
       sendInvalidOrigin(res);
+      return;
+    }
+    try {
+      const config = getEmailOtpConfigValues();
+      const ipLimit = await consumeEmailOtpIpRateLimit(
+        dependencies.getClientIp(req),
+        {
+          maxRequests: config.ipMaxVerifyAttemptsPerWindow,
+          windowMs: config.windowMs
+        },
+        "verify"
+      );
+      if (!ipLimit.allowed) {
+        res.setHeader("Retry-After", String(ipLimit.retryAfterSeconds));
+        res.status(429).json({
+          verified: false,
+          error: "Terlalu banyak percobaan verifikasi OTP dari jaringan ini. Silakan coba lagi nanti.",
+          retryAfterSeconds: ipLimit.retryAfterSeconds
+        });
+        return;
+      }
+    } catch (error) {
+      console.error("Email OTP IP rate limit failed:", error instanceof Error ? error.message : "unknown error");
+      res.status(503).json({
+        verified: false,
+        error: "Layanan verifikasi Email belum siap. Silakan coba kembali nanti."
+      });
       return;
     }
     const body = req.body;
@@ -6950,7 +6987,7 @@ import path2 from "path";
 var STATIC_ASSETS_MANIFEST = {
   version: 1,
   generated: true,
-  generatedAt: "2026-12-15T14:35:52.381Z",
+  generatedAt: "2026-12-16T17:47:40.066Z",
   sourceDir: "dist/assets/images",
   entries: [
     {
@@ -7661,7 +7698,7 @@ async function runProductionPreflightCheck(options = {}) {
   const databaseReady = byId.get("postgresql_connection") === "READY" && byId.get("database_schema") === "READY" && byId.get("migration_status") === "READY";
   const mediaReady = byId.get("photo_storage") === "READY";
   const emailOtpProductionReady = databaseReady && byId.get("email_otp_provider") === "READY" && byId.get("email_encryption_key") === "READY" && byId.get("otp_hash_secret") === "READY" && byId.get("rate_limit_storage") === "READY";
-  const canCutoverProduction = databaseReady && mediaReady && countsByStatus.INVALID === 0;
+  const canCutoverProduction = databaseReady && mediaReady && emailOtpProductionReady && byId.get("phone_encryption_key") === "READY" && countsByStatus.READY === items.length;
   const requiredEnvChecklist = [
     {
       name: "DATABASE_URL",

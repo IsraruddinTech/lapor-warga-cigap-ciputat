@@ -6,7 +6,7 @@
  * - Strictly allows ONLY --target=staging. Rejects production and any unknown target.
  * - Requires DATABASE_URL_UNPOOLED explicitly (ZERO fallback to DATABASE_URL).
  * - Validates URL strictly via `new URL(...)`:
- *     * exact hostname === ep-autumn-grass-bi67ubq5.c-5.ap-southeast-1.aws.neon.tech
+ *     * exact hostname === ep-young-darkness-bivxf6up.c-5.ap-southeast-1.aws.neon.tech
  *     * exact pathname === /neondb
  *     * rejects any hostname containing "-pooler", malformed URLs, or empty values
  * - NEVER logs username, password, or raw connection string.
@@ -43,10 +43,10 @@ import {
 } from '../server/postgresRepo.ts';
 
 export const ALLOWED_STAGING_HOSTNAME =
-  'ep-autumn-grass-bi67ubq5.c-5.ap-southeast-1.aws.neon.tech';
+  'ep-young-darkness-bivxf6up.c-5.ap-southeast-1.aws.neon.tech';
 export const ALLOWED_STAGING_DATABASE_PATHNAME = '/neondb';
 export const ALLOWED_STAGING_PROJECT_LABEL =
-  'cigap-staging (AWS Asia Pacific 1 / Singapore)';
+  'cigap-staging-clean (AWS Asia Pacific 1 / Singapore)';
 
 export class MigrationGuardError extends Error {
   exitCode: number;

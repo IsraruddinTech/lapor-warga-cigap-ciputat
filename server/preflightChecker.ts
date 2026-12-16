@@ -972,7 +972,12 @@ export async function runProductionPreflightCheck(options: {
     byId.get('otp_hash_secret') === 'READY' &&
     byId.get('rate_limit_storage') === 'READY';
 
-  const canCutoverProduction = databaseReady && mediaReady && countsByStatus.INVALID === 0;
+  const canCutoverProduction =
+    databaseReady &&
+    mediaReady &&
+    emailOtpProductionReady &&
+    byId.get('phone_encryption_key') === 'READY' &&
+    countsByStatus.READY === items.length;
 
   const requiredEnvChecklist: ProductionPreflightReport['requiredEnvChecklist'] = [
     {
